@@ -183,7 +183,7 @@ fn base_server_builder() -> artemis_server::ServerBuilder {
 async fn default_server_cache_skips_parse_and_validate_on_hit() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_server_builder()
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .expect("valid server");
 
@@ -248,7 +248,7 @@ async fn default_server_cache_skips_parse_and_validate_on_hit() {
 async fn invalid_documents_are_not_cached() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_server_builder()
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .instrumentation(MaxDepthInstrumentation::new(2))
         .instrumentation(MaxComplexityInstrumentation::new(5).with_list_multiplier(10))
         .build()
@@ -502,9 +502,9 @@ async fn request_dependent_validation_hook_still_rejects_on_cache_hit() {
     let counter = Arc::new(PhaseCounter::default());
     let auth_guard = Arc::new(AuthIntrospectionGuard::default());
     let server = base_server_builder()
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .instrumentation(MaxDepthInstrumentation::new(10))
-        .instrumentation_arc(auth_guard.clone())
+        .instrumentation(auth_guard.clone())
         .build()
         .unwrap();
     let cache = server.document_cache().unwrap();
@@ -565,7 +565,7 @@ async fn dynamic_on_validate_end_hook_still_rejects_on_cache_hit() {
         allowed: AtomicBool::new(true),
     });
     let server = base_server_builder()
-        .instrumentation_arc(toggle.clone())
+        .instrumentation(toggle.clone())
         .build()
         .unwrap();
 
@@ -626,7 +626,7 @@ async fn builtin_max_depth_guard_still_enforced_on_cache_hit() {
     let cache = Arc::new(DocumentCache::new());
     let server = base_server_builder()
         .max_depth(Some(2))
-        .document_cache_arc(cache.clone())
+        .shared_document_cache(cache.clone())
         .build()
         .unwrap();
 
@@ -655,7 +655,7 @@ async fn cache_off_runs_parse_and_validate_every_request() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_server_builder()
         .document_cache(None)
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .unwrap();
     assert!(server.document_cache().is_none());
@@ -680,8 +680,8 @@ async fn subscriptions_use_document_cache_and_still_run_per_request_guards() {
         allowed: AtomicBool::new(true),
     });
     let server = base_server_builder()
-        .instrumentation_arc(counter.clone())
-        .instrumentation_arc(guard.clone())
+        .instrumentation(counter.clone())
+        .instrumentation(guard.clone())
         .build()
         .unwrap();
     let cache = server.document_cache().unwrap();
@@ -732,7 +732,7 @@ async fn subscriptions_use_document_cache_and_still_run_per_request_guards() {
 async fn incremental_delivery_uses_document_cache_including_variable_defer_if() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_server_builder()
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .unwrap();
     let cache = server.document_cache().unwrap();
@@ -911,12 +911,12 @@ async fn sha256_key_api_supports_persisted_operations_with_guards_and_bounds() {
     let counter = Arc::new(PhaseCounter::default());
 
     let server = base_server_builder()
-        .document_cache_arc(cache.clone())
+        .shared_document_cache(cache.clone())
         .instrumentation(PersistedByHash {
             cache: cache.clone(),
         })
-        .instrumentation_arc(counter.clone())
-        .instrumentation_arc(auth_guard.clone())
+        .instrumentation(counter.clone())
+        .instrumentation(auth_guard.clone())
         .build()
         .unwrap();
 

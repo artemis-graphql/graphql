@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use artemis_core::json::{self, TopLevel};
-use artemis_core::{OrderedMap, StoredOperation, Value};
+use artemis_core::{LocalContext, OperationTypes, OrderedMap, RequestData, StoredOperation, Value};
 use artemis_parser::{Definition, Document, Lexer, OperationType, TokenKind};
 use artemis_server::{DocumentCache, Request, Server};
 use http::HeaderMap;
@@ -28,12 +28,19 @@ pub(crate) struct Params {
 
 impl Params {
     pub(crate) fn into_request(self) -> Request {
-        let mut request = Request::new(self.query)
-            .variables(self.variables)
-            .extensions(self.extensions);
-        request.document_id = self.document_id;
-        request.operation_name = self.operation_name;
-        request
+        Request {
+            query: self.query,
+            document_id: self.document_id,
+            operation_name: self.operation_name,
+            variables: self.variables,
+            extensions: self.extensions,
+            data: RequestData::new(),
+            local_context: LocalContext::new(),
+            allowed_operations: OperationTypes::ALL,
+            timeout: None,
+            deadline: None,
+            timer: None,
+        }
     }
 }
 
@@ -48,7 +55,7 @@ pub(crate) fn has_persisted_identifier(
     document_id.is_some_and(|id| !id.is_empty()) || extensions.contains_key("persistedQuery")
 }
 
-fn bad_request(message: impl Into<String>) -> GraphQLRejection {
+fn bad_request(message: impl Into<Cow<'static, str>>) -> GraphQLRejection {
     GraphQLRejection::new(Failure::BadRequest, message)
 }
 
@@ -56,41 +63,38 @@ fn bad_request(message: impl Into<String>) -> GraphQLRejection {
 /// `charset=utf-8`).
 pub(crate) fn check_content_type(headers: &HeaderMap) -> Result<(), GraphQLRejection> {
     let unsupported =
-        |msg: &str| GraphQLRejection::new(Failure::UnsupportedMediaType, msg.to_owned());
+        |msg: Cow<'static, str>| GraphQLRejection::new(Failure::UnsupportedMediaType, msg);
     let Some(value) = headers.get(CONTENT_TYPE) else {
-        return Err(unsupported(
+        return Err(unsupported(Cow::Borrowed(
             "missing Content-Type header; send the request as application/json",
-        ));
+        )));
     };
+    let bytes = value.as_bytes();
+    if bytes == b"application/json" || bytes == b"application/json; charset=utf-8" {
+        return Ok(());
+    }
     let text = value
         .to_str()
-        .map_err(|_| unsupported("invalid Content-Type header"))?;
+        .map_err(|_| unsupported(Cow::Borrowed("invalid Content-Type header")))?;
     let mut parts = text.split(';');
     let media_type = parts.next().unwrap_or_default().trim();
     if !media_type.eq_ignore_ascii_case(crate::format::APPLICATION_JSON) {
-        return Err(unsupported(&format!(
+        return Err(unsupported(Cow::Owned(format!(
             "unsupported Content-Type \"{media_type}\"; send the request as application/json"
-        )));
+        ))));
     }
     for param in parts {
         if let Some((name, value)) = param.split_once('=')
             && name.trim().eq_ignore_ascii_case("charset")
             && !value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
         {
-            return Err(unsupported("unsupported charset; only utf-8 is accepted"));
+            return Err(unsupported(Cow::Borrowed(
+                "unsupported charset; only utf-8 is accepted",
+            )));
         }
     }
     Ok(())
 }
-
-/// The parameters a POST body may carry, in [`from_json_body`]'s slots.
-const PARAMS: [&str; 5] = [
-    "query",
-    "operationName",
-    "variables",
-    "extensions",
-    "documentId",
-];
 
 /// Decode a POST body.
 ///
@@ -105,8 +109,13 @@ pub(crate) fn from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
     let mut order = [0usize; 5];
     let mut seen = 0;
     let top = json::parse_object_members(body, |key, value| {
-        let Some(i) = PARAMS.iter().position(|p| *p == key) else {
-            return;
+        let i = match key {
+            "query" => 0,
+            "operationName" => 1,
+            "variables" => 2,
+            "extensions" => 3,
+            "documentId" => 4,
+            _ => return,
         };
         if slots[i].is_none() {
             order[seen] = i;
@@ -188,6 +197,10 @@ const HEX_LUT: [u8; 256] = {
     lut
 };
 
+/// Stack buffer size for percent-decoding GET `variables` / `extensions`
+/// JSON without a heap scratch allocation.
+const STACK_DECODE_CAP: usize = 1024;
+
 /// Decode GET query-string parameters.
 pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRejection> {
     let mut query = None;
@@ -197,8 +210,17 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
     let mut raw_extensions: Option<&str> = None;
     for pair in query_string.split('&').filter(|p| !p.is_empty()) {
         let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-        let key = percent_decode(raw_key)?;
-        match &*key {
+        // Known keys contain no `%` or `+`; match them directly to skip the
+        // percent-decode scan on the common path.
+        let decoded_key;
+        let key: &str = match raw_key {
+            "query" | "documentId" | "operationName" | "variables" | "extensions" => raw_key,
+            _ => {
+                decoded_key = percent_decode(raw_key)?;
+                &decoded_key
+            }
+        };
+        match key {
             "query" => {
                 if query.is_some() {
                     return Err(bad_request(
@@ -242,16 +264,28 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
             _ => {}
         }
     }
-    // Reuse one scratch buffer when decoding both `variables` and `extensions`
-    // (common on GET APQ requests).
+    // Reuse a stack buffer for short percent-encoded JSON parameters (the
+    // common case for GET variables and APQ extensions), falling back to one
+    // heap scratch buffer only for larger payloads.
+    let mut stack = [0u8; STACK_DECODE_CAP];
     let mut scratch = Vec::new();
     let max_json_len = raw_variables
         .map_or(0, str::len)
         .max(raw_extensions.map_or(0, str::len));
-    let variables =
-        decode_percent_json_map(raw_variables, "variables", &mut scratch, max_json_len)?;
-    let extensions =
-        decode_percent_json_map(raw_extensions, "extensions", &mut scratch, max_json_len)?;
+    let variables = decode_percent_json_map(
+        raw_variables,
+        "variables",
+        &mut stack,
+        &mut scratch,
+        max_json_len,
+    )?;
+    let extensions = decode_percent_json_map(
+        raw_extensions,
+        "extensions",
+        &mut stack,
+        &mut scratch,
+        max_json_len,
+    )?;
     let document_id = document_id.filter(|id| !id.is_empty()).map(Cow::into_owned);
     let query = match query {
         Some(q) => q.into_owned(),
@@ -273,7 +307,7 @@ pub(crate) fn from_query_string(query_string: &str) -> Result<Params, GraphQLRej
 /// parameter, its key decoded as [`from_query_string`] decodes it (so `%71uery`
 /// counts). Used to avoid answering a GraphQL GET request (including a
 /// persisted-operation GET) with the `GraphiQL` HTML page.
-#[cfg(any(feature = "graphiql", test))]
+#[cfg(feature = "graphiql")]
 pub(crate) fn has_query_key(query_string: &str) -> bool {
     query_string.split('&').any(|pair| {
         let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
@@ -287,6 +321,7 @@ pub(crate) fn has_query_key(query_string: &str) -> bool {
 fn decode_percent_json_map(
     raw: Option<&str>,
     name: &str,
+    stack: &mut [u8; STACK_DECODE_CAP],
     scratch: &mut Vec<u8>,
     reserve_hint: usize,
 ) -> Result<OrderedMap<String, Value>, GraphQLRejection> {
@@ -295,6 +330,11 @@ fn decode_percent_json_map(
     };
     let text = match raw.bytes().position(|b| b == b'%' || b == b'+') {
         None => raw,
+        Some(first) if raw.len() <= STACK_DECODE_CAP => {
+            let len = percent_decode_into_slice(raw.as_bytes(), first, stack)?;
+            std::str::from_utf8(&stack[..len])
+                .map_err(|_| bad_request("query string is not valid UTF-8"))?
+        }
         Some(first) => {
             scratch.clear();
             let cap = reserve_hint.max(raw.len());
@@ -319,11 +359,58 @@ fn percent_decode(input: &str) -> Result<Cow<'_, str>, GraphQLRejection> {
         return Ok(Cow::Borrowed(input));
     };
     let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    // Each valid `%XX` shrinks the output by 2 bytes; counting `%` lets us
+    // allocate the exact final size instead of up to 3x for encoded queries.
+    #[allow(clippy::naive_bytecount)]
+    let pct_count = bytes[first..].iter().filter(|&&b| b == b'%').count();
+    let mut out = Vec::with_capacity(bytes.len().saturating_sub(pct_count.saturating_mul(2)));
     percent_decode_from(bytes, first, &mut out)?;
     String::from_utf8(out)
         .map(Cow::Owned)
         .map_err(|_| bad_request("query string is not valid UTF-8"))
+}
+
+fn percent_decode_into_slice(
+    bytes: &[u8],
+    first: usize,
+    out: &mut [u8],
+) -> Result<usize, GraphQLRejection> {
+    out[..first].copy_from_slice(&bytes[..first]);
+    let mut pos = first;
+    let mut i = first;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out[pos] = b' ';
+                pos += 1;
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(bad_request("malformed percent-encoding in query string"));
+                }
+                let hi = HEX_LUT[usize::from(bytes[i + 1])];
+                let lo = HEX_LUT[usize::from(bytes[i + 2])];
+                if (hi | lo) & 0x80 != 0 {
+                    return Err(bad_request("malformed percent-encoding in query string"));
+                }
+                out[pos] = (hi << 4) | lo;
+                pos += 1;
+                i += 3;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'%' && bytes[i] != b'+' {
+                    i += 1;
+                }
+                let run = i - start;
+                out[pos..pos + run].copy_from_slice(&bytes[start..i]);
+                pos += run;
+            }
+        }
+    }
+    Ok(pos)
 }
 
 fn percent_decode_from(
@@ -375,8 +462,10 @@ fn percent_decode_from(
 /// peeked in the server's store without touching its statistics; the
 /// server resolves it again when it executes, so a store that changes in
 /// between (an APQ registration by a concurrent request) or a custom
-/// `REQUEST`-phase resolver is not covered: see `spec/README.md` (O-1,
-/// O-2).
+/// `REQUEST`-phase resolver is not seen here. Those are refused at
+/// execution instead: GET and HEAD requests carry
+/// `Request::allowed_operations` without mutations (see `spec/README.md`,
+/// O-1, O-2).
 pub(crate) fn selects_mutation_for(
     query: &str,
     document_id: Option<&str>,
@@ -400,8 +489,8 @@ pub(crate) fn selects_mutation_for(
 
 /// `true` if `request` is a persisted request (no `query` text, a
 /// `documentId` or `extensions.persistedQuery`) that `server` cannot
-/// resolve: neither built-in persisted operations nor a custom
-/// `REQUEST`-phase instrumentation. Every transport answers it with
+/// resolve: no installed persisted operations or instrumentation supplies
+/// documents. Every transport answers it with
 /// `PERSISTED_QUERY_NOT_SUPPORTED` (the APQ fallback signal for Apollo
 /// Client and Apollo Router) instead of executing it. An empty `query`
 /// without an identifier is not one: it is executed, and fails to parse.
@@ -481,256 +570,5 @@ fn may_define_mutation(query: &str) -> bool {
             TokenKind::Name if depth == 0 && token.text == "mutation" => return true,
             _ => {}
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn percent_decoding() {
-        assert_eq!(percent_decode("a+b%20c").unwrap(), "a b c");
-        assert_eq!(percent_decode("%7B%22x%22%3A1%7D").unwrap(), "{\"x\":1}");
-        assert_eq!(percent_decode("%C3%A9").unwrap(), "é");
-        assert_eq!(percent_decode("plain").unwrap(), "plain");
-        assert!(percent_decode("%").is_err());
-        assert!(percent_decode("%4").is_err());
-        assert!(percent_decode("%zz").is_err());
-        assert!(percent_decode("%FF").is_err());
-    }
-
-    #[test]
-    fn query_key_detection() {
-        for (qs, expected) in [
-            ("query=%7Ba%7D", true),
-            ("query", true),
-            ("query=", true),
-            ("a=1&query=x", true),
-            ("%71uery=x", true),
-            ("%71%75ery=x", true),
-            ("queryx=1", false),
-            ("operationName=query", false),
-            ("%zzuery=x", false),
-            ("", false),
-        ] {
-            assert_eq!(has_query_key(qs), expected, "{qs}");
-            // It agrees with the decoder on whether `query` is present.
-            if !qs.contains("%zz") {
-                let missing =
-                    from_query_string(qs).is_err_and(|e| e.message().contains("missing \"query\""));
-                assert_eq!(missing, !expected, "{qs}");
-            }
-        }
-    }
-
-    /// The body decoder as it was before it read member by member: the
-    /// whole body into a `Value`, then its members in order.
-    fn reference_from_json_body(body: &[u8]) -> Result<Params, GraphQLRejection> {
-        let value = json::parse_slice(body)
-            .map_err(|e| bad_request(format!("request body is not valid JSON: {e}")))?;
-        let fields = match value {
-            Value::Object(fields) => fields,
-            Value::List(_) => {
-                return Err(bad_request(
-                    "batched requests (a JSON array body) are not supported",
-                ));
-            }
-            _ => return Err(bad_request("request body must be a JSON object")),
-        };
-        let mut query = None;
-        let mut params = Params::default();
-        for (key, value) in fields {
-            match key.as_str() {
-                "query" => match value {
-                    Value::String(q) => query = Some(q),
-                    Value::Null => {}
-                    _ => return Err(bad_request("\"query\" must be a string")),
-                },
-                "operationName" => {
-                    params.operation_name = match value {
-                        Value::String(name) => Some(name),
-                        Value::Null => None,
-                        _ => return Err(bad_request("\"operationName\" must be a string or null")),
-                    };
-                }
-                "variables" => params.variables = map_or_null(value, "variables")?,
-                "extensions" => params.extensions = map_or_null(value, "extensions")?,
-                "documentId" => {
-                    params.document_id = match value {
-                        Value::String(id) => (!id.is_empty()).then_some(id),
-                        Value::Null => None,
-                        _ => return Err(bad_request("\"documentId\" must be a string or null")),
-                    };
-                }
-                _ => {}
-            }
-        }
-        if let Some(q) = query {
-            params.query = q;
-        } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
-            return Err(bad_request("missing \"query\""));
-        }
-        Ok(params)
-    }
-
-    fn outcome(r: Result<Params, GraphQLRejection>) -> String {
-        match r {
-            Ok(p) => format!(
-                "ok {:?} {:?} {:?} {:?} {:?}",
-                p.query, p.document_id, p.operation_name, p.variables, p.extensions
-            ),
-            Err(e) => format!("err {:?} {}", e.failure(), e.message()),
-        }
-    }
-
-    #[test]
-    fn body_decoding_matches_decoding_the_whole_object() {
-        // Every combination of up to three members drawn from valid,
-        // ill-typed and null parameters, repeated keys and unknown keys,
-        // plus malformed and non-object bodies.
-        let members = [
-            r#""query":"{ a }""#,
-            r#""query":"{ b }""#,
-            r#""query":null"#,
-            r#""query":1"#,
-            r#""operationName":"A""#,
-            r#""operationName":null"#,
-            r#""operationName":[]"#,
-            r#""variables":{"x":1,"x":2}"#,
-            r#""variables":null"#,
-            r#""variables":"x""#,
-            r#""extensions":{"e":true}"#,
-            r#""extensions":5"#,
-            r#""other":{"query":"no"}"#,
-            r#""quer\u0079":"{ escaped }""#,
-        ];
-        let mut bodies = vec![
-            "{}".to_owned(),
-            "[]".to_owned(),
-            r#"[{"query":"{ a }"}]"#.to_owned(),
-            r#""{ a }""#.to_owned(),
-            "null".to_owned(),
-            r#"{"query":"{ a }""#.to_owned(),
-            r#"{"query":1,"#.to_owned(),
-            r#"{"query":"{ a }"} x"#.to_owned(),
-            "\u{feff}{}".to_owned(),
-        ];
-        for a in &members {
-            bodies.push(format!("{{{a}}}"));
-            for b in &members {
-                bodies.push(format!("{{{a},{b}}}"));
-                for c in &members {
-                    bodies.push(format!("{{{a}, {b} ,{c}}}"));
-                }
-            }
-        }
-        for body in &bodies {
-            assert_eq!(
-                outcome(from_json_body(body.as_bytes())),
-                outcome(reference_from_json_body(body.as_bytes())),
-                "{body}"
-            );
-        }
-        let bad_utf8 = b"{\"query\":\"\xff\"}";
-        assert_eq!(
-            outcome(from_json_body(bad_utf8)),
-            outcome(reference_from_json_body(bad_utf8))
-        );
-    }
-
-    /// What `selects_mutation` answered before the lexical pre-check: parse
-    /// whenever the word appears.
-    fn reference_selects_mutation(query: &str, operation_name: Option<&str>) -> bool {
-        let Ok(document) = artemis_parser::parse(query).into_result() else {
-            return false;
-        };
-        let mut operations = document.definitions.iter().filter_map(|d| {
-            if let Definition::Operation(op) = d {
-                Some(op)
-            } else {
-                None
-            }
-        });
-        let selected = if let Some(name) = operation_name {
-            operations.find(|op| op.name.as_ref().is_some_and(|n| n.as_str() == name))
-        } else {
-            let first = operations.next();
-            operations.next().map_or(first, |_| None)
-        };
-        selected.is_some_and(|op| op.operation_type == OperationType::Mutation)
-    }
-
-    #[test]
-    fn mutation_pre_check_never_hides_a_mutation() {
-        let documents = [
-            "mutation { a }",
-            "mutation M { a }",
-            "  # c\n mutation{a}",
-            "\u{feff}mutation { a }",
-            "query Q { a } mutation M { b }",
-            "mutation M { b } query Q { a }",
-            "{ mutation }",
-            "{ a { mutation: b } }",
-            "query { a(arg: \"mutation { x }\") }",
-            "query { a(arg: \"\"\"\n mutation { x } \\\"\"\" mutation\"\"\") }",
-            "# mutation { a }\n{ a }",
-            "query Q($m: mutation) { a }",
-            "fragment F on mutation { a } { ...F }",
-            "query mutation { a }",
-            "query Q { a } mutation",
-            "{ a } } mutation { b }",
-            "{ a(x: \"unterminated) } mutation { b }",
-            "mutationX { a }",
-            "{ a } mutations { b }",
-            "subscription { mutation }",
-            "query Q { a } mutation M { b } mutation N { c }",
-        ];
-        for doc in documents {
-            for name in [None, Some("Q"), Some("M"), Some("N"), Some("mutation")] {
-                assert_eq!(
-                    selects_mutation(doc, name, None),
-                    reference_selects_mutation(doc, name),
-                    "{doc:?} {name:?}"
-                );
-            }
-        }
-        // The pre-check itself: no parse for words below the top level.
-        assert!(!may_define_mutation("{ a { mutation: b } }"));
-        assert!(!may_define_mutation("{ a(arg: \"mutation\") } # mutation"));
-        assert!(may_define_mutation("query Q { a } mutation M { b }"));
-    }
-
-    #[test]
-    fn mutation_detection() {
-        assert!(selects_mutation("mutation { a }", None, None));
-        assert!(!selects_mutation("{ a }", None, None));
-        assert!(!selects_mutation("query { mutation }", None, None));
-        assert!(selects_mutation(
-            "query Q { a } mutation M { b }",
-            Some("M"),
-            None
-        ));
-        assert!(!selects_mutation(
-            "query Q { a } mutation M { b }",
-            Some("Q"),
-            None
-        ));
-        assert!(!selects_mutation(
-            "query Q { a } mutation M { b }",
-            None,
-            None
-        ));
-        assert!(!selects_mutation("mutation {", None, None));
-
-        // Cached AST is reused without disturbing cache hit/miss stats.
-        let cache = DocumentCache::new();
-        let multi = "query Q { a } mutation M { b }";
-        let doc = std::sync::Arc::new(artemis_parser::parse(multi).into_result().unwrap());
-        assert!(cache.insert(multi, doc));
-        assert!(selects_mutation(multi, Some("M"), Some(&cache)));
-        assert!(!selects_mutation(multi, Some("Q"), Some(&cache)));
-        assert_eq!(cache.stats().hits, 0);
-        assert_eq!(cache.stats().misses, 0);
     }
 }

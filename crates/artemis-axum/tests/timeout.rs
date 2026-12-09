@@ -67,7 +67,7 @@ async fn http_execution_timeout_returns_504_and_uses_tokio_timer_under_paused_ti
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_secs(5)))
-        .query_async("slow", move |_| {
+        .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
                 let _flag = flag;
@@ -108,7 +108,7 @@ async fn http_context_async_timeout_returns_504_and_drops_hook() {
         .build()
         .unwrap();
 
-    let svc = GraphQL::new(server).context_async(move |_parts, req| {
+    let svc = GraphQL::new(server).context(move |_parts, req| {
         let flag = DropFlag(Arc::clone(&hd));
         async move {
             let _flag = flag;
@@ -159,14 +159,14 @@ async fn http_shared_deadline_spans_context_and_execution() {
     let server = Server::builder()
         .sdl("type Query { work: String! }")
         .timeout(Some(Duration::from_millis(80)))
-        .query_async("work", |_| async {
+        .query("work", |_| async {
             tokio::time::sleep(Duration::from_millis(55)).await;
             Ok("done")
         })
         .build()
         .unwrap();
 
-    let svc = GraphQL::new(server).context_async(|_parts, req| async move {
+    let svc = GraphQL::new(server).context(|_parts, req| async move {
         tokio::time::sleep(Duration::from_millis(50)).await;
         Ok(req)
     });
@@ -181,7 +181,7 @@ async fn http_shared_deadline_spans_context_and_execution() {
 async fn per_request_timeout_from_http_header_and_endpoint_override() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
-        .query_async("slow", |_| async {
+        .query("slow", |_| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok("done")
         })
@@ -221,7 +221,7 @@ async fn graphql_request_extractor_returns_504_on_timeout() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_millis(25)))
-        .query_async("slow", |_| async {
+        .query("slow", |_| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok("done")
         })
@@ -247,7 +247,7 @@ async fn multipart_incremental_timeout_mid_stream_aborts_and_closes_cleanly() {
         .incremental_delivery(true)
         .timeout(Some(Duration::from_millis(35)))
         .query("fast", |_| Ok("now"))
-        .query_async("slow", move |_| {
+        .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
                 let _flag = flag;
@@ -290,7 +290,7 @@ async fn sse_query_times_out_while_live_subscription_survives() {
     let server = Server::builder()
         .sdl("type Query { slow: String! } type Subscription { ticks: Int! }")
         .timeout(Some(Duration::from_millis(30)))
-        .query_async("slow", |_| async {
+        .query("slow", |_| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok("never")
         })
@@ -387,7 +387,7 @@ async fn ws_query_times_out_and_drops_resolver() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_millis(30)))
-        .query_async("slow", move |_| {
+        .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
                 let _flag = flag;

@@ -20,7 +20,7 @@ struct PartialList;
 
 impl FieldResolver for PartialList {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::pending(async move {
+        ResolveFuture::pending_value(async move {
             ctx.add_error_at(
                 &[PathSegment::Index(1)],
                 FieldError::new("item 1 failed").with_extension("code", Value::from("BOOM")),

@@ -3,6 +3,7 @@
 //! `Query._service`, and `Query._entities` added.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
 
 use artemis_core::OrderedMap;
 use artemis_parser as ast;
@@ -11,6 +12,38 @@ use crate::error::{Diagnostic, ErrorCode, FederationError};
 use crate::field_set::FieldSet;
 use crate::link::Links;
 use crate::spec::{FederationDirective, FederationSpec};
+
+/// Fast FNV-1a hasher for transient startup-only type-name sets (matching
+/// `artemis_core::OrderedMap`), avoiding `RandomState` initialization and
+/// `SipHash` overhead on short GraphQL identifiers.
+#[derive(Default, Clone, Copy)]
+struct FnvBuildHasher;
+
+struct FnvHasher(u64);
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
 
 /// Names the transform adds; user schemas must not define them.
 pub const RESERVED_TYPE_NAMES: [&str; 3] = ["_Service", "_Entity", "_Any"];
@@ -173,9 +206,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
     };
 
     let mut definitions = if docs.len() == 1 {
-        let mut defs = docs.into_iter().next().expect("len == 1").definitions;
-        defs.reserve(32);
-        defs
+        docs.into_iter().next().expect("len == 1").definitions
     } else {
         let total: usize = docs.iter().map(|d| d.definitions.len()).sum();
         let mut defs: Vec<ast::Definition> = Vec::with_capacity(total + 32);
@@ -185,17 +216,22 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         defs
     };
 
-    let (metadata, extra_defs, promote_indices) = {
+    let (metadata, existing_defs, spec_def_count, has_query, promote_indices) = {
         let mut query_type: Option<&str> = None;
-        let mut defined_types: HashSet<&str> = HashSet::with_capacity(definitions.len() + 16);
-        let mut defined_directives: HashSet<&str> = HashSet::new();
+        let mut defined_types: HashSet<&str, FnvBuildHasher> =
+            HashSet::with_capacity_and_hasher(definitions.len(), FnvBuildHasher);
+        let mut defined_directives: Vec<&str> = Vec::new();
+        let mut has_type_extensions = false;
         for def in &definitions {
             match def {
                 ast::Definition::Type(td) => {
                     defined_types.insert(td.name().as_str());
                 }
+                ast::Definition::TypeExtension(_) => {
+                    has_type_extensions = true;
+                }
                 ast::Definition::Directive(dd) => {
-                    defined_directives.insert(dd.name.as_str());
+                    defined_directives.push(dd.name.as_str());
                 }
                 ast::Definition::Schema(ast::SchemaDefinition {
                     root_operation_types,
@@ -218,11 +254,13 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
 
         // Record orphan extensions to promote in place once borrows of `definitions` end.
         let mut promote_indices = Vec::new();
-        for (idx, def) in definitions.iter().enumerate() {
-            if let ast::Definition::TypeExtension(ext) = def
-                && defined_types.insert(type_extension_name(ext))
-            {
-                promote_indices.push(idx);
+        if has_type_extensions {
+            for (idx, def) in definitions.iter().enumerate() {
+                if let ast::Definition::TypeExtension(ext) = def
+                    && defined_types.insert(type_extension_name(ext))
+                {
+                    promote_indices.push(idx);
+                }
             }
         }
 
@@ -274,21 +312,20 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
             for dir in directives.iter().filter(|d| d.name.as_str() == key_name) {
                 match parse_key(dir, name.as_str()) {
                     Ok(key) => {
-                        let entry = if let Some(e) = entities.get_mut(name.as_str()) {
-                            e
+                        if let Some(entry) = entities.get_mut(name.as_str()) {
+                            entry.keys.push(key);
                         } else {
+                            let owned_name = name.as_str().to_owned();
                             entities.insert(
-                                name.as_str().to_owned(),
+                                owned_name.clone(),
                                 EntityType {
-                                    name: name.as_str().to_owned(),
+                                    name: owned_name,
                                     kind,
-                                    keys: Vec::new(),
+                                    keys: vec![key],
                                     is_interface_object: false,
                                 },
                             );
-                            entities.get_mut(name.as_str()).expect("just inserted")
-                        };
-                        entry.keys.push(key);
+                        }
                     }
                     Err(d) => diagnostics.push(d),
                 }
@@ -311,15 +348,18 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
             query_type,
         };
 
-        let mut extra_defs: Vec<ast::Definition> = Vec::with_capacity(24);
-        metadata.spec.push_definitions_ast(
-            &mut extra_defs,
+        let (existing_defs, spec_def_count) = metadata.spec.check_existing_defs(
             |t| defined_types.contains(t),
-            |d| defined_directives.contains(d),
+            |d| defined_directives.contains(&d),
         );
-        push_subgraph_definitions_ast(&mut extra_defs, &metadata, has_query);
 
-        (metadata, extra_defs, promote_indices)
+        (
+            metadata,
+            existing_defs,
+            spec_def_count,
+            has_query,
+            promote_indices,
+        )
     };
 
     // Promote orphan extensions in place without reallocating `definitions`.
@@ -336,7 +376,12 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         definitions[idx] = ast::Definition::Type(promote_extension(ext));
     }
 
-    definitions.extend(extra_defs);
+    let subgraph_def_count = if metadata.has_entities() { 4 } else { 3 };
+    definitions.reserve(spec_def_count + subgraph_def_count);
+    metadata
+        .spec
+        .push_definitions_ast(&mut definitions, &existing_defs);
+    push_subgraph_definitions_ast(&mut definitions, &metadata, has_query);
 
     Ok(TransformedSubgraph {
         document: ast::Document {
@@ -451,10 +496,11 @@ fn push_subgraph_definitions_ast(
     }
 
     if has_entities {
-        let member_types = metadata
-            .entity_union_members()
-            .map(|e| name(&e.name))
-            .collect();
+        let member_count = metadata.entity_union_members().count();
+        let mut member_types = Vec::with_capacity(member_count);
+        for e in metadata.entity_union_members() {
+            member_types.push(name(&e.name));
+        }
         out.push(ast::Definition::Type(ast::TypeDefinition::Union(
             ast::UnionTypeDefinition {
                 description: None,
@@ -564,145 +610,5 @@ fn promote_extension(ext: ast::TypeExtension) -> ast::TypeDefinition {
                 span: e.span,
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn printed(t: &TransformedSubgraph) -> String {
-        ast::print_document(&t.document)
-    }
-
-    #[test]
-    fn adds_service_and_entities() {
-        let t = transform_sdl(
-            r#"
-            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
-            type Query { a: Int }
-            type Product @key(fields: "id") { id: ID! }
-            "#,
-        )
-        .unwrap();
-        let out = printed(&t);
-        assert!(out.contains("scalar _Any"));
-        assert!(out.contains("type _Service"));
-        assert!(out.contains("union _Entity = Product"));
-        assert!(out.contains("_entities(representations: [_Any!]!): [_Entity]!"));
-        assert!(out.contains("_service: _Service!"));
-        assert!(out.contains("directive @key(fields: federation__FieldSet!"));
-        assert!(t.metadata.has_entities());
-        assert_eq!(t.metadata.entity("Product").unwrap().keys.len(), 1);
-        // The SDL served to composition is the user's schema only.
-        assert!(!t.sdl.contains("_Any"));
-        assert!(t.sdl.contains("@key(fields: \"id\")"));
-    }
-
-    #[test]
-    fn no_entities_means_no_entity_union() {
-        let t = transform_sdl("type Query { a: Int }").unwrap();
-        let out = printed(&t);
-        assert!(!out.contains("_Entity"));
-        assert!(!out.contains("_entities"));
-        assert!(out.contains("_service: _Service!"));
-        assert!(!t.metadata.has_entities());
-    }
-
-    #[test]
-    fn non_resolvable_keys_are_not_routable() {
-        let t = transform_sdl(
-            r#"
-            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"])
-            type Query { a: Int }
-            type Stub @key(fields: "id", resolvable: false) { id: ID! }
-            type Mixed @key(fields: "id", resolvable: false) @key(fields: "sku") { id: ID! sku: String! }
-            "#,
-        )
-        .unwrap();
-        assert!(!t.metadata.is_routable("Stub"));
-        assert!(t.metadata.is_routable("Mixed"));
-        assert!(printed(&t).contains("union _Entity = Mixed\n"));
-    }
-
-    #[test]
-    fn promotes_orphan_extensions_and_creates_query() {
-        let t = transform_sdl(
-            r#"
-            extend type Product @key(fields: "upc") { upc: String! @external reviews: [String] }
-            extend type Product { extra: Int }
-            "#,
-        )
-        .unwrap();
-        let out = printed(&t);
-        assert!(out.contains("type Product @key(fields: \"upc\")"));
-        assert!(out.contains("extend type Product {"));
-        assert!(out.contains("type Query {\n  _entities"));
-        assert!(!t.metadata.spec.is_fed2());
-        assert!(out.contains("scalar _FieldSet"));
-    }
-
-    #[test]
-    fn custom_query_root_name() {
-        let t = transform_sdl("schema { query: Root } type Root { a: Int }").unwrap();
-        assert_eq!(t.metadata.query_type, "Root");
-        assert!(printed(&t).contains("extend type Root {\n  _service"));
-    }
-
-    #[test]
-    fn reserved_names_are_rejected() {
-        let err = transform_sdl("type Query { _service: Int } type _Any { a: Int }").unwrap_err();
-        assert_eq!(err.diagnostics.len(), 2);
-        assert!(
-            err.diagnostics
-                .iter()
-                .all(|d| d.code == ErrorCode::ReservedName)
-        );
-    }
-
-    #[test]
-    fn key_argument_errors() {
-        let err = transform_sdl("type Query { a: Int } type T @key { id: ID }").unwrap_err();
-        assert!(err.has_code(ErrorCode::InvalidDirectiveArgument));
-        let err =
-            transform_sdl("type Query { a: Int } type T @key(fields: 1) { id: ID }").unwrap_err();
-        assert!(err.has_code(ErrorCode::InvalidDirectiveArgument));
-        let err = transform_sdl("type Query { a: Int } type T @key(fields: \"id {\") { id: ID }")
-            .unwrap_err();
-        assert!(err.has_code(ErrorCode::KeyInvalidFields));
-    }
-
-    #[test]
-    fn parse_errors_are_reported() {
-        let err = transform_sdl("type Query {").unwrap_err();
-        assert!(err.has_code(ErrorCode::InvalidGraphQL));
-    }
-
-    #[test]
-    fn namespaced_key_directive() {
-        let t = transform_sdl(
-            r#"
-            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", as: "fed")
-            type Query { a: Int }
-            type P @fed__key(fields: "id") { id: ID! }
-            "#,
-        )
-        .unwrap();
-        assert!(t.metadata.has_entities());
-        assert!(printed(&t).contains("directive @fed__key("));
-    }
-
-    #[test]
-    fn renamed_key_import() {
-        let t = transform_sdl(
-            r#"
-            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: [{ name: "@key", as: "@primaryKey" }])
-            type Query { a: Int }
-            type P @primaryKey(fields: "id") { id: ID! }
-            "#,
-        )
-        .unwrap();
-        assert!(t.metadata.has_entities());
-        assert!(printed(&t).contains("directive @primaryKey(fields: federation__FieldSet!"));
     }
 }

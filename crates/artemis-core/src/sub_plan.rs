@@ -38,7 +38,7 @@ use crate::map::OrderedMap;
 use crate::resolver::{RequestData, ResolverRegistry};
 use crate::subscription::EventScope;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef, is_introspection_type};
-use crate::value::Value;
+use crate::value::{ObjectField, Value};
 
 /// Maximum nesting depth compiled into a [`CompiledSubPlan`] (prevents
 /// runaway recursion on unvalidated cyclic fragments).
@@ -975,6 +975,11 @@ fn complete_value_borrowed(
     }
 }
 
+enum TypedAccess<'a> {
+    Unique(&'a mut dyn crate::value::TypedObject),
+    Shared(&'a dyn crate::value::TypedObject),
+}
+
 #[allow(clippy::too_many_lines)]
 fn complete_object_owned(
     schema: &Schema,
@@ -983,8 +988,64 @@ fn complete_object_owned(
     path: &PlanPath<'_, '_>,
     errors: &mut Vec<GraphQLError>,
 ) -> Result<Value, NullBubble> {
-    let Value::Object(mut parent_map) = value else {
-        return complete_object_borrowed(schema, obj_plan, &value, path, errors);
+    let mut parent_map = match value {
+        Value::Object(map) => map,
+        Value::Typed(mut arc) => {
+            if !obj_plan.unique_fields {
+                return complete_object_borrowed(
+                    schema,
+                    obj_plan,
+                    &Value::Typed(arc),
+                    path,
+                    errors,
+                );
+            }
+            let obj = schema.object_at(obj_plan.type_idx);
+            let fields = &obj_plan.fields;
+            let mut entries = Vec::with_capacity(fields.len());
+            let mut bubbled = false;
+            let mut access = match std::sync::Arc::get_mut(&mut arc) {
+                Some(typed) => TypedAccess::Unique(typed),
+                None => TypedAccess::Shared(arc.as_ref()),
+            };
+            for f in fields {
+                let response_name = f.response_name(obj);
+                if matches!(f.kind, SubPlanKind::Typename) {
+                    entries.push((response_name.to_owned(), Value::String(obj.name.clone())));
+                    continue;
+                }
+                let field_name = f.field_name(obj);
+                let raw_val = match &mut access {
+                    TypedAccess::Unique(typed) => {
+                        typed.take_field(field_name).unwrap_or(Value::Null)
+                    }
+                    TypedAccess::Shared(typed) => typed
+                        .field(field_name)
+                        .map_or(Value::Null, ObjectField::into_value),
+                };
+                let field_path = PlanPath::Field(path, response_name);
+                match complete_value_owned(
+                    schema,
+                    &f.kind,
+                    f.non_null,
+                    &obj.name,
+                    field_name,
+                    f.location.to_option(),
+                    &field_path,
+                    raw_val,
+                    errors,
+                ) {
+                    Ok(v) => entries.push((response_name.to_owned(), v)),
+                    Err(NullBubble) => bubbled = true,
+                }
+            }
+            return if bubbled {
+                Err(NullBubble)
+            } else {
+                Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
+            };
+        }
+        other => return complete_object_borrowed(schema, obj_plan, &other, path, errors),
     };
     if !obj_plan.unique_fields {
         return complete_object_borrowed(
@@ -1148,21 +1209,39 @@ fn complete_object_borrowed(
             continue;
         }
         let field_name = f.field_name(obj);
-        let raw_val = parent_map
-            .and_then(|m| m.get(field_name))
-            .unwrap_or(&Value::Null);
         let field_path = PlanPath::Field(path, response_name);
-        match complete_value_borrowed(
-            schema,
-            &f.kind,
-            f.non_null,
-            &obj.name,
-            field_name,
-            f.location.to_option(),
-            &field_path,
-            raw_val,
-            errors,
-        ) {
+        let completed = if let Value::Typed(typed) = value {
+            let raw_val = typed
+                .field(field_name)
+                .map_or(Value::Null, ObjectField::into_value);
+            complete_value_owned(
+                schema,
+                &f.kind,
+                f.non_null,
+                &obj.name,
+                field_name,
+                f.location.to_option(),
+                &field_path,
+                raw_val,
+                errors,
+            )
+        } else {
+            let raw_val = parent_map
+                .and_then(|m| m.get(field_name))
+                .unwrap_or(&Value::Null);
+            complete_value_borrowed(
+                schema,
+                &f.kind,
+                f.non_null,
+                &obj.name,
+                field_name,
+                f.location.to_option(),
+                &field_path,
+                raw_val,
+                errors,
+            )
+        };
+        match completed {
             Ok(v) => result_map.push_unique(response_name.to_owned(), v),
             Err(NullBubble) => bubbled = true,
         }

@@ -18,11 +18,12 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, enum_value, input_field, input_field_ref,
-    input_object, unknown_enum_value,
+    AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
+    enum_value, input_field, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -81,6 +82,18 @@ impl IntoValue for Currency {
     }
 }
 
+impl AsFieldValue for Currency {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Enum(self.graphql_name())
+    }
+}
+
+impl TakeFieldValue for Currency {
+    fn take_field_value(&mut self) -> Value {
+        (*self).into_value()
+    }
+}
+
 // ----------------------------------------------------------------------
 // Input objects
 // ----------------------------------------------------------------------
@@ -130,18 +143,67 @@ pub struct Money {
     pub formatted: String,
 }
 
+impl TypedObject for Money {
+    fn type_name(&self) -> &'static str {
+        "Money"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "amount" => Some(AsFieldValue::as_field_value(&self.amount)),
+            "currency" => Some(AsFieldValue::as_field_value(&self.currency)),
+            "formatted" => Some(AsFieldValue::as_field_value(&self.formatted)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "amount" => Some(TakeFieldValue::take_field_value(&mut self.amount)),
+            "currency" => Some(TakeFieldValue::take_field_value(&mut self.currency)),
+            "formatted" => Some(TakeFieldValue::take_field_value(&mut self.formatted)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(3);
+        map.insert(String::from("amount"), AsFieldValue::as_field_value(&self.amount).into_value());
+        map.insert(String::from("currency"), AsFieldValue::as_field_value(&self.currency).into_value());
+        map.insert(String::from("formatted"), AsFieldValue::as_field_value(&self.formatted).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Money {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("amount", self.amount.into_value()),
-            ("currency", self.currency.into_value()),
-            ("formatted", self.formatted.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Money {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Money {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Money")?;
         Ok(Self {
             amount: input_field(object, "Money", "amount")?,
@@ -170,80 +232,77 @@ pub struct Product {
     pub created_at: DateTime,
 }
 
+impl TypedObject for Product {
+    fn type_name(&self) -> &'static str {
+        "Product"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "sku" => Some(AsFieldValue::as_field_value(&self.sku)),
+            "title" => Some(AsFieldValue::as_field_value(&self.title)),
+            "description" => Some(AsFieldValue::as_field_value(&self.description)),
+            "inStock" => Some(AsFieldValue::as_field_value(&self.in_stock)),
+            "createdAt" => Some(AsFieldValue::as_field_value(&self.created_at)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "sku" => Some(TakeFieldValue::take_field_value(&mut self.sku)),
+            "title" => Some(TakeFieldValue::take_field_value(&mut self.title)),
+            "description" => Some(TakeFieldValue::take_field_value(&mut self.description)),
+            "inStock" => Some(TakeFieldValue::take_field_value(&mut self.in_stock)),
+            "createdAt" => Some(TakeFieldValue::take_field_value(&mut self.created_at)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(6);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
+        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
+        map.insert(String::from("description"), AsFieldValue::as_field_value(&self.description).into_value());
+        map.insert(String::from("inStock"), AsFieldValue::as_field_value(&self.in_stock).into_value());
+        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("sku", self.sku.into_value()),
-            ("title", self.title.into_value()),
-            ("description", self.description.into_value()),
-            ("inStock", self.in_stock.into_value()),
-            ("createdAt", self.created_at.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Product {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(ProductRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct ProductRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl<'a> ProductRef<'a> {
-    /// Read the field `id`.
-    pub fn id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "id")
-    }
-
-    /// Read the field `sku`.
-    pub fn sku(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "sku")
-    }
-
-    /// Read the field `title`.
-    pub fn title(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "title")
-    }
-
-    /// Read the field `description`.
-    pub fn description(self) -> Result<Option<&'a str>, Error> {
-        input_field_ref(self.object, "Product", "description")
-    }
-
-    /// Read the field `inStock`.
-    pub fn in_stock(self) -> Result<bool, Error> {
-        input_field(self.object, "Product", "inStock")
-    }
-
-    /// Read the field `createdAt`.
-    pub fn created_at(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "createdAt")
-    }
-}
-
-impl<'a> FromValueRef<'a> for ProductRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Product")? })
-    }
-}
-
-impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: ProductRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<ProductRef<'_>> for Product {
-    type Error = Error;
-
-    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Product")?;
         Ok(Self {
             id: input_field(object, "Product", "id")?,
             sku: input_field(object, "Product", "sku")?,
@@ -291,10 +350,20 @@ impl IntoValue for Node {
     }
 }
 
+impl AsFieldValue for Node {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for Node {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Node")?;
-        match object.get("__typename").and_then(Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "Node")?.get("__typename").and_then(Value::as_str)
+        };
+        match typename {
             Some("Product") => Product::from_value(value).map(Self::Product),
             other => Err(unknown_abstract_type("Node", other)),
         }
@@ -405,7 +474,7 @@ pub trait ProductResolvers {
     fn price(
         &self,
         ctx: &Ctx<'_>,
-        parent: ProductRef<'_>,
+        parent: &Product,
         args: ProductPriceArgs,
     ) -> Result<Money, Error>;
 }
@@ -501,9 +570,7 @@ where
     R: ProductResolvers + Send + Sync + 'static,
 {
     builder.resolver("Product", "price", move |ctx| {
-        let parent = ProductRef::from_value_ref(ctx.parent())?;
-        let args = ProductPriceArgs::from_ctx(&ctx)?;
-        resolvers.price(&ctx, parent, args)
+        resolvers.price(&ctx, ctx.parent::<Product>()?, ProductPriceArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -512,7 +579,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Product", move |ctx, representation| {
+    builder.entity("Product", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }

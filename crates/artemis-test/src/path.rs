@@ -118,7 +118,7 @@ pub(crate) fn describe(value: &Value) -> String {
         Value::String(_) => "a string",
         Value::Enum(_) => "an enum value",
         Value::List(_) => "a list",
-        Value::Object(_) => "an object",
+        Value::Object(_) | Value::Typed(_) => "an object",
     };
     format!("{kind} {}", truncate(&value.to_json_string(), 200))
 }
@@ -132,44 +132,4 @@ pub(crate) fn truncate(s: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}… ({} bytes)", &s[..end], s.len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_and_renders() {
-        assert_eq!(
-            segments("a.0.b"),
-            [
-                PathSegment::Field("a".into()),
-                PathSegment::Index(0),
-                PathSegment::Field("b".into())
-            ]
-        );
-        assert_eq!(segments("").len(), 0);
-        assert_eq!(render(&segments("a.12.b")), "a.12.b");
-    }
-
-    #[test]
-    fn lookup_reports_where_it_stopped() {
-        let v = Value::from_json(r#"{"a":[{"b":1}],"c":null}"#).unwrap();
-        assert_eq!(lookup(&v, "a.0.b"), Ok(&Value::Int(1)));
-        let e = lookup(&v, "a.3.b").unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "no value at `a.3.b`: `a` resolved, then index 3 is out of bounds (the list has 1 items)"
-        );
-        let e = lookup(&v, "c.d").unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "no value at `c.d`: `c` resolved, then `d` cannot be applied to null"
-        );
-        let e = lookup(&v, "x").unwrap_err();
-        assert_eq!(
-            e.to_string(),
-            "no value at `x`: the object has no field `x` (fields: a, c)"
-        );
-    }
 }

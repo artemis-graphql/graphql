@@ -28,7 +28,7 @@ parser and dataloader crates.
 | `artemis-dataloader` | Batching and caching | java-dataloader |
 | `artemis-federation` | Subgraph spec: `_service`, `_entities`, federation directives | federation-jvm |
 | `artemis-server` | Schema-first framework: SDL plus resolver registration | DGS / Spring GraphQL |
-| `artemis-macros` | Proc macros for resolvers, entities and derives | DGS annotations |
+| `artemis-schema-first` | Schema-first proc macros for resolvers, entities and derives | DGS annotations |
 | `artemis-codegenerator` | `build.rs` codegen from SDL to Rust types and resolver traits | DGS codegen |
 | `artemis-axum` | HTTP transport | Spring MVC / WebFlux layer |
 | `artemis-opentelemetry` | Optional OpenTelemetry tracing instrumentation (API crate only) | Micrometer / OTel GraphQL instrumentation |
@@ -41,9 +41,9 @@ artemis-parser
     └── artemis-core ──────────────┐
             ├── artemis-federation │
             │       └── artemis-server ── artemis-axum
-            │               ├── artemis-macros
             │               └── artemis-dataloader
             ├── artemis-opentelemetry (also uses artemis-parser, opentelemetry API)
+            ├── artemis-schema-first (proc macros targeting artemis-server; uses artemis-macros-impl)
             └── artemis-codegenerator (also uses artemis-parser)
 ```
 
@@ -62,7 +62,7 @@ crates/
   artemis-dataloader/
   artemis-federation/
   artemis-server/
-  artemis-macros/
+  artemis-schema-first/
   artemis-codegenerator/
   artemis-axum/
   artemis-opentelemetry/
@@ -133,7 +133,7 @@ examples/
 - Custom scalars and directive wiring.
 - Error mapping from Rust errors to GraphQL errors with extensions.
 
-### artemis-macros
+### artemis-schema-first
 
 - `#[resolver]`-style attributes that generate registration code and argument
   extraction.
@@ -197,7 +197,7 @@ batches), allocation counters, and percentile-reporting helpers.
 | `artemis-dataloader` | `load` / `load_many` enqueue, unique vs high-duplication keys, cache hit vs miss, `max_batch_size` splitting, `dispatch()` / `dispatch_all()` across 10–10k keys and nested levels | Per-key overhead (ns/key), dispatch latency & p99, allocs per key/batch |
 | `artemis-federation` | Subgraph schema transformation, `_service { sdl }` output, `_entities` routing & `_Any` coercion across 1–1k representations (single-type and mixed-type batches, `@requires` resolution) | Startup transform time, per-entity routing latency (µs), allocs per representation |
 | `artemis-server` | Startup SDL load & resolver verification; per-request execution with context, DI, dataloader scoping, dynamic resolver dispatch, custom scalars, and error mapping | Framework latency & allocation delta vs raw `artemis-core` (abstraction tax), p50/p99 |
-| `artemis-macros` | Direct macro-expansion benches over representative token streams (resolvers, entities, derives) + `cargo build --timings`; runtime execution of macro-generated code vs hand-written `artemis-server` registrations | Macro expansion latency (µs–ms); runtime overhead delta vs hand-written API |
+| `artemis-schema-first` | Direct macro-expansion benches over representative token streams (resolvers, entities, derives) + `cargo build --timings`; runtime execution of macro-generated code vs hand-written `artemis-server` registrations | Macro expansion latency (µs–ms); runtime overhead delta vs hand-written API |
 | `artemis-codegenerator` | SDL-to-Rust code generation across small, medium, and large schemas; runtime execution through generated resolver traits/types vs dynamic `artemis-server` | Build-time generation latency & memory; runtime overhead delta vs dynamic API |
 | `artemis-axum` | In-process `tower::Service` calls and loopback HTTP concurrency tests: POST JSON, GET query params, `application/graphql-response+json` encoding, error responses, and (later) WS/SSE frame throughput | Latency percentiles (p50/p95/p99/p99.9), req/s, transport/JSON delta vs `artemis-server` |
 | `artemis-opentelemetry` | Query execution uninstrumented vs OpenTelemetry spans (`FieldSpans::Disabled`, `NonTrivial`, `All`) with no-op SDK provider | Latency (µs) and allocs/field delta vs uninstrumented execution |
@@ -221,7 +221,7 @@ batches), allocation counters, and percentile-reporting helpers.
 5. **Server and HTTP.** `artemis-server` with runtime resolver registration and
    `artemis-axum`, each with harnesses tracking abstraction and transport
    overhead. The `examples/subgraph` service runs end to end.
-6. **Macros and codegen.** `artemis-macros` and `artemis-codegenerator` on top of the
+6. **Macros and codegen.** `artemis-schema-first` and `artemis-codegenerator` on top of the
    runtime API, so the framework is usable without them, with compile-time /
    expansion and generated-code overhead benchmarks.
 7. **Subscriptions and incremental delivery.** Streams in core, WebSocket and

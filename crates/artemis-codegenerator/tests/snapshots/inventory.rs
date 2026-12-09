@@ -18,13 +18,13 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap,
-    Registration, Representation, ServerBuilder, Value, codes, input_field, input_field_ref,
-    input_object,
+    AsFieldValue, AsyncEntityResolver, AsyncResolver, Ctx, EntityCtx, Error, FromValue, IntoValue,
+    ObjectField, OrderedMap, Registration, Representation, ServerBuilder, StreamItem,
+    TakeFieldValue, TypedObject, Value, codes, input_field, input_object, stream::Stream,
 };
 
 // ----------------------------------------------------------------------
@@ -53,78 +53,76 @@ pub struct Product {
     pub stock: i32,
     /// The field `updatedAt`.
     pub updated_at: DateTime,
-    /// Not in the schema: carried in the object value as `warehouseCode` for resolvers to read (`Config::extra_field`).
+    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` key `warehouseCode`).
     pub warehouse_code: String,
+}
+
+#[allow(clippy::clone_on_copy)]
+impl TypedObject for Product {
+    fn type_name(&self) -> &'static str {
+        "Product"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "sku" => Some(AsFieldValue::as_field_value(&self.sku)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "stock" => Some(AsFieldValue::as_field_value(&self.stock)),
+            "updatedAt" => Some(ObjectField::Owned(self.updated_at.clone().into_value())),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "sku" => Some(TakeFieldValue::take_field_value(&mut self.sku)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "stock" => Some(TakeFieldValue::take_field_value(&mut self.stock)),
+            "updatedAt" => Some(self.updated_at.clone().into_value()),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(4);
+        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map.insert(String::from("stock"), AsFieldValue::as_field_value(&self.stock).into_value());
+        map.insert(String::from("updatedAt"), self.updated_at.clone().into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
 }
 
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("sku", self.sku.into_value()),
-            ("name", self.name.into_value()),
-            ("stock", self.stock.into_value()),
-            ("updatedAt", self.updated_at.into_value()),
-            ("warehouseCode", self.warehouse_code.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Product {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(ProductRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Product`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct ProductRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl<'a> ProductRef<'a> {
-    /// Read the field `sku`.
-    pub fn sku(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "sku")
-    }
-
-    /// Read the field `name`.
-    pub fn name(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "name")
-    }
-
-    /// Read the field `stock`.
-    pub fn stock(self) -> Result<i32, Error> {
-        input_field(self.object, "Product", "stock")
-    }
-
-    /// Read the field `updatedAt`.
-    pub fn updated_at(self) -> Result<DateTime, Error> {
-        input_field(self.object, "Product", "updatedAt")
-    }
-
-    /// Not in the schema: carried in the object value as `warehouseCode` for resolvers to read (`Config::extra_field`).
-    pub fn warehouse_code(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Product", "warehouseCode")
-    }
-}
-
-impl<'a> FromValueRef<'a> for ProductRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Product")? })
-    }
-}
-
-impl<'a> From<ProductRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: ProductRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<ProductRef<'_>> for Product {
-    type Error = Error;
-
-    fn try_from(value: ProductRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Product")?;
         Ok(Self {
             sku: input_field(object, "Product", "sku")?,
             name: input_field(object, "Product", "name")?,
@@ -142,14 +140,61 @@ pub struct Viewer {
     pub id: String,
 }
 
+impl TypedObject for Viewer {
+    fn type_name(&self) -> &'static str {
+        "Viewer"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Viewer {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Viewer {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Viewer {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Viewer")?;
         Ok(Self {
             id: input_field(object, "Viewer", "id")?,
@@ -166,14 +211,64 @@ pub struct Warehouse {
     pub city: String,
 }
 
+impl TypedObject for Warehouse {
+    fn type_name(&self) -> &'static str {
+        "Warehouse"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "code" => Some(AsFieldValue::as_field_value(&self.code)),
+            "city" => Some(AsFieldValue::as_field_value(&self.city)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "code" => Some(TakeFieldValue::take_field_value(&mut self.code)),
+            "city" => Some(TakeFieldValue::take_field_value(&mut self.city)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("code"), AsFieldValue::as_field_value(&self.code).into_value());
+        map.insert(String::from("city"), AsFieldValue::as_field_value(&self.city).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Warehouse {
     fn into_value(self) -> Value {
-        Value::object_unique([("code", self.code.into_value()), ("city", self.city.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Warehouse {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Warehouse {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Warehouse")?;
         Ok(Self {
             code: input_field(object, "Warehouse", "code")?,
@@ -292,9 +387,6 @@ impl SubscriptionStockChangedArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
-
 /// Resolvers of `Mutation`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait MutationResolvers {
     /// Add `quantity` units to a product's stock. Requires an `x-user-id` header.
@@ -306,7 +398,11 @@ pub trait MutationResolvers {
 /// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.warehouse: Warehouse!`.
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse>;
+    fn warehouse(
+        &self,
+        ctx: &Ctx<'_>,
+        parent: &Product,
+    ) -> impl Future<Output = Result<Warehouse, Error>> + Send;
 }
 
 /// The reference resolver of entity `Product`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -316,7 +412,7 @@ pub trait ProductEntity {
         &self,
         ctx: &EntityCtx<'_>,
         key: ProductKey,
-    ) -> ResolverFuture<Option<Product>>;
+    ) -> impl Future<Output = Result<Option<Product>, Error>> + Send;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -324,7 +420,11 @@ pub trait QueryResolvers {
     /// A product by SKU, or null if there is none.
     ///
     /// Resolves `Query.product: Product`.
-    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>>;
+    fn product(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductArgs,
+    ) -> impl Future<Output = Result<Option<Product>, Error>> + Send;
 
     /// Products in SKU order, optionally only those updated at or after `updatedSince`.
     ///
@@ -346,7 +446,7 @@ pub trait SubscriptionResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionStockChangedArgs,
-    ) -> Result<EventStream<Product>, Error>;
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<Self>, Error>;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -420,7 +520,7 @@ type Viewer {
   id: ID!
 }
 "#)
-        .scalar_fn("DateTime", crate::datetime::serialize, crate::datetime::parse_value)
+        .scalar("DateTime", crate::datetime::serialize, crate::datetime::parse_value)
 }
 
 /// Register the resolvers of [`MutationResolvers`] with `builder`.
@@ -438,8 +538,16 @@ pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerB
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder.try_resolver_async("Product", "warehouse", move |ctx| {
-        Ok(resolvers.warehouse(&ctx, ProductRef::from_value_ref(ctx.parent())?))
+    builder.resolver_impl("Product", "warehouse", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: ProductResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+            type Output = Warehouse;
+            async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Warehouse, Error> {
+                let parent = ctx.parent::<Product>()?;
+                self.0.warehouse(ctx, parent).await
+            }
+        }
+        __Handler(resolvers)
     })
 }
 
@@ -448,8 +556,20 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.try_entity_fn_async("Product", move |ctx, representation| {
-        Ok(resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?))
+    builder.entity_impl("Product", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
+            type Output = Option<Product>;
+            async fn resolve(
+                &self,
+                ctx: &EntityCtx<'_>,
+                representation: Representation,
+            ) -> Result<Option<Product>, Error> {
+                let key = ProductKey::from_representation(&representation)?;
+                self.0.resolve_reference(ctx, key).await
+            }
+        }
+        __Handler(resolvers)
     })
 }
 
@@ -459,9 +579,16 @@ where
     R: QueryResolvers + Send + Sync + 'static,
 {
     builder
-        .try_resolver_async("Query", "product", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| Ok(resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?))
+        .resolver_impl("Query", "product", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+                type Output = Option<Product>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
+                    let args = QueryProductArgs::from_ctx(ctx)?;
+                    self.0.product(ctx, args).await
+                }
+            }
+            __Handler(Arc::clone(&resolvers))
         })
         .resolver("Query", "products", {
             let resolvers = Arc::clone(&resolvers);

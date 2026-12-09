@@ -9,24 +9,24 @@
 //! |---|---|---|
 //! | `name: T` (no attribute), `#[arg("gqlName")]` | GraphQL argument | `ctx.arg::<T>("name")` |
 //! | `name: T` in `#[entity]`, `#[key("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
-//! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.try_data` / `data` / `data_arc` / `.cloned()` |
-//! | `x: DataLoader<K, L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<K, L>()` |
-//! | `#[parent] p: T`, `#[parent("field")] f: T` | the parent value / one of its fields | `T::from_value(ctx.parent())` / `ctx.parent_as` |
+//! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.data` / `data_opt` / `data_arc` / `.cloned()` |
+//! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.local` / `local_opt` / `local_arc` / `.cloned()` |
+//! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
+//! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
+//! | `#[parent] p: &T` / `Arc<T>` / `T` / `&Value` / `Value`, `#[parent("field")] f: T` | the typed parent / raw parent value / one of its fields | `ctx.parent` / `parent_arc` / `parent_value` / `parent_field` |
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>`, `ctx: EntityCtx<'_>` | the context itself | — |
 //! | `rep: Representation`, `reps: Vec<Representation>` | the raw representation(s) | — |
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
-use quote::{ToTokens, TokenStreamExt, format_ident, quote};
+use quote::{ToTokens, TokenStreamExt, format_ident};
 use syn::spanned::Spanned;
 use syn::{FnArg, Ident, LitStr, Pat, ReturnType, Signature, Type};
 
 use crate::args::Args;
 use crate::diag::Errors;
-use crate::emit::{self, Callee, CratePath, lazy};
-use crate::names::to_camel_case;
-use crate::types::{
-    is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_pair, unwrap_ref,
-};
+use crate::emit::{self, Callee, CratePath};
+use crate::names::to_camel_case_owned;
+use crate::types::{is_named, named_or_ref, unwrap_first_arg, unwrap_named, unwrap_ref};
 
 /// Where a function is registered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,7 +44,7 @@ pub(crate) enum Site {
     EntitySingle,
     /// `#[entity(batch)]`.
     EntityBatch,
-    /// `#[entity(loader = L)]`: maps key fields to a dataloader key.
+    /// `#[entity_key(loader = L)]`: maps key fields to a dataloader key.
     EntityLoader,
 }
 
@@ -64,19 +64,24 @@ impl Site {
             Self::Subscription => "a #[subscription] function",
             Self::ListStream => "an async-list resolver",
             Self::EntitySingle | Self::EntityBatch => "an #[entity] function",
-            Self::EntityLoader => "a dataloader-backed #[entity] function",
+            Self::EntityLoader => "an #[entity_key] function",
         }
     }
 }
 
 impl Site {
     /// Whether the generated call passes a parameter of role `role` at
-    /// this site (`Supplied` in `spec/Params.tla`). A dataloader-backed
-    /// entity's key closure only receives the representation's key fields;
-    /// a subscribe resolver has no parent value.
-    pub(crate) const fn admits(self, role: &Role) -> bool {
+    /// this site (`Supplied` in `spec/Params.tla`). An `#[entity_key]`
+    /// closure only receives the representation's key fields (or
+    /// `&Representation`); a subscribe resolver has no parent value.
+    pub(crate) const fn admits(self, role: &Role<'_>) -> bool {
         match self {
-            Self::EntityLoader => matches!(role, Role::Input { .. }),
+            Self::EntityLoader => {
+                matches!(
+                    role,
+                    Role::Input { .. } | Role::Representation { by_ref: true }
+                )
+            }
             Self::Subscription => !matches!(role, Role::Parent { .. }),
             Self::Resolver | Self::ListStream | Self::EntitySingle | Self::EntityBatch => true,
         }
@@ -102,7 +107,7 @@ pub(crate) enum Use {
 }
 
 impl Use {
-    pub(crate) const fn of(role: &Role) -> Self {
+    pub(crate) const fn of(role: &Role<'_>) -> Self {
         match role {
             Role::Ctx { by_ref: false } => Self::MoveCtx,
             Role::Ctx { by_ref: true } => Self::BorrowCtx,
@@ -173,19 +178,32 @@ impl Uses {
 }
 
 /// How injected data is taken.
-#[derive(Clone)]
-pub(crate) enum Data {
-    Ref(Type),
-    OptRef(Type),
-    Arc(Type),
-    OptArc(Type),
-    Owned(Type),
-    OptOwned(Type),
+#[derive(Clone, Copy)]
+pub(crate) enum Data<'a> {
+    Ref(&'a Type),
+    OptRef(&'a Type),
+    Arc(&'a Type),
+    OptArc(&'a Type),
+    Owned(&'a Type),
+    OptOwned(&'a Type),
+}
+
+impl<'a> Data<'a> {
+    const fn inner(self) -> &'a Type {
+        match self {
+            Self::Ref(t)
+            | Self::OptRef(t)
+            | Self::Arc(t)
+            | Self::OptArc(t)
+            | Self::Owned(t)
+            | Self::OptOwned(t) => t,
+        }
+    }
 }
 
 /// A parameter's role.
 #[derive(Clone)]
-pub(crate) enum Role {
+pub(crate) enum Role<'a> {
     /// A GraphQL argument (resolvers) or representation field (entities).
     Input {
         name: String,
@@ -203,10 +221,13 @@ pub(crate) enum Role {
         by_ref: bool,
     },
     Representations,
-    Data(Box<Data>),
+    Data(Data<'a>),
+    Local(Data<'a>),
+    LocalContext {
+        by_ref: bool,
+    },
     Loader {
-        key: Box<Type>,
-        loader: Box<Type>,
+        loader: &'a Type,
         name: Option<LitStr>,
     },
     Parent {
@@ -216,25 +237,25 @@ pub(crate) enum Role {
 
 /// A parameter.
 #[derive(Clone)]
-pub(crate) struct Param {
-    pub(crate) ty: Type,
-    pub(crate) role: Role,
+pub(crate) struct Param<'a> {
+    pub(crate) ty: &'a Type,
+    pub(crate) role: Role<'a>,
 }
 
 /// The return type.
-#[derive(Clone)]
-pub(crate) enum Output {
+#[derive(Clone, Copy)]
+pub(crate) enum Output<'a> {
     /// No return type (`()`).
     Unit,
     /// `T`.
-    Plain(Type),
+    Plain(&'a Type),
     /// `Result<T, E>`: `T`.
-    Result(Type),
+    Result(&'a Type),
 }
 
-impl Output {
+impl<'a> Output<'a> {
     /// The success type (what the SDL type is checked against).
-    pub(crate) const fn value_type(&self) -> Option<&Type> {
+    pub(crate) const fn value_type(self) -> Option<&'a Type> {
         match self {
             Self::Unit => None,
             Self::Plain(t) | Self::Result(t) => Some(t),
@@ -242,17 +263,21 @@ impl Output {
     }
 }
 
-/// A parsed function.
+/// A parsed function borrowing its identifier and types from its `Signature`.
 #[derive(Clone)]
-pub(crate) struct Func {
-    pub(crate) ident: Ident,
+pub(crate) struct Func<'a> {
+    pub(crate) ident: &'a Ident,
     pub(crate) is_async: bool,
     pub(crate) receiver: bool,
-    pub(crate) params: Vec<Param>,
-    pub(crate) output: Output,
+    /// When `true`, `&self` is borrowed (sync) or `Arc`-cloned (async) from
+    /// `ctx.parent::<Self>()` / `ctx.parent_arc::<Self>()` (used by
+    /// `artemis-code-first`'s `#[object(complex)]` on `SimpleObject`s).
+    pub(crate) parent_receiver: bool,
+    pub(crate) params: Vec<Param<'a>>,
+    pub(crate) output: Output<'a>,
 }
 
-impl Func {
+impl<'a> Func<'a> {
     /// Whether any parameter moves `Ctx` or `Representation` by value (in
     /// which case extractions must bind locals before the call so borrows of
     /// `ctx`/`rep` finish before the move).
@@ -260,6 +285,16 @@ impl Func {
         self.params
             .iter()
             .any(|p| matches!(Use::of(&p.role), Use::MoveCtx | Use::MoveRep))
+    }
+
+    /// Number of fallible extractions (including `parent_receiver`).
+    fn fallible_count(&self) -> usize {
+        usize::from(self.parent_receiver)
+            + self
+                .params
+                .iter()
+                .filter(|p| matches!(param_kind(p), ParamKind::Local { fallible: true }))
+                .count()
     }
 
     /// Whether the function reads the context itself (and may read
@@ -273,7 +308,7 @@ impl Func {
     /// The `impl Stream` a field resolver returns (`#[query]` /
     /// `#[mutation]` / `#[resolver]` without `stream`): reported by
     /// `item::misplaced_stream`, which knows what the field is.
-    pub(crate) fn misplaced_stream(&self) -> Option<&syn::TypeImplTrait> {
+    pub(crate) fn misplaced_stream(&self) -> Option<&'a syn::TypeImplTrait> {
         match self.output.value_type() {
             Some(Type::ImplTrait(t)) if bounds_name(&t.bounds, "Stream") => Some(t),
             _ => None,
@@ -281,7 +316,7 @@ impl Func {
     }
 
     /// The input (argument / representation field) parameters.
-    pub(crate) fn inputs(&self) -> impl Iterator<Item = (&Param, &str, Span)> {
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = (&Param<'a>, &str, Span)> {
         self.params.iter().filter_map(|p| match &p.role {
             Role::Input { name, span, .. } => Some((p, name.as_str(), *span)),
             _ => None,
@@ -301,6 +336,8 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
         Some("key")
     } else if ident == "data" {
         Some("data")
+    } else if ident == "local" {
+        Some("local")
     } else if ident == "loader" {
         Some("loader")
     } else if ident == "parent" {
@@ -312,9 +349,69 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
     }
 }
 
-/// Parse `sig` for `site`, removing the helper attributes from its
-/// parameters (so the function can be emitted unchanged otherwise).
-pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Func {
+/// A parameter role attribute stripped from a `Signature` prior to borrowed
+/// analysis (`func::parse`), or an explicit GraphQL argument rename from
+/// code-first `#[graphql(name = "...")]`.
+// Almost every entry is `Attr`; keep it inline to avoid a Box allocation per helper.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum HelperAttr {
+    Attr(&'static str, syn::Attribute),
+    ArgName(LitStr),
+}
+
+/// A parameter role attribute stripped from `sig.inputs[input_idx]` prior to
+/// borrowed analysis (`func::parse`).
+pub(crate) struct StrippedHelper {
+    pub(crate) input_idx: usize,
+    pub(crate) kind: HelperAttr,
+}
+
+/// Remove helper role attributes (`#[arg]`, `#[key]`, `#[data]`, `#[local]`,
+/// `#[loader]`, `#[parent]`, `#[ctx]`) from `sig.inputs` in place, returning
+/// the first helper found per parameter (and reporting duplicates in `errors`).
+pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<StrippedHelper> {
+    let mut helpers = Vec::new();
+    for (input_idx, input) in sig.inputs.iter_mut().enumerate() {
+        let FnArg::Typed(pt) = input else {
+            continue;
+        };
+        if pt.attrs.is_empty() {
+            continue;
+        }
+        let mut found = false;
+        let mut i = 0;
+        while i < pt.attrs.len() {
+            if let Some(name) = helper_name(&pt.attrs[i]) {
+                let attr = pt.attrs.remove(i);
+                if found {
+                    errors.spanned(
+                        &attr,
+                        format!("`#[{name}]`: a parameter takes one role attribute"),
+                    );
+                } else {
+                    found = true;
+                    helpers.push(StrippedHelper {
+                        input_idx,
+                        kind: HelperAttr::Attr(name, attr),
+                    });
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    helpers
+}
+
+/// Analyse `sig` for `site` using helper attributes previously stripped by
+/// [`strip_helpers`], borrowing identifiers and types directly from `sig`
+/// without cloning AST nodes.
+pub(crate) fn parse<'a>(
+    sig: &'a Signature,
+    helpers: &[StrippedHelper],
+    site: Site,
+    errors: &mut Errors,
+) -> Func<'a> {
     if let Some(param) = sig
         .generics
         .params
@@ -332,55 +429,46 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
     let mut receiver = false;
     let mut params = Vec::with_capacity(sig.inputs.len());
     let mut uses = Uses::default();
-    for input in &mut sig.inputs {
+    let mut h_pos = 0usize;
+    for (input_idx, input) in sig.inputs.iter().enumerate() {
         match input {
             FnArg::Receiver(r) => {
                 if r.reference.is_none() || r.mutability.is_some() {
                     errors.spanned(
-                        &*r,
+                        r,
                         "take `&self`: the value is shared by every request (registration \
                          moves it into an `Arc`)",
                     );
                 }
                 if site == Site::EntityLoader {
                     errors.spanned(
-                        &*r,
-                        "a dataloader-backed #[entity] function only maps key fields to a \
-                         loader key; it cannot take `self`",
+                        r,
+                        "an #[entity_key] function only maps key fields to a loader key; it \
+                         cannot take `self`",
                     );
                 }
                 receiver = true;
             }
             FnArg::Typed(pt) => {
-                let mut helper = None;
-                if !pt.attrs.is_empty() {
-                    let mut keep = Vec::with_capacity(pt.attrs.len());
-                    for attr in pt.attrs.drain(..) {
-                        match helper_name(&attr) {
-                            Some(name) if helper.is_some() => {
-                                errors.spanned(
-                                    &attr,
-                                    format!("`#[{name}]`: a parameter takes one role attribute"),
-                                );
-                            }
-                            Some(name) => helper = Some((name, attr)),
-                            None => keep.push(attr),
-                        }
-                    }
-                    pt.attrs = keep;
-                }
-                let ident = match &*pt.pat {
-                    Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => p.ident.clone(),
+                let helper = if helpers.get(h_pos).is_some_and(|h| h.input_idx == input_idx) {
+                    let h = &helpers[h_pos];
+                    h_pos += 1;
+                    Some(&h.kind)
+                } else {
+                    None
+                };
+                let ident_ref = match &*pt.pat {
+                    Pat::Ident(p) if p.by_ref.is_none() && p.subpat.is_none() => Some(&p.ident),
                     other => {
                         errors.spanned(
                             other,
                             "use a plain identifier here: the macro derives the GraphQL name from it",
                         );
-                        Ident::new("__artemis_unnamed", Span::call_site())
+                        None
                     }
                 };
                 let Some(role) = role(
-                    &ident,
+                    ident_ref,
                     &pt.ty,
                     helper,
                     site,
@@ -392,19 +480,17 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
                 if !admit(site, &role, &pt.ty, &mut uses, errors) {
                     continue;
                 }
-                params.push(Param {
-                    ty: (*pt.ty).clone(),
-                    role,
-                });
+                params.push(Param { ty: &pt.ty, role });
             }
         }
     }
     let output = output_of(&sig.output);
-    check_impl_return(&output, site, errors);
+    check_impl_return(output, site, errors);
     Func {
-        ident: sig.ident.clone(),
+        ident: &sig.ident,
         is_async: sig.asyncness.is_some(),
         receiver,
+        parent_receiver: false,
         params,
         output,
     }
@@ -413,7 +499,7 @@ pub(crate) fn parse(sig: &mut Signature, site: Site, errors: &mut Errors) -> Fun
 /// An `impl Trait` return: only a subscription or an async-list resolver
 /// returns one (`impl Stream`); elsewhere an `async fn` replaces `impl
 /// Future`, and a stream belongs to `#[subscription]` or `stream`.
-fn check_impl_return(output: &Output, site: Site, errors: &mut Errors) {
+fn check_impl_return(output: Output<'_>, site: Site, errors: &mut Errors) {
     if let Some(Type::ImplTrait(t)) = output.value_type() {
         if site == Site::Resolver && bounds_name(&t.bounds, "Stream") {
             // `Func::misplaced_stream`: reported with what the field is
@@ -496,12 +582,12 @@ fn stream_bound_item(
 }
 
 /// The return type: `()`, `T` or `Result<T, E>`.
-fn output_of(output: &ReturnType) -> Output {
+fn output_of(output: &ReturnType) -> Output<'_> {
     match output {
         ReturnType::Default => Output::Unit,
         ReturnType::Type(_, ty) => match unwrap_first_arg(ty, "Result") {
-            Some(ok) => Output::Result(ok.clone()),
-            None => Output::Plain((**ty).clone()),
+            Some(ok) => Output::Result(ok),
+            None => Output::Plain(ty),
         },
     }
 }
@@ -509,16 +595,18 @@ fn output_of(output: &ReturnType) -> Output {
 /// Whether a classified parameter is kept: the site's call passes it
 /// (`Site::admits`) and it does not conflict with the uses of the
 /// parameters before it (`Uses::take`); else an error spanned on `ty`.
-fn admit(site: Site, role: &Role, ty: &Type, uses: &mut Uses, errors: &mut Errors) -> bool {
+fn admit(site: Site, role: &Role<'_>, ty: &Type, uses: &mut Uses, errors: &mut Errors) -> bool {
     if !site.admits(role) {
         errors.spanned(
             ty,
             if site == Site::Subscription {
                 "a subscribe resolver has no parent value (it runs on the subscription root); \
                  map each event with `ServerBuilder::subscription_event` instead"
+            } else if matches!(role, Role::Representation { by_ref: false }) {
+                "an #[entity_key] function borrows the representation: take `&Representation`"
             } else {
-                "a dataloader-backed #[entity] function only takes key fields (the loader does \
-                 the loading): move this parameter to a resolver"
+                "an #[entity_key] function only takes key fields (or `&Representation`): move \
+                 this parameter to a resolver"
             },
         );
         return false;
@@ -548,32 +636,44 @@ fn admit(site: Site, role: &Role, ty: &Type, uses: &mut Uses, errors: &mut Error
 }
 
 #[allow(clippy::too_many_lines, clippy::single_match_else)]
-fn role(
-    ident: &Ident,
-    ty: &Type,
-    helper: Option<(&'static str, syn::Attribute)>,
+fn role<'a>(
+    ident: Option<&Ident>,
+    ty: &'a Type,
+    helper: Option<&HelperAttr>,
     site: Site,
     is_async: bool,
     errors: &mut Errors,
-) -> Option<Role> {
+) -> Option<Role<'a>> {
     let borrow_hint = "async functions return a `'static` future, so they cannot borrow from \
                        the request context";
     if let Type::ImplTrait(_) = ty {
         errors.spanned(ty, "parameters cannot be `impl Trait`: name the type");
         return None;
     }
-    if site == Site::EntityLoader && !matches!(helper.as_ref().map(|h| h.0), None | Some("key")) {
-        let (name, attr) = helper.as_ref()?;
-        errors.spanned(
-            attr,
-            format!(
-                "`#[{name}]` is not available here: a dataloader-backed #[entity] function \
-                 only takes key fields (the loader does the loading)"
-            ),
-        );
-        return None;
+    if site == Site::EntityLoader {
+        match helper {
+            None | Some(HelperAttr::Attr("key", _)) => {}
+            Some(HelperAttr::Attr(name, attr)) => {
+                errors.spanned(
+                    attr,
+                    format!(
+                        "`#[{name}]` is not available here: an #[entity_key] function only takes \
+                         key fields (or `&Representation`)"
+                    ),
+                );
+                return None;
+            }
+            Some(HelperAttr::ArgName(lit)) => {
+                errors.spanned(
+                    lit,
+                    "`#[arg]` is not available here: an #[entity_key] function only takes key \
+                     fields (or `&Representation`)",
+                );
+                return None;
+            }
+        }
     }
-    let input = |name: Option<LitStr>, errors: &mut Errors| -> Option<Role> {
+    let input = |name: Option<&LitStr>, errors: &mut Errors| -> Option<Role<'a>> {
         if let Some(inner) = unwrap_ref(ty) {
             let owned = if is_named(inner, "str") {
                 "String".to_owned()
@@ -596,7 +696,10 @@ fn role(
         let explicit = name.is_some();
         let (name, span) = match name {
             Some(n) => (n.value(), n.span()),
-            None => (to_camel_case(&ident.to_string()), ident.span()),
+            None => match ident {
+                Some(id) => (to_camel_case_owned(id.to_string()), id.span()),
+                None => ("__artemisUnnamed".to_owned(), Span::call_site()),
+            },
         };
         Some(Role::Input {
             name,
@@ -605,11 +708,21 @@ fn role(
         })
     };
     match helper {
-        Some((kind, attr)) => {
-            let args = errors.take(Args::from_attr(&attr))?;
-            match kind {
+        Some(HelperAttr::ArgName(lit)) => {
+            if site.is_entity() {
+                errors.spanned(
+                    lit,
+                    "#[entity] functions take representation fields: use `#[key]`",
+                );
+                return None;
+            }
+            input(Some(lit), errors)
+        }
+        Some(HelperAttr::Attr(kind, attr)) => {
+            let args = errors.take(Args::from_attr(attr))?;
+            match *kind {
                 "arg" | "key" => {
-                    let wrong = match (kind, site.is_entity()) {
+                    let wrong = match (*kind, site.is_entity()) {
                         ("arg", true) => {
                             Some("#[entity] functions take representation fields: use `#[key]`")
                         }
@@ -619,15 +732,15 @@ fn role(
                         _ => None,
                     };
                     if let Some(msg) = wrong {
-                        errors.spanned(&attr, msg);
+                        errors.spanned(attr, msg);
                         return None;
                     }
-                    let what = if kind == "arg" { "#[arg]" } else { "#[key]" };
+                    let what = if *kind == "arg" { "#[arg]" } else { "#[key]" };
                     let name = errors.take(args.name(what))?;
                     if site == Site::EntityBatch {
-                        return batch_input(ident, ty, name, errors);
+                        return batch_input(ident, ty, name, true, errors);
                     }
-                    input(name, errors)
+                    input(name.as_ref(), errors)
                 }
                 "data" => {
                     errors.take(args.check("#[data]", &[], 0))?;
@@ -639,7 +752,64 @@ fn role(
                         );
                         return None;
                     }
-                    Some(Role::Data(Box::new(data)))
+                    Some(Role::Data(data))
+                }
+                "local" => {
+                    errors.take(args.check("#[local]", &[], 0))?;
+                    let data = data_form(ty);
+                    if wraps_local_context(data.inner()) {
+                        // `&Arc<LocalContext>`, `Option<&Arc<LocalContext>>`,
+                        // `Option<Option<LocalContext>>`, ...: still a wrapped
+                        // `LocalContext`, never a nested lookup.
+                        errors.spanned(
+                            ty,
+                            "`LocalContext` is always available and cheap to clone; take \
+                             `LocalContext` directly (not wrapped in `Option` or `Arc`)",
+                        );
+                        return None;
+                    }
+                    if is_named(data.inner(), "LocalContext") {
+                        return match data {
+                            Data::Owned(_) => Some(Role::LocalContext { by_ref: false }),
+                            Data::Ref(_) => {
+                                if is_async {
+                                    errors.spanned(
+                                        ty,
+                                        format!("{borrow_hint}: take `LocalContext` by value"),
+                                    );
+                                    None
+                                } else {
+                                    Some(Role::LocalContext { by_ref: true })
+                                }
+                            }
+                            Data::OptRef(_)
+                            | Data::Arc(_)
+                            | Data::OptArc(_)
+                            | Data::OptOwned(_) => {
+                                errors.spanned(
+                                    ty,
+                                    if is_async {
+                                        "`LocalContext` is always available and cheap to clone; \
+                                         take `LocalContext` directly (not wrapped in `Option` or \
+                                         `Arc`)"
+                                    } else {
+                                        "`LocalContext` is always available and cheap to clone; \
+                                         take `&LocalContext` or `LocalContext` directly (not \
+                                         wrapped in `Option` or `Arc`)"
+                                    },
+                                );
+                                None
+                            }
+                        };
+                    }
+                    if is_async && matches!(data, Data::Ref(_) | Data::OptRef(_)) {
+                        errors.spanned(
+                            ty,
+                            format!("{borrow_hint}: take `Arc<T>` or an owned `T: Clone` instead"),
+                        );
+                        return None;
+                    }
+                    Some(Role::Local(data))
                 }
                 "loader" => {
                     let name = errors.take(args.name("#[loader]"))?;
@@ -647,11 +817,14 @@ fn role(
                 }
                 "parent" => {
                     if site.is_entity() {
-                        errors.spanned(&attr, "#[entity] functions have no parent value; use `#[key]` for representation fields");
+                        errors.spanned(attr, "#[entity] functions have no parent value; use `#[key]` for representation fields");
                         return None;
                     }
                     let field = errors.take(args.name("#[parent]"))?;
-                    if is_async && unwrap_ref(ty).is_some() {
+                    if is_async
+                        && let Some(inner) = unwrap_ref(ty)
+                        && (field.is_some() || is_named(inner, "Value"))
+                    {
                         errors.spanned(ty, format!("{borrow_hint}: take an owned value"));
                         return None;
                     }
@@ -677,6 +850,13 @@ fn role(
             if named_or_ref(ty, "Ctx").is_some() || named_or_ref(ty, "EntityCtx").is_some() {
                 return context(ty, site, is_async, errors);
             }
+            if let Some(by_ref) = named_or_ref(ty, "LocalContext") {
+                if is_async && by_ref {
+                    errors.spanned(ty, format!("{borrow_hint}: take `LocalContext` by value"));
+                    return None;
+                }
+                return Some(Role::LocalContext { by_ref });
+            }
             if is_named(ty, "DataLoader") {
                 return loader(ty, None, errors);
             }
@@ -698,7 +878,7 @@ fn role(
                     if unwrap_named(ty, "Vec").is_some_and(|t| is_named(t, "Representation")) {
                         return Some(Role::Representations);
                     }
-                    return batch_input(ident, ty, None, errors);
+                    return batch_input(ident, ty, None, false, errors);
                 }
             }
             input(None, errors)
@@ -707,13 +887,14 @@ fn role(
 }
 
 /// The keys parameter of a batch entity function: `Vec<K>`.
-fn batch_input(
-    ident: &Ident,
-    ty: &Type,
+fn batch_input<'a>(
+    ident: Option<&Ident>,
+    ty: &'a Type,
     name: Option<LitStr>,
+    has_key_attr: bool,
     errors: &mut Errors,
-) -> Option<Role> {
-    if unwrap_named(ty, "Vec").is_none() {
+) -> Option<Role<'a>> {
+    let Some(elem) = unwrap_named(ty, "Vec") else {
         errors.spanned(
             ty,
             "a batch #[entity] function takes its keys as `Vec<K>`: `#[key(\"field\")] ids: \
@@ -721,20 +902,39 @@ fn batch_input(
              whole representation",
         );
         return None;
+    };
+    if !has_key_attr
+        && matches!(
+            crate::types::Shape::of(elem),
+            crate::types::Shape::Scalar(_) | crate::types::Shape::List(_)
+        )
+    {
+        errors.spanned(
+            ty,
+            format!(
+                "a representation is an object, so `Vec<{}>` cannot deserialize whole \
+                 representations: add `#[key(\"field\")]` to extract one field, or use \
+                 `Vec<KeyStruct>` with `#[derive(InputObject)]`",
+                elem.to_token_stream()
+            ),
+        );
+        return None;
     }
-    let explicit = name.is_some();
     let (name, span) = match name {
         Some(n) => (n.value(), n.span()),
-        None => (to_camel_case(&ident.to_string()), ident.span()),
+        None => match ident {
+            Some(id) => (to_camel_case_owned(id.to_string()), id.span()),
+            None => ("__artemisUnnamed".to_owned(), Span::call_site()),
+        },
     };
     Some(Role::Input {
         name,
         span,
-        explicit,
+        explicit: has_key_attr,
     })
 }
 
-fn context(ty: &Type, site: Site, is_async: bool, errors: &mut Errors) -> Option<Role> {
+fn context<'a>(ty: &'a Type, site: Site, is_async: bool, errors: &mut Errors) -> Option<Role<'a>> {
     let (by_ref, entity) = match (named_or_ref(ty, "Ctx"), named_or_ref(ty, "EntityCtx")) {
         (Some(r), _) => (r, false),
         (_, Some(r)) => (r, true),
@@ -755,7 +955,7 @@ fn context(ty: &Type, site: Site, is_async: bool, errors: &mut Errors) -> Option
         errors.spanned(
             ty,
             "async functions return a `'static` future, so they cannot take the context: \
-             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<K, L>`, \
+             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<L>`, \
              arguments)",
         );
         return None;
@@ -767,36 +967,40 @@ fn context(ty: &Type, site: Site, is_async: bool, errors: &mut Errors) -> Option
     })
 }
 
-fn loader(ty: &Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role> {
-    if let Some((key, loader)) = unwrap_pair(ty, "DataLoader") {
-        Some(Role::Loader {
-            key: Box::new(key.clone()),
-            loader: Box::new(loader.clone()),
-            name,
-        })
+fn loader<'a>(ty: &'a Type, name: Option<LitStr>, errors: &mut Errors) -> Option<Role<'a>> {
+    if let Some(loader) = unwrap_named(ty, "DataLoader") {
+        Some(Role::Loader { loader, name })
     } else {
-        errors.spanned(ty, "dataloader parameters must be `DataLoader<K, L>`");
+        errors.spanned(ty, "dataloader parameters must be `DataLoader<L>`");
         None
     }
 }
 
-fn data_form(ty: &Type) -> Data {
+/// Whether `ty` is `LocalContext` behind at least one `&`, `Option` or `Arc`.
+fn wraps_local_context(ty: &Type) -> bool {
+    let inner = unwrap_ref(ty)
+        .or_else(|| unwrap_named(ty, "Option"))
+        .or_else(|| unwrap_named(ty, "Arc"));
+    inner.is_some_and(|t| is_named(t, "LocalContext") || wraps_local_context(t))
+}
+
+fn data_form(ty: &Type) -> Data<'_> {
     if let Some(inner) = unwrap_ref(ty) {
-        return Data::Ref(inner.clone());
+        return Data::Ref(inner);
     }
     if let Some(inner) = unwrap_named(ty, "Option") {
         if let Some(t) = unwrap_ref(inner) {
-            return Data::OptRef(t.clone());
+            return Data::OptRef(t);
         }
         if let Some(t) = unwrap_named(inner, "Arc") {
-            return Data::OptArc(t.clone());
+            return Data::OptArc(t);
         }
-        return Data::OptOwned(inner.clone());
+        return Data::OptOwned(inner);
     }
     if let Some(t) = unwrap_named(ty, "Arc") {
-        return Data::Arc(t.clone());
+        return Data::Arc(t);
     }
-    Data::Owned(ty.clone())
+    Data::Owned(ty)
 }
 
 // ---------------------------------------------------------------------------
@@ -813,6 +1017,8 @@ pub(crate) struct Gen<'a> {
     pub(crate) type_name: &'a str,
     /// What the function is registered as.
     pub(crate) site: Site,
+    /// Reusable empty `TokenStream` for `()` groups (zero heap alloc per empty call).
+    pub(crate) empty: &'a TokenStream,
 }
 
 #[derive(Clone, Copy)]
@@ -821,16 +1027,35 @@ enum ParamKind {
     Local { fallible: bool },
 }
 
-fn param_kind(p: &Param) -> ParamKind {
+/// Whether `p` is `#[parent] p: &T` where `T` is a typed parent (not `&Value`).
+fn is_typed_parent_ref<'a>(p: &'a Param<'a>) -> Option<&'a Type> {
+    if !matches!(p.role, Role::Parent { field: None }) {
+        return None;
+    }
+    let inner = unwrap_ref(p.ty)?;
+    if is_named(inner, "Value") {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+fn param_kind(p: &Param<'_>) -> ParamKind {
     match &p.role {
         Role::Ctx { .. }
         | Role::EntityCtx { .. }
         | Role::Representation { .. }
         | Role::Representations => ParamKind::Direct,
-        Role::Data(d) if matches!(**d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) => {
+        Role::Data(d) | Role::Local(d)
+            if matches!(d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) =>
+        {
             ParamKind::Local { fallible: false }
         }
-        Role::Parent { field: None } if unwrap_ref(&p.ty).is_some() || is_named(&p.ty, "Value") => {
+        Role::LocalContext { .. } => ParamKind::Local { fallible: false },
+        Role::Parent { field: None }
+            if unwrap_ref(p.ty).is_some_and(|inner| is_named(inner, "Value"))
+                || is_named(p.ty, "Value") =>
+        {
             ParamKind::Local { fallible: false }
         }
         _ => ParamKind::Local { fallible: true },
@@ -883,7 +1108,27 @@ fn emit_method_turbo1(
     emit::group(out, Delimiter::Parenthesis, span, args);
 }
 
+/// Emit `receiver.method::<T>()` at `span` with empty parens (reusing `empty`).
+fn emit_method_turbo1_empty(
+    out: &mut TokenStream,
+    receiver: &str,
+    method: &str,
+    ty: &Type,
+    empty: &TokenStream,
+    span: Span,
+) {
+    emit::ident(out, receiver, span);
+    emit::punct(out, '.', Spacing::Alone, span);
+    emit::ident(out, method, span);
+    emit::colon2(out, span);
+    emit::punct(out, '<', Spacing::Alone, span);
+    ty.to_tokens(out);
+    emit::punct(out, '>', Spacing::Alone, span);
+    emit::empty_parens(out, empty, span);
+}
+
 /// Emit `krate::input_field::<T>(rep.fields(), type_name, name)` at `span`.
+#[allow(clippy::too_many_arguments)]
 fn emit_input_field(
     out: &mut TokenStream,
     krate: CratePath<'_>,
@@ -891,6 +1136,7 @@ fn emit_input_field(
     rep_ident: &str,
     type_name: &str,
     field_name: &str,
+    empty: &TokenStream,
     span: Span,
 ) {
     krate.emit(out, span);
@@ -904,7 +1150,7 @@ fn emit_input_field(
         emit::ident(g, rep_ident, span);
         emit::punct(g, '.', Spacing::Alone, span);
         emit::ident(g, "fields", span);
-        emit::group(g, Delimiter::Parenthesis, span, |_| {});
+        emit::empty_parens(g, empty, span);
         emit::punct(g, ',', Spacing::Alone, span);
         emit::str_lit(g, type_name, span);
         emit::punct(g, ',', Spacing::Alone, span);
@@ -913,9 +1159,17 @@ fn emit_input_field(
 }
 
 #[allow(clippy::too_many_lines)]
-fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut TokenStream) {
+fn emit_extraction_expr(
+    g: &Gen<'_>,
+    f_is_async: bool,
+    p: &Param<'_>,
+    ctx: &str,
+    rep: &str,
+    out: &mut TokenStream,
+) {
     let krate = g.krate;
-    let ty = &p.ty;
+    let empty = g.empty;
+    let ty = p.ty;
     let span = ty.span();
     let type_name = g.type_name;
     match &p.role {
@@ -924,7 +1178,7 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                 emit::ident(out, rep, span);
                 emit::punct(out, '.', Spacing::Alone, span);
                 emit::ident(out, if *explicit { "iter" } else { "into_iter" }, span);
-                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+                emit::empty_parens(out, empty, span);
                 emit::punct(out, '.', Spacing::Alone, span);
                 emit::ident(out, "map", span);
                 emit::group(out, Delimiter::Parenthesis, span, |g| {
@@ -932,7 +1186,7 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                     emit::ident(g, "__r", span);
                     emit::punct(g, '|', Spacing::Alone, span);
                     if *explicit {
-                        emit_input_field(g, krate, k, "__r", type_name, name, span);
+                        emit_input_field(g, krate, k, "__r", type_name, name, empty, span);
                     } else {
                         emit::punct(g, '<', Spacing::Alone, span);
                         k.to_tokens(g);
@@ -948,7 +1202,7 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                             emit::ident(a, "__r", span);
                             emit::punct(a, '.', Spacing::Alone, span);
                             emit::ident(a, "into_value", span);
-                            emit::group(a, Delimiter::Parenthesis, span, |_| {});
+                            emit::empty_parens(a, empty, span);
                         });
                     }
                 });
@@ -968,10 +1222,10 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                 emit::ident(out, "Error", span);
                 emit::punct(out, '>', Spacing::Alone, span);
                 emit::punct(out, '>', Spacing::Alone, span);
-                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+                emit::empty_parens(out, empty, span);
             }
             (Site::EntitySingle | Site::EntityLoader, _) => {
-                emit_input_field(out, krate, ty, rep, type_name, name, span);
+                emit_input_field(out, krate, ty, rep, type_name, name, empty, span);
             }
             _ => {
                 emit_method_turbo1(out, ctx, "arg", ty, span, |a| {
@@ -979,32 +1233,82 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
                 });
             }
         },
-        Role::Data(d) => match &**d {
-            Data::Ref(t) => emit_method_turbo1(out, ctx, "try_data", t, span, |_| {}),
-            Data::OptRef(t) => emit_method_turbo1(out, ctx, "data", t, span, |_| {}),
-            Data::Arc(t) => emit_method_turbo1(out, ctx, "data_arc", t, span, |_| {}),
+        Role::Data(d) => match *d {
+            Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "data", t, empty, span),
+            Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "data_opt", t, empty, span),
+            Data::Arc(t) => emit_method_turbo1_empty(out, ctx, "data_arc", t, empty, span),
             Data::OptArc(t) => {
-                emit_method_turbo1(out, ctx, "data_arc", t, span, |_| {});
+                emit_method_turbo1_empty(out, ctx, "data_arc", t, empty, span);
                 emit::punct(out, '.', Spacing::Alone, span);
                 emit::ident(out, "ok", span);
-                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+                emit::empty_parens(out, empty, span);
             }
             Data::Owned(t) => {
-                emit_method_turbo1(out, ctx, "try_data", t, span, |_| {});
-                emit::punct(out, '.', Spacing::Alone, span);
-                emit::ident(out, "map", span);
-                emit::group(out, Delimiter::Parenthesis, span, |a| {
-                    emit::path(a, &["core", "clone", "Clone", "clone"], span);
+                let cs = Span::call_site();
+                emit_method_turbo1_empty(out, ctx, "data", t, empty, span);
+                emit::punct(out, '.', Spacing::Alone, cs);
+                emit::ident(out, "map", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::path(a, &["core", "clone", "Clone", "clone"], cs);
                 });
             }
             Data::OptOwned(t) => {
-                emit_method_turbo1(out, ctx, "data", t, span, |_| {});
+                emit_method_turbo1_empty(out, ctx, "data_opt", t, empty, span);
                 emit::punct(out, '.', Spacing::Alone, span);
                 emit::ident(out, "cloned", span);
-                emit::group(out, Delimiter::Parenthesis, span, |_| {});
+                emit::empty_parens(out, empty, span);
             }
         },
-        Role::Loader { key, loader, name } => {
+        Role::Local(d) => match *d {
+            Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "local", t, empty, span),
+            Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "local_opt", t, empty, span),
+            Data::Arc(t) => emit_method_turbo1_empty(out, ctx, "local_arc", t, empty, span),
+            Data::OptArc(t) => {
+                emit::ident(out, ctx, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "local_context", span);
+                emit::empty_parens(out, empty, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "get_arc", span);
+                emit::colon2(out, span);
+                emit::punct(out, '<', Spacing::Alone, span);
+                t.to_tokens(out);
+                emit::punct(out, '>', Spacing::Alone, span);
+                emit::empty_parens(out, empty, span);
+            }
+            Data::Owned(t) => {
+                let cs = Span::call_site();
+                emit_method_turbo1_empty(out, ctx, "local", t, empty, span);
+                emit::punct(out, '.', Spacing::Alone, cs);
+                emit::ident(out, "map", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::path(a, &["core", "clone", "Clone", "clone"], cs);
+                });
+            }
+            Data::OptOwned(t) => {
+                emit_method_turbo1_empty(out, ctx, "local_opt", t, empty, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "cloned", span);
+                emit::empty_parens(out, empty, span);
+            }
+        },
+        Role::LocalContext { by_ref } => {
+            if *by_ref {
+                emit::ident(out, ctx, span);
+                emit::punct(out, '.', Spacing::Alone, span);
+                emit::ident(out, "local_context", span);
+                emit::empty_parens(out, empty, span);
+            } else {
+                emit::path(out, &["core", "clone", "Clone", "clone"], span);
+                emit::group(out, Delimiter::Parenthesis, span, |a| {
+                    emit::ident(a, ctx, span);
+                    emit::punct(a, '.', Spacing::Alone, span);
+                    emit::ident(a, "local_context", span);
+                    emit::empty_parens(a, empty, span);
+                });
+            }
+        }
+        Role::Loader { loader, name } => {
             emit::ident(out, ctx, span);
             emit::punct(out, '.', Spacing::Alone, span);
             emit::ident(
@@ -1018,51 +1322,80 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
             );
             emit::colon2(out, span);
             emit::punct(out, '<', Spacing::Alone, span);
-            key.to_tokens(out);
-            emit::punct(out, ',', Spacing::Alone, span);
             loader.to_tokens(out);
             emit::punct(out, '>', Spacing::Alone, span);
-            emit::group(out, Delimiter::Parenthesis, span, |a| {
-                if let Some(n) = name {
+            if let Some(n) = name {
+                emit::group(out, Delimiter::Parenthesis, span, |a| {
                     n.to_tokens(a);
-                }
-            });
+                });
+            } else {
+                emit::empty_parens(out, empty, span);
+            }
         }
         Role::Parent { field: Some(f) } => {
-            emit_method_turbo1(out, ctx, "parent_as", ty, span, |a| {
+            emit_method_turbo1(out, ctx, "parent_field", ty, span, |a| {
                 f.to_tokens(a);
             });
         }
         Role::Parent { field: None } => {
             let cs = Span::call_site();
-            if unwrap_ref(ty).is_some() {
-                emit::ident(out, ctx, cs);
-                emit::punct(out, '.', Spacing::Alone, cs);
-                emit::ident(out, "parent", cs);
-                emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            if let Some(inner) = unwrap_ref(ty) {
+                if is_named(inner, "Value") {
+                    emit::ident(out, ctx, cs);
+                    emit::punct(out, '.', Spacing::Alone, cs);
+                    emit::ident(out, "parent_value", cs);
+                    emit::empty_parens(out, empty, cs);
+                } else if f_is_async {
+                    emit_method_turbo1_empty(out, ctx, "parent_arc", inner, empty, span);
+                } else {
+                    emit_method_turbo1_empty(out, ctx, "parent", inner, empty, span);
+                }
             } else if is_named(ty, "Value") {
                 emit::path(out, &["core", "clone", "Clone", "clone"], cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |a| {
                     emit::ident(a, ctx, cs);
                     emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "parent", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+                    emit::ident(a, "parent_value", cs);
+                    emit::empty_parens(a, empty, cs);
                 });
+            } else if let Some(inner) = unwrap_named(ty, "Arc") {
+                emit_method_turbo1_empty(out, ctx, "parent_arc", inner, empty, span);
             } else {
-                emit::punct(out, '<', Spacing::Alone, span);
-                ty.to_tokens(out);
-                emit::ident(out, "as", span);
-                krate.emit(out, span);
-                emit::colon2(out, span);
-                emit::ident(out, "FromValue", span);
-                emit::punct(out, '>', Spacing::Alone, span);
-                emit::colon2(out, span);
-                emit::ident(out, "from_value", span);
-                emit::group(out, Delimiter::Parenthesis, span, |a| {
-                    emit::ident(a, ctx, span);
-                    emit::punct(a, '.', Spacing::Alone, span);
-                    emit::ident(a, "parent", span);
-                    emit::group(a, Delimiter::Parenthesis, span, |_| {});
+                // Owned typed parent (`T: TypedObject + Clone`) or `T: FromValue`.
+                emit::group(out, Delimiter::Brace, span, |blk| {
+                    emit::ident(blk, "use", cs);
+                    krate.emit(blk, cs);
+                    emit::colon2(blk, cs);
+                    emit::ident(blk, "__private", cs);
+                    emit::colon2(blk, cs);
+                    emit::group(blk, Delimiter::Brace, cs, |u| {
+                        emit::ident(u, "ParentOwnedTier1", cs);
+                        emit::ident(u, "as", cs);
+                        emit::ident(u, "_", cs);
+                        emit::punct(u, ',', Spacing::Alone, cs);
+                        emit::ident(u, "ParentOwnedTier2", cs);
+                        emit::ident(u, "as", cs);
+                        emit::ident(u, "_", cs);
+                    });
+                    emit::punct(blk, ';', Spacing::Alone, cs);
+                    krate.emit(blk, span);
+                    emit::colon2(blk, span);
+                    emit::ident(blk, "__private", span);
+                    emit::colon2(blk, span);
+                    emit::ident(blk, "ParentOwned1", span);
+                    emit::colon2(blk, span);
+                    emit::punct(blk, '<', Spacing::Alone, span);
+                    ty.to_tokens(blk);
+                    emit::punct(blk, '>', Spacing::Alone, span);
+                    emit::colon2(blk, span);
+                    emit::ident(blk, "new", span);
+                    emit::empty_parens(blk, empty, span);
+                    emit::punct(blk, '.', Spacing::Alone, span);
+                    emit::ident(blk, "__artemis_parent_owned", span);
+                    emit::group(blk, Delimiter::Parenthesis, span, |a| {
+                        emit::punct(a, '&', Spacing::Alone, span);
+                        emit::ident(a, ctx, span);
+                    });
                 });
             }
         }
@@ -1075,13 +1408,30 @@ fn emit_extraction_expr(g: &Gen<'_>, p: &Param, ctx: &str, rep: &str, out: &mut 
 
 fn emit_pre(
     g: &Gen<'_>,
-    f: &Func,
+    f: &Func<'_>,
     ctx: &str,
     rep: &str,
     defer_errors: bool,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
+    if f.parent_receiver {
+        emit::ident(out, "let", cs);
+        emit::ident(out, "__artemis_this", cs);
+        emit::punct(out, '=', Spacing::Alone, cs);
+        emit::ident(out, ctx, cs);
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(out, if f.is_async { "parent_arc" } else { "parent" }, cs);
+        emit::colon2(out, cs);
+        emit::punct(out, '<', Spacing::Alone, cs);
+        emit::ident(out, "Self", cs);
+        emit::punct(out, '>', Spacing::Alone, cs);
+        emit::empty_parens(out, g.empty, cs);
+        if !defer_errors {
+            emit::punct(out, '?', Spacing::Alone, cs);
+        }
+        emit::punct(out, ';', Spacing::Alone, cs);
+    }
     for (i, p) in f.params.iter().enumerate() {
         let ParamKind::Local { fallible } = param_kind(p) else {
             continue;
@@ -1089,7 +1439,7 @@ fn emit_pre(
         emit::ident(out, "let", cs);
         emit_local(out, i, cs);
         emit::punct(out, '=', Spacing::Alone, cs);
-        emit_extraction_expr(g, p, ctx, rep, out);
+        emit_extraction_expr(g, f.is_async, p, ctx, rep, out);
         if fallible && !defer_errors {
             emit::punct(out, '?', Spacing::Alone, cs);
         }
@@ -1097,8 +1447,16 @@ fn emit_pre(
     }
 }
 
-fn emit_post(f: &Func, out: &mut TokenStream) {
+fn emit_post(f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
+    if f.parent_receiver {
+        emit::ident(out, "let", cs);
+        emit::ident(out, "__artemis_this", cs);
+        emit::punct(out, '=', Spacing::Alone, cs);
+        emit::ident(out, "__artemis_this", cs);
+        emit::punct(out, '?', Spacing::Alone, cs);
+        emit::punct(out, ';', Spacing::Alone, cs);
+    }
     for (i, p) in f.params.iter().enumerate() {
         if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
             emit::ident(out, "let", cs);
@@ -1113,7 +1471,7 @@ fn emit_post(f: &Func, out: &mut TokenStream) {
 
 fn emit_call(
     g: &Gen<'_>,
-    f: &Func,
+    f: &Func<'_>,
     ctx: &str,
     rep: &str,
     inline_extractions: bool,
@@ -1123,8 +1481,11 @@ fn emit_call(
     g.callee.to_tokens(out);
     emit::group(out, Delimiter::Parenthesis, cs, |args| {
         let mut first = true;
-        if f.receiver {
+        if f.receiver || (f.parent_receiver && f.is_async) {
             emit::punct(args, '&', Spacing::Alone, cs);
+            emit::ident(args, "__artemis_this", cs);
+            first = false;
+        } else if f.parent_receiver {
             emit::ident(args, "__artemis_this", cs);
             first = false;
         }
@@ -1148,10 +1509,14 @@ fn emit_call(
                 }
                 Role::Representations => emit::ident(args, rep, cs),
                 _ if inline_extractions => {
-                    emit_extraction_expr(g, p, ctx, rep, args);
+                    emit_extraction_expr(g, f.is_async, p, ctx, rep, args);
                     if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
                         emit::punct(args, '?', Spacing::Alone, cs);
                     }
+                }
+                _ if f.is_async && is_typed_parent_ref(p).is_some() => {
+                    emit::punct(args, '&', Spacing::Alone, cs);
+                    emit_local(args, i, cs);
                 }
                 _ => emit_local(args, i, cs),
             }
@@ -1159,7 +1524,7 @@ fn emit_call(
     });
 }
 
-fn emit_this_clone(f: &Func, out: &mut TokenStream) {
+fn emit_this_clone(f: &Func<'_>, out: &mut TokenStream) {
     if f.receiver {
         let cs = Span::call_site();
         emit::ident(out, "let", cs);
@@ -1177,7 +1542,7 @@ fn emit_this_clone(f: &Func, out: &mut TokenStream) {
 /// Emit `Ok(<call>[.await])` or `<call>[.await].map_err(Error::from)`.
 fn emit_wrapped_call(
     g: &Gen<'_>,
-    f: &Func,
+    f: &Func<'_>,
     ctx: &str,
     rep: &str,
     inline_extractions: bool,
@@ -1211,11 +1576,97 @@ fn emit_wrapped_call(
     }
 }
 
-/// Emit the body of a resolver or single-entity closure (sync or `try_*_async`).
-fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut TokenStream) {
+/// Emit `let __artemis_args = (|| -> Result<_, Error> { Ok((...)) })();`
+/// collapsing 2+ fallible extractions into one `Result` so the `async move`
+/// future holds one `Error` slot instead of one per fallible parameter.
+fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut TokenStream) {
     let cs = Span::call_site();
-    let direct_try_async = f.is_async && !f.receiver && matches!(f.output, Output::Result(_));
-    let inline = (!f.is_async || direct_try_async) && !f.moves_ctx_or_rep();
+    let krate = g.krate;
+    // Extract infallible locals directly outside the Result closure.
+    for (i, p) in f.params.iter().enumerate() {
+        if matches!(param_kind(p), ParamKind::Local { fallible: false }) {
+            emit::ident(out, "let", cs);
+            emit_local(out, i, cs);
+            emit::punct(out, '=', Spacing::Alone, cs);
+            emit_extraction_expr(g, f.is_async, p, ctx, rep, out);
+            emit::punct(out, ';', Spacing::Alone, cs);
+        }
+    }
+    emit::ident(out, "let", cs);
+    emit::ident(out, "__artemis_args", cs);
+    emit::punct(out, '=', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Parenthesis, cs, |cl| {
+        emit::punct(cl, '|', Spacing::Joint, cs);
+        emit::punct(cl, '|', Spacing::Alone, cs);
+        emit::punct(cl, '-', Spacing::Joint, cs);
+        emit::punct(cl, '>', Spacing::Alone, cs);
+        emit::path(cl, &["core", "result", "Result"], cs);
+        emit::punct(cl, '<', Spacing::Alone, cs);
+        emit::ident(cl, "_", cs);
+        emit::punct(cl, ',', Spacing::Alone, cs);
+        krate.emit(cl, cs);
+        emit::colon2(cl, cs);
+        emit::ident(cl, "Error", cs);
+        emit::punct(cl, '>', Spacing::Alone, cs);
+        emit::group(cl, Delimiter::Brace, cs, |blk| {
+            emit::path(blk, &["core", "result", "Result", "Ok"], cs);
+            emit::group(blk, Delimiter::Parenthesis, cs, |ok| {
+                emit::group(ok, Delimiter::Parenthesis, cs, |tup| {
+                    if f.parent_receiver {
+                        emit::ident(tup, ctx, cs);
+                        emit::punct(tup, '.', Spacing::Alone, cs);
+                        emit::ident(tup, if f.is_async { "parent_arc" } else { "parent" }, cs);
+                        emit::colon2(tup, cs);
+                        emit::punct(tup, '<', Spacing::Alone, cs);
+                        emit::ident(tup, "Self", cs);
+                        emit::punct(tup, '>', Spacing::Alone, cs);
+                        emit::empty_parens(tup, g.empty, cs);
+                        emit::punct(tup, '?', Spacing::Alone, cs);
+                        emit::punct(tup, ',', Spacing::Alone, cs);
+                    }
+                    for p in &f.params {
+                        if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+                            emit_extraction_expr(g, f.is_async, p, ctx, rep, tup);
+                            emit::punct(tup, '?', Spacing::Alone, cs);
+                            emit::punct(tup, ',', Spacing::Alone, cs);
+                        }
+                    }
+                });
+            });
+        });
+    });
+    emit::empty_parens(out, g.empty, cs);
+    emit::punct(out, ';', Spacing::Alone, cs);
+}
+
+fn emit_post_collapsed(f: &Func<'_>, out: &mut TokenStream) {
+    let cs = Span::call_site();
+    emit::ident(out, "let", cs);
+    emit::group(out, Delimiter::Parenthesis, cs, |tup| {
+        if f.parent_receiver {
+            emit::ident(tup, "__artemis_this", cs);
+            emit::punct(tup, ',', Spacing::Alone, cs);
+        }
+        for (i, p) in f.params.iter().enumerate() {
+            if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+                emit_local(tup, i, cs);
+                emit::punct(tup, ',', Spacing::Alone, cs);
+            }
+        }
+    });
+    emit::punct(out, '=', Spacing::Alone, cs);
+    emit::ident(out, "__artemis_args", cs);
+    emit::punct(out, '?', Spacing::Alone, cs);
+    emit::punct(out, ';', Spacing::Alone, cs);
+}
+
+/// Emit the body of a resolver or single-entity closure (sync or async).
+fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut TokenStream) {
+    let cs = Span::call_site();
+    let has_async_parent_ref =
+        f.is_async && f.params.iter().any(|p| is_typed_parent_ref(p).is_some());
+    let direct_async = f.is_async && !f.receiver && !f.parent_receiver && !has_async_parent_ref;
+    let inline = (!f.is_async || direct_async) && !f.moves_ctx_or_rep() && !f.parent_receiver;
     if !inline {
         emit_pre(g, f, ctx, rep, false, body);
     }
@@ -1226,10 +1677,23 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut Tok
     emit_this_clone(f, body);
     emit::path(body, &["core", "result", "Result", "Ok"], cs);
     emit::group(body, Delimiter::Parenthesis, cs, |ok| {
-        if direct_try_async {
-            // Return the async fn's future directly — no outer `async move`
-            // state machine and no nested future allocation overhead.
-            emit_call(g, f, ctx, rep, inline, ok);
+        if direct_async {
+            // Return the async fn's future directly (through a zero-state-machine
+            // map combinator) — no outer `async move` wrapper.
+            g.krate.emit(ok, cs);
+            emit::colon2(ok, cs);
+            emit::ident(
+                ok,
+                if matches!(f.output, Output::Result(_)) {
+                    "map_future_err"
+                } else {
+                    "map_future_ok"
+                },
+                cs,
+            );
+            emit::group(ok, Delimiter::Parenthesis, cs, |inner| {
+                emit_call(g, f, ctx, rep, inline, inner);
+            });
         } else {
             emit::ident(ok, "async", cs);
             emit::ident(ok, "move", cs);
@@ -1238,6 +1702,15 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut Tok
                     emit_call(g, f, ctx, rep, false, fut);
                     emit::punct(fut, '.', Spacing::Alone, cs);
                     emit::ident(fut, "await", cs);
+                    emit::punct(fut, '.', Spacing::Alone, cs);
+                    emit::ident(fut, "map_err", cs);
+                    emit::group(fut, Delimiter::Parenthesis, cs, |a| {
+                        g.krate.emit(a, cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "Error", cs);
+                        emit::colon2(a, cs);
+                        emit::ident(a, "from", cs);
+                    });
                 } else {
                     emit::path(fut, &["core", "result", "Result"], cs);
                     emit::colon2(fut, cs);
@@ -1261,9 +1734,9 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func, ctx: &str, rep: &str, body: &mut Tok
     });
 }
 
-/// Emit the resolver closure for `ServerBuilder::{resolver, query, mutation}`
-/// (sync) or their `try_*_async` variants directly into `out`.
-pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
+/// Emit the resolver closure for `ServerBuilder::{resolver, query, mutation,
+/// subscription}` (sync or async, single value or list stream).
+pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
     let ctx = "__artemis_ctx";
     let rep = "__artemis_none";
@@ -1284,54 +1757,8 @@ pub(crate) fn emit_resolver_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream
     });
 }
 
-/// Emit the closure for `ServerBuilder::list_stream_async`, which takes the
-/// setup future itself (no `Result` around it): extraction errors are
-/// raised inside the future, before the function is awaited.
-pub(crate) fn emit_list_stream_async_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
-    let krate = g.krate;
-    let ctx = "__artemis_ctx";
-    let rep = "__artemis_none";
-    let pre = lazy(|t| emit_pre(g, f, ctx, rep, true, t));
-    let post = lazy(|t| emit_post(f, t));
-    let this = lazy(|t| emit_this_clone(f, t));
-    let call = lazy(|t| {
-        let cs = Span::call_site();
-        if matches!(f.output, Output::Result(_)) {
-            emit_call(g, f, ctx, rep, false, t);
-            emit::punct(t, '.', Spacing::Alone, cs);
-            emit::ident(t, "await", cs);
-            emit::punct(t, '.', Spacing::Alone, cs);
-            emit::ident(t, "map_err", cs);
-            emit::group(t, Delimiter::Parenthesis, cs, |a| {
-                krate.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "Error", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "from", cs);
-            });
-        } else {
-            t.extend(quote!(::core::result::Result::<_, #krate::Error>::Ok));
-            emit::group(t, Delimiter::Parenthesis, cs, |a| {
-                emit_call(g, f, ctx, rep, false, a);
-                emit::punct(a, '.', Spacing::Alone, cs);
-                emit::ident(a, "await", cs);
-            });
-        }
-    });
-    out.extend(quote! {
-        move |__artemis_ctx: #krate::Ctx<'_>| {
-            #pre
-            #this
-            async move {
-                #post
-                #call
-            }
-        }
-    });
-}
-
-/// Emit the closure for `ServerBuilder::entity_fn` / `try_entity_fn_async`.
-pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func, out: &mut TokenStream) {
+/// Emit the closure for `ServerBuilder::entity` (sync or async).
+pub(crate) fn emit_entity_single_closure(g: &Gen<'_>, f: &Func<'_>, out: &mut TokenStream) {
     let cs = Span::call_site();
     let ctx = "__artemis_ctx";
     let rep = "__artemis_rep";
@@ -1369,8 +1796,8 @@ pub(crate) struct BatchOutput {
 }
 
 /// Analyse a batch entity function's return type.
-pub(crate) fn batch_output(f: &Func) -> Option<BatchOutput> {
-    let (outer_result, ty) = match &f.output {
+pub(crate) fn batch_output(f: &Func<'_>) -> Option<BatchOutput> {
+    let (outer_result, ty) = match f.output {
         Output::Result(t) => (true, t),
         Output::Plain(t) => (false, t),
         Output::Unit => return None,
@@ -1383,20 +1810,19 @@ pub(crate) fn batch_output(f: &Func) -> Option<BatchOutput> {
 }
 
 /// Emit the closure for `ServerBuilder::entity_batch`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn emit_entity_batch_closure(
     g: &Gen<'_>,
-    f: &Func,
+    f: &Func<'_>,
     out_kind: BatchOutput,
     out: &mut TokenStream,
 ) {
+    let cs = Span::call_site();
     let krate = g.krate;
     let ctx = "__artemis_ctx";
     let reps = "__artemis_reps";
-    let pre = lazy(|t| emit_pre(g, f, ctx, reps, f.is_async, t));
-    let post = lazy(|t| emit_post(f, t));
-    let this = lazy(|t| emit_this_clone(f, t));
-    let body_tail = lazy(|t| {
-        let cs = Span::call_site();
+    let collapse = f.is_async && f.fallible_count() >= 2;
+    let emit_tail = |t: &mut TokenStream| {
         emit::ident(t, "let", cs);
         emit::ident(t, "__artemis_out", cs);
         emit::punct(t, '=', Spacing::Alone, cs);
@@ -1423,7 +1849,7 @@ pub(crate) fn emit_entity_batch_closure(
             emit::ident(ok, "__artemis_out", cs);
             emit::punct(ok, '.', Spacing::Alone, cs);
             emit::ident(ok, "into_iter", cs);
-            emit::group(ok, Delimiter::Parenthesis, cs, |_| {});
+            emit::empty_parens(ok, g.empty, cs);
             emit::punct(ok, '.', Spacing::Alone, cs);
             emit::ident(ok, "map", cs);
             emit::group(ok, Delimiter::Parenthesis, cs, |m| {
@@ -1447,38 +1873,168 @@ pub(crate) fn emit_entity_batch_closure(
             });
             emit::punct(ok, '.', Spacing::Alone, cs);
             emit::ident(ok, "collect", cs);
-            emit::group(ok, Delimiter::Parenthesis, cs, |_| {});
+            emit::empty_parens(ok, g.empty, cs);
         });
-    });
-    if f.is_async {
-        out.extend(quote! {
-            move |__artemis_ctx: #krate::EntityCtx<'_>, __artemis_reps: ::std::vec::Vec<#krate::Representation>| {
-                #pre
-                #this
-                async move {
-                    #post
-                    #body_tail
+    };
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, ctx, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "EntityCtx", cs);
+    emit::punct(out, '<', Spacing::Alone, cs);
+    emit::punct(out, '\'', Spacing::Joint, cs);
+    emit::ident(out, "_", cs);
+    emit::punct(out, '>', Spacing::Alone, cs);
+    emit::punct(out, ',', Spacing::Alone, cs);
+    emit::ident(out, reps, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    emit::path(out, &["std", "vec", "Vec"], cs);
+    emit::punct(out, '<', Spacing::Alone, cs);
+    krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Representation", cs);
+    emit::punct(out, '>', Spacing::Alone, cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        if f.is_async {
+            if collapse {
+                emit_pre_collapsed(g, f, ctx, reps, body);
+            } else {
+                emit_pre(g, f, ctx, reps, true, body);
+            }
+            emit_this_clone(f, body);
+            emit::ident(body, "async", cs);
+            emit::ident(body, "move", cs);
+            emit::group(body, Delimiter::Brace, cs, |fut| {
+                if collapse {
+                    emit_post_collapsed(f, fut);
+                } else {
+                    emit_post(f, fut);
                 }
-            }
-        });
-    } else {
-        out.extend(quote! {
-            move |__artemis_ctx: #krate::EntityCtx<'_>, __artemis_reps: ::std::vec::Vec<#krate::Representation>| {
-                let __artemis_result = (|| -> #krate::Result<::std::vec::Vec<#krate::Result<_>>> {
-                    #pre
-                    #body_tail
-                })();
-                ::core::future::ready(__artemis_result)
-            }
-        });
-    }
+                emit_tail(fut);
+            });
+        } else {
+            emit::ident(body, "let", cs);
+            emit::ident(body, "__artemis_result", cs);
+            emit::punct(body, '=', Spacing::Alone, cs);
+            emit::group(body, Delimiter::Parenthesis, cs, |cl| {
+                emit::punct(cl, '|', Spacing::Joint, cs);
+                emit::punct(cl, '|', Spacing::Alone, cs);
+                emit::punct(cl, '-', Spacing::Joint, cs);
+                emit::punct(cl, '>', Spacing::Alone, cs);
+                krate.emit(cl, cs);
+                emit::colon2(cl, cs);
+                emit::ident(cl, "Result", cs);
+                emit::punct(cl, '<', Spacing::Alone, cs);
+                emit::path(cl, &["std", "vec", "Vec"], cs);
+                emit::punct(cl, '<', Spacing::Alone, cs);
+                krate.emit(cl, cs);
+                emit::colon2(cl, cs);
+                emit::ident(cl, "Result", cs);
+                emit::punct(cl, '<', Spacing::Alone, cs);
+                emit::ident(cl, "_", cs);
+                emit::punct(cl, '>', Spacing::Alone, cs);
+                emit::punct(cl, '>', Spacing::Alone, cs);
+                emit::punct(cl, '>', Spacing::Alone, cs);
+                emit::group(cl, Delimiter::Brace, cs, |blk| {
+                    emit_pre(g, f, ctx, reps, false, blk);
+                    emit_tail(blk);
+                });
+            });
+            emit::empty_parens(body, g.empty, cs);
+            emit::punct(body, ';', Spacing::Alone, cs);
+            emit::path(body, &["core", "future", "ready"], cs);
+            emit::group(body, Delimiter::Parenthesis, cs, |a| {
+                emit::ident(a, "__artemis_result", cs);
+            });
+        }
+    });
 }
 
-/// Emit the key closure for `ServerBuilder::entity_loader`: key fields → the
-/// loader key (`None` when a field is missing or malformed).
+/// Emit `krate::input_field(rep.fields(), type_name, name)` (type inferred) at `span`.
+fn emit_inferred_input_field(
+    out: &mut TokenStream,
+    krate: CratePath<'_>,
+    rep_ident: &str,
+    type_name: &str,
+    field_name: &str,
+    empty: &TokenStream,
+    span: Span,
+) {
+    krate.emit(out, span);
+    emit::colon2(out, span);
+    emit::ident(out, "input_field", span);
+    emit::group(out, Delimiter::Parenthesis, span, |g| {
+        emit::ident(g, rep_ident, span);
+        emit::punct(g, '.', Spacing::Alone, span);
+        emit::ident(g, "fields", span);
+        emit::empty_parens(g, empty, span);
+        emit::punct(g, ',', Spacing::Alone, span);
+        emit::str_lit(g, type_name, span);
+        emit::punct(g, ',', Spacing::Alone, span);
+        emit::str_lit(g, field_name, span);
+    });
+}
+
+/// Emit the key closure for a declarative compound-key
+/// `#[entity(Type, key = ["a", "b"], loader = L)]`: reads the named key fields
+/// into a tuple loader key without a user function.
+///
+/// Single-key `#[entity(Type, key = "a", loader = L)]` does not call this; it
+/// emits `ServerBuilder::entity_loader` / `entity_loader_named` directly.
+pub(crate) fn emit_entity_loader_key_closure(
+    krate: CratePath<'_>,
+    type_name: &str,
+    keys: &[LitStr],
+    empty: &TokenStream,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let rep = "__artemis_rep";
+    emit::ident(out, "move", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::ident(out, rep, cs);
+    emit::punct(out, ':', Spacing::Alone, cs);
+    emit::punct(out, '&', Spacing::Alone, cs);
+    krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "Representation", cs);
+    emit::punct(out, '|', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Brace, cs, |body| {
+        emit::path(body, &["core", "option", "Option", "Some"], cs);
+        emit::group(body, Delimiter::Parenthesis, cs, |some_arg| {
+            emit::group(some_arg, Delimiter::Parenthesis, cs, |tup| {
+                for (i, key) in keys.iter().enumerate() {
+                    if i > 0 {
+                        emit::punct(tup, ',', Spacing::Alone, cs);
+                    }
+                    let span = key.span();
+                    emit_inferred_input_field(
+                        tup,
+                        krate,
+                        rep,
+                        type_name,
+                        &key.value(),
+                        empty,
+                        span,
+                    );
+                    emit::punct(tup, '.', Spacing::Alone, span);
+                    emit::ident(tup, "ok", span);
+                    emit::empty_parens(tup, empty, span);
+                    emit::punct(tup, '?', Spacing::Alone, span);
+                }
+            });
+        });
+    });
+}
+
+/// Emit the key closure for `ServerBuilder::entity_loader_with_key`: key fields (and/or
+/// `&Representation`) → the loader key (`None` when a field is missing or malformed).
 pub(crate) fn emit_entity_loader_closure(
     g: &Gen<'_>,
-    f: &Func,
+    f: &Func<'_>,
     returns_option: bool,
     out: &mut TokenStream,
 ) {
@@ -1499,17 +2055,36 @@ pub(crate) fn emit_entity_loader_closure(
             emit::group(target, Delimiter::Parenthesis, cs, |args| {
                 let mut first = true;
                 for p in &f.params {
-                    if let Role::Input { name, .. } = &p.role {
-                        if !first {
-                            emit::punct(args, ',', Spacing::Alone, cs);
+                    match &p.role {
+                        Role::Input { name, .. } => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            let span = p.ty.span();
+                            emit_input_field(
+                                args,
+                                g.krate,
+                                p.ty,
+                                rep,
+                                g.type_name,
+                                name,
+                                g.empty,
+                                span,
+                            );
+                            emit::punct(args, '.', Spacing::Alone, span);
+                            emit::ident(args, "ok", span);
+                            emit::empty_parens(args, g.empty, span);
+                            emit::punct(args, '?', Spacing::Alone, span);
                         }
-                        first = false;
-                        let span = p.ty.span();
-                        emit_input_field(args, g.krate, &p.ty, rep, g.type_name, name, span);
-                        emit::punct(args, '.', Spacing::Alone, span);
-                        emit::ident(args, "ok", span);
-                        emit::group(args, Delimiter::Parenthesis, span, |_| {});
-                        emit::punct(args, '?', Spacing::Alone, span);
+                        Role::Representation { by_ref: true } => {
+                            if !first {
+                                emit::punct(args, ',', Spacing::Alone, cs);
+                            }
+                            first = false;
+                            emit::ident(args, rep, p.ty.span());
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -1526,153 +2101,171 @@ pub(crate) fn emit_entity_loader_closure(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quote::quote;
     use syn::parse_quote;
 
-    fn parse_fn(site: Site, f: syn::ItemFn) -> (Func, syn::ItemFn, Errors) {
-        let mut f = f;
+    fn err(site: Site, mut f: syn::ItemFn) -> String {
         let mut errors = Errors::default();
-        let func = parse(&mut f.sig, site, &mut errors);
-        (func, f, errors)
-    }
-
-    fn err(site: Site, f: syn::ItemFn) -> String {
-        let (_, _, errors) = parse_fn(site, f);
-        errors.finish().unwrap_err().to_string()
-    }
-
-    #[test]
-    fn roles_and_names() {
-        let (func, stripped, errors) = parse_fn(
-            Site::Resolver,
-            parse_quote! {
-                fn products(
-                    first: Option<i32>,
-                    #[arg("since")] updated_since: Option<i64>,
-                    #[data] inventory: &Inventory,
-                    #[data] viewer: Option<Arc<Viewer>>,
-                    loader: DataLoader<String, ProductLoader>,
-                    #[parent("warehouseCode")] code: String,
-                    ctx: &Ctx<'_>,
-                ) -> Result<Vec<Value>, Error> { todo!() }
-            },
-        );
-        assert!(errors.is_empty());
-        let names: Vec<_> = func.inputs().map(|(_, n, _)| n.to_owned()).collect();
-        assert_eq!(names, ["first", "since"]);
-        assert!(matches!(&func.params[2].role, Role::Data(d) if matches!(**d, Data::Ref(_))));
-        assert!(matches!(&func.params[3].role, Role::Data(d) if matches!(**d, Data::OptArc(_))));
-        assert!(matches!(func.params[4].role, Role::Loader { .. }));
-        assert!(matches!(
-            func.params[5].role,
-            Role::Parent { field: Some(_) }
-        ));
-        assert!(matches!(func.params[6].role, Role::Ctx { by_ref: true }));
-        assert!(func.takes_ctx());
-        assert!(matches!(func.output, Output::Result(_)));
-        // Helper attributes are stripped from the emitted function.
-        assert!(stripped.sig.inputs.iter().all(|i| match i {
-            FnArg::Typed(t) => t.attrs.is_empty(),
-            FnArg::Receiver(_) => true,
-        }));
-        let input = stripped.sig.inputs.first().unwrap();
-        assert_eq!(quote!(#input).to_string(), "first : Option < i32 >");
+        let helpers = strip_helpers(&mut f.sig, &mut errors);
+        let _ = parse(&f.sig, &helpers, site, &mut errors);
+        errors
+            .finish()
+            .expect_err("expected parameter error")
+            .to_string()
     }
 
     #[test]
-    fn data_forms() {
-        let ty: Type = parse_quote!(Option<&Viewer>);
-        assert!(matches!(data_form(&ty), Data::OptRef(_)));
-        let ty: Type = parse_quote!(Arc<Inventory>);
-        assert!(matches!(data_form(&ty), Data::Arc(_)));
-        let ty: Type = parse_quote!(Option<Viewer>);
-        assert!(matches!(data_form(&ty), Data::OptOwned(_)));
-        let ty: Type = parse_quote!(Config);
-        assert!(matches!(data_form(&ty), Data::Owned(_)));
+    fn local_context_wrapped_under_local_attr_is_rejected() {
+        for (site, f) in [
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<&LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Arc<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<Arc<LocalContext>>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Option<&LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Option<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Arc<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { async fn f(#[local] x: Option<Arc<LocalContext>>) {} },
+            ),
+            (
+                Site::EntitySingle,
+                parse_quote! { fn f(#[local] x: Arc<LocalContext>, id: String) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: &Arc<LocalContext>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<&Arc<LocalContext>>) {} },
+            ),
+            (
+                Site::Resolver,
+                parse_quote! { fn f(#[local] x: Option<Option<LocalContext>>) {} },
+            ),
+        ] {
+            let msg = err(site, f);
+            assert!(
+                msg.contains("LocalContext") && !msg.contains("take `Arc<T>`"),
+                "unexpected diagnostic: {msg}"
+            );
+        }
     }
 
     #[test]
-    fn async_functions_cannot_borrow() {
+    fn local_and_local_context_diagnostics() {
         let e = err(
             Site::Resolver,
-            parse_quote! { async fn f(#[data] x: &Inventory) {} },
+            parse_quote! { async fn f(#[local] x: &Tenant) {} },
         );
         assert!(e.contains("take `Arc<T>`"), "{e}");
-        let e = err(
-            Site::Resolver,
-            parse_quote! { async fn f(ctx: &Ctx<'_>) {} },
-        );
-        assert!(e.contains("cannot take the context"), "{e}");
-        let e = err(
-            Site::Resolver,
-            parse_quote! { async fn f(#[parent] p: &Value) {} },
-        );
-        assert!(e.contains("take an owned value"), "{e}");
-    }
 
-    #[test]
-    fn misuse_is_reported() {
-        let e = err(Site::Resolver, parse_quote! { fn f(name: &str) {} });
-        assert_eq!(
-            e,
-            "arguments are converted into owned values; take `String`"
-        );
-        let e = err(Site::Resolver, parse_quote! { fn f<T>(x: T) {} });
-        assert!(e.contains("cannot be generic"), "{e}");
-        let e = err(Site::Resolver, parse_quote! { fn f(#[key] x: String) {} });
-        assert!(e.contains("use `#[arg]`"), "{e}");
-        let e = err(
-            Site::EntitySingle,
-            parse_quote! { fn f(#[arg] x: String) {} },
-        );
-        assert!(e.contains("use `#[key]`"), "{e}");
-        let e = err(Site::EntitySingle, parse_quote! { fn f(ctx: &Ctx<'_>) {} });
-        assert!(e.contains("receive `EntityCtx"), "{e}");
         let e = err(
             Site::Resolver,
-            parse_quote! { fn f(#[loader] l: Loader) {} },
+            parse_quote! { async fn f(#[local] x: Option<&Tenant>) {} },
         );
-        assert!(e.contains("DataLoader<K, L>"), "{e}");
-        let e = err(Site::Resolver, parse_quote! { fn f((a, b): (i32, i32)) {} });
-        assert!(e.contains("plain identifier"), "{e}");
+        assert!(e.contains("take `Arc<T>`"), "{e}");
+
         let e = err(
             Site::Resolver,
-            parse_quote! { fn f(#[data] #[arg] x: i32) {} },
+            parse_quote! { async fn f(x: &LocalContext) {} },
         );
-        assert!(e.contains("one role attribute"), "{e}");
-        let e = err(Site::Resolver, parse_quote! { fn f(self) {} });
-        assert!(e.contains("take `&self`"), "{e}");
+        assert!(e.contains("take `LocalContext` by value"), "{e}");
+
         let e = err(
-            Site::EntityBatch,
-            parse_quote! { async fn f(ids: String) {} },
+            Site::Resolver,
+            parse_quote! { async fn f(#[local] x: &LocalContext) {} },
         );
-        assert!(e.contains("Vec<K>"), "{e}");
+        assert!(e.contains("take `LocalContext` by value"), "{e}");
+
+        let e = err(
+            Site::Resolver,
+            parse_quote! { fn f(#[local("tenant")] x: &Tenant) {} },
+        );
+        assert!(e.contains("unexpected argument for #[local]"), "{e}");
+
+        // Duplicate helper attributes are rejected and both stripped.
+        for mut f in [
+            parse_quote! { fn f(#[local] #[data] x: &Tenant) {} },
+            parse_quote! { fn f(#[data] #[local] x: &Tenant) {} },
+            parse_quote! { fn f(#[local] #[local] x: &Tenant) {} },
+            parse_quote! { fn f(#[arg] #[local] x: String) {} },
+        ] as [syn::ItemFn; 4]
+        {
+            let mut errors = Errors::default();
+            let helpers = strip_helpers(&mut f.sig, &mut errors);
+            let _ = parse(&f.sig, &helpers, Site::Resolver, &mut errors);
+            let msg = errors.finish().unwrap_err().to_string();
+            assert!(msg.contains("one role attribute"), "{msg}");
+            assert!(f.sig.inputs.iter().all(|i| match i {
+                FnArg::Typed(t) => t.attrs.is_empty(),
+                FnArg::Receiver(_) => true,
+            }));
+        }
+
+        // EntityLoader rejects both #[local] and bare LocalContext / &LocalContext.
         let e = err(
             Site::EntityLoader,
-            parse_quote! { fn f(#[data] x: &Db) -> String { todo!() } },
+            parse_quote! { fn f(#[local] t: &Tenant, id: String) -> String { id } },
+        );
+        assert!(e.contains("`#[local]` is not available here"), "{e}");
+
+        let e = err(
+            Site::EntityLoader,
+            parse_quote! { fn f(lc: LocalContext, id: String) -> String { id } },
         );
         assert!(e.contains("only takes key fields"), "{e}");
-        let e = err(Site::Resolver, parse_quote! { fn f(#[data(x)] x: &Db) {} });
-        assert_eq!(e, "unexpected argument for #[data]");
-    }
 
-    #[test]
-    fn entity_roles() {
-        let (func, _, errors) = parse_fn(
-            Site::EntityBatch,
-            parse_quote! { async fn f(#[key("sku")] skus: Vec<String>, reps: Vec<Representation>) -> Vec<Value> { todo!() } },
+        let e = err(
+            Site::EntityLoader,
+            parse_quote! { fn f(lc: &LocalContext, id: String) -> String { id } },
         );
+        assert!(e.contains("only takes key fields"), "{e}");
+
+        // Subscription admits #[local] and LocalContext (async; sync is
+        // covered by the model-agreement tests).
+        let mut f: syn::ItemFn = parse_quote! {
+            async fn f(#[local] t: Arc<Tenant>, lc: LocalContext) -> impl Stream<Item = i32> {
+                todo!()
+            }
+        };
+        let mut errors = Errors::default();
+        let helpers = strip_helpers(&mut f.sig, &mut errors);
+        let func = parse(&f.sig, &helpers, Site::Subscription, &mut errors);
         assert!(errors.is_empty());
+        assert_eq!(func.params.len(), 2);
+        assert!(matches!(func.params[0].role, Role::Local(_)));
         assert!(matches!(
-            func.params[0].role,
-            Role::Input { explicit: true, .. }
+            func.params[1].role,
+            Role::LocalContext { by_ref: false }
         ));
-        assert!(matches!(func.params[1].role, Role::Representations));
-        let out = batch_output(&func).unwrap();
-        assert!(!out.outer_result && !out.item_result);
     }
 
-    // -----------------------------------------------------------------
-    // spec/Params.tla, row by row.
+    // -----------------------------------------------------------------------
+    // Model-agreement tests pinning `spec/Params.tla`
+    // -----------------------------------------------------------------------
 
     const SITES: [(&str, Site); 6] = [
         ("resolver", Site::Resolver),
@@ -1682,62 +2275,54 @@ mod tests {
         ("batch", Site::EntityBatch),
         ("loader", Site::EntityLoader),
     ];
-    const HELPERS: [&str; 7] = ["none", "arg", "key", "data", "loader", "parent", "ctx"];
-    const TYPES: [&str; 10] = [
-        "CtxV", "CtxR", "ECtx", "RepV", "RepR", "VecRep", "DL", "VecK", "Plain", "RefPlain",
+
+    const HELPERS: [&str; 8] = [
+        "none", "arg", "key", "data", "local", "loader", "parent", "ctx",
     ];
 
-    fn param_tokens(i: usize, helper: &str, ty: &str) -> TokenStream {
-        let attr = match helper {
-            "none" => quote!(),
-            h => {
-                let h = format_ident!("{h}");
-                quote!(#[#h])
-            }
-        };
-        let ty = match ty {
-            "CtxV" => quote!(Ctx<'_>),
-            "CtxR" => quote!(&Ctx<'_>),
-            "ECtx" => quote!(EntityCtx<'_>),
-            "RepV" => quote!(Representation),
-            "RepR" => quote!(&Representation),
-            "VecRep" => quote!(Vec<Representation>),
-            "DL" => quote!(DataLoader<String, L>),
-            "VecK" => quote!(Vec<String>),
-            "Plain" => quote!(String),
-            _ => quote!(&String),
-        };
-        let name = format_ident!("p{i}");
-        quote!(#attr #name: #ty)
+    const TYPES: [&str; 15] = [
+        "CtxV",
+        "CtxR",
+        "ECtx",
+        "RepV",
+        "RepR",
+        "VecRep",
+        "DL",
+        "VecK",
+        "Plain",
+        "RefPlain",
+        "OptRefPlain",
+        "LCtxV",
+        "LCtxR",
+        "OptLCtxR",
+        "ArcLCtx",
+    ];
+
+    fn is_ref(t: &str) -> bool {
+        matches!(t, "CtxR" | "RepR" | "RefPlain" | "LCtxR")
     }
 
-    /// The abstract role of `spec/Params.tla`.
-    fn abstract_role(role: &Role) -> &'static str {
-        match role {
-            Role::Input { .. } => "Input",
-            Role::Ctx { by_ref: false } => "CtxV",
-            Role::Ctx { by_ref: true } => "CtxR",
-            Role::EntityCtx { .. } => "ECtx",
-            Role::Representation { by_ref: false } => "RepV",
-            Role::Representation { by_ref: true } => "RepR",
-            Role::Representations => "Reps",
-            Role::Data(_) => "Data",
-            Role::Loader { .. } => "Loader",
-            Role::Parent { .. } => "Parent",
-        }
+    fn is_data_ref(t: &str) -> bool {
+        is_ref(t) || matches!(t, "OptRefPlain" | "OptLCtxR")
+    }
+
+    fn is_wrapped_lctx(t: &str) -> bool {
+        matches!(t, "OptLCtxR" | "ArcLCtx")
+    }
+
+    fn is_entity_site(s: &str) -> bool {
+        !matches!(s, "resolver" | "subscription" | "stream")
     }
 
     /// `Classify` in `spec/Params.tla`, transcribed.
-    fn model_classify(site: &str, h: &str, t: &str) -> &'static str {
-        let entity = !matches!(site, "resolver" | "subscription" | "stream");
-        let refs = ["CtxR", "RepR", "RefPlain"];
-        let context = |t: &str| match t {
-            "CtxV" if !entity => "CtxV",
-            "CtxR" if !entity => "CtxR",
-            "ECtx" if entity => "ECtx",
+    fn model_classify(s: &str, is_async: bool, h: &str, t: &str) -> &'static str {
+        let context = |s: &str, a: bool, t: &str| match t {
+            "CtxV" if !is_entity_site(s) && !a => "CtxV",
+            "CtxR" if !is_entity_site(s) && !a => "CtxR",
+            "ECtx" if is_entity_site(s) && !a => "ECtx",
             _ => "err",
         };
-        let input = |t: &str| if refs.contains(&t) { "err" } else { "Input" };
+        let input = |t: &str| if is_ref(t) { "err" } else { "Input" };
         let batch_input = |t: &str| {
             if matches!(t, "VecK" | "VecRep") {
                 "Input"
@@ -1745,113 +2330,207 @@ mod tests {
                 "err"
             }
         };
-        if site == "loader" && !matches!(h, "none" | "key") {
+        if s == "loader" && !matches!(h, "none" | "key") {
             return "err";
         }
         match h {
             "arg" | "key" => {
-                if (h == "arg" && entity) || (h == "key" && !entity) {
+                if (h == "arg" && is_entity_site(s)) || (h == "key" && !is_entity_site(s)) {
                     "err"
-                } else if site == "batch" {
+                } else if s == "batch" {
                     batch_input(t)
                 } else {
                     input(t)
                 }
             }
-            "data" => "Data",
-            "loader" => {
-                if t == "DL" {
-                    "Loader"
-                } else {
+            "data" => {
+                if is_async && is_data_ref(t) {
                     "err"
+                } else if is_data_ref(t) {
+                    "DataRef"
+                } else {
+                    "DataOwned"
                 }
             }
+            "local" => match t {
+                "LCtxV" => "LCtxV",
+                "LCtxR" if !is_async => "LCtxR",
+                "LCtxR" => "err",
+                _ if is_wrapped_lctx(t) || (is_async && is_data_ref(t)) => "err",
+                _ if is_data_ref(t) => "LocalRef",
+                _ => "LocalOwned",
+            },
+            "loader" if t == "DL" => "Loader",
+            "loader" => "err",
             "parent" => {
-                if entity {
+                if is_entity_site(s) {
                     "err"
+                } else if is_ref(t) {
+                    "ParentRef"
                 } else {
-                    "Parent"
+                    "ParentOwned"
                 }
             }
-            "ctx" => context(t),
-            _ => {
-                if matches!(t, "CtxV" | "CtxR" | "ECtx") {
-                    context(t)
-                } else if t == "DL" {
-                    "Loader"
-                } else if entity && matches!(t, "RepV" | "RepR") {
-                    if site == "batch" {
-                        "err"
-                    } else if t == "RepV" {
-                        "RepV"
-                    } else {
-                        "RepR"
-                    }
-                } else if site == "batch" && t == "VecRep" {
-                    "Reps"
-                } else if site == "batch" {
-                    batch_input(t)
+            "ctx" => context(s, is_async, t),
+            "none" => match t {
+                "CtxV" | "CtxR" | "ECtx" => context(s, is_async, t),
+                "LCtxV" => "LCtxV",
+                "LCtxR" if !is_async => "LCtxR",
+                "LCtxR" => "err",
+                "DL" => "Loader",
+                "RepV" if is_entity_site(s) && s != "batch" => "RepV",
+                "RepR" if is_entity_site(s) && s != "batch" && !is_async => "RepR",
+                "RepV" | "RepR" if is_entity_site(s) => "err",
+                "VecRep" if s == "batch" => "Reps",
+                _ if s == "batch" => batch_input(t),
+                _ => input(t),
+            },
+            _ => unreachable!(),
+        }
+    }
+
+    fn model_admit(s: &str, r: &'static str) -> &'static str {
+        if r == "err"
+            || (s == "loader" && !matches!(r, "Input" | "RepR"))
+            || (s == "subscription" && matches!(r, "ParentRef" | "ParentOwned"))
+        {
+            "err"
+        } else {
+            r
+        }
+    }
+
+    fn model_use(r: &str) -> Use {
+        match r {
+            "CtxV" => Use::MoveCtx,
+            "CtxR" => Use::BorrowCtx,
+            "RepV" | "Reps" => Use::MoveRep,
+            "RepR" => Use::BorrowRep,
+            _ => Use::None,
+        }
+    }
+
+    fn model_keep(s: &str, r1: &'static str, r2: &'static str) -> (&'static str, &'static str) {
+        let k1 = model_admit(s, r1);
+        let u1 = if k1 == "err" {
+            Uses::default()
+        } else {
+            Uses::default().take(model_use(k1)).unwrap()
+        };
+        let a2 = model_admit(s, r2);
+        let k2 = if a2 == "err" || u1.take(model_use(a2)).is_err() {
+            "err"
+        } else {
+            a2
+        };
+        (k1, k2)
+    }
+
+    fn abstract_role(p: &Param<'_>) -> &'static str {
+        match &p.role {
+            Role::Input { .. } => "Input",
+            Role::Ctx { by_ref: false } => "CtxV",
+            Role::Ctx { by_ref: true } => "CtxR",
+            Role::EntityCtx { .. } => "ECtx",
+            Role::Representation { by_ref: false } => "RepV",
+            Role::Representation { by_ref: true } => "RepR",
+            Role::Representations => "Reps",
+            Role::Data(d) => match d {
+                Data::Ref(_) | Data::OptRef(_) => "DataRef",
+                Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "DataOwned",
+            },
+            Role::Local(d) => match d {
+                Data::Ref(_) | Data::OptRef(_) => "LocalRef",
+                Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "LocalOwned",
+            },
+            Role::LocalContext { by_ref: false } => "LCtxV",
+            Role::LocalContext { by_ref: true } => "LCtxR",
+            Role::Loader { .. } => "Loader",
+            Role::Parent { .. } => {
+                if unwrap_ref(p.ty).is_some() {
+                    "ParentRef"
                 } else {
-                    input(t)
+                    "ParentOwned"
                 }
             }
         }
     }
 
-    /// `Admit` + `Take` in `spec/Params.tla`, transcribed: the kept roles.
-    fn model_keep(site: &str, r1: &'static str, r2: &'static str) -> (&'static str, &'static str) {
-        let admit = |r: &'static str| {
-            if r == "err"
-                || (site == "loader" && r != "Input")
-                || (site == "subscription" && r == "Parent")
-            {
-                "err"
-            } else {
-                r
-            }
+    fn build_fn_arg(idx: usize, helper: &str, ty: &str) -> FnArg {
+        let name = format_ident!("p{idx}");
+        let attr: TokenStream = match helper {
+            "none" => quote!(),
+            "arg" => quote!(#[arg]),
+            "key" => quote!(#[key]),
+            "data" => quote!(#[data]),
+            "local" => quote!(#[local]),
+            "loader" => quote!(#[loader]),
+            "parent" => quote!(#[parent]),
+            "ctx" => quote!(#[ctx]),
+            _ => unreachable!(),
         };
-        let use_of = |r: &str| match r {
-            "CtxV" => Some(("ctx", true)),
-            "CtxR" => Some(("ctx", false)),
-            "RepV" | "Reps" => Some(("rep", true)),
-            "RepR" => Some(("rep", false)),
-            _ => None,
+        let ty_tok: TokenStream = match ty {
+            "CtxV" => quote!(Ctx<'_>),
+            "CtxR" => quote!(&Ctx<'_>),
+            "ECtx" => quote!(EntityCtx<'_>),
+            "RepV" => quote!(Representation),
+            "RepR" => quote!(&Representation),
+            "VecRep" => quote!(Vec<Representation>),
+            "DL" => quote!(DataLoader<L>),
+            "VecK" => quote!(Vec<K>),
+            "Plain" => quote!(T),
+            "RefPlain" => quote!(&T),
+            "OptRefPlain" => quote!(Option<&T>),
+            "LCtxV" => quote!(LocalContext),
+            "LCtxR" => quote!(&LocalContext),
+            "OptLCtxR" => quote!(Option<&LocalContext>),
+            "ArcLCtx" => quote!(Arc<LocalContext>),
+            _ => unreachable!(),
         };
-        let k1 = admit(r1);
-        let k2 = match (k1, admit(r2)) {
-            (_, "err") => "err",
-            (k1, k2) => match (use_of(k1).filter(|_| k1 != "err"), use_of(k2)) {
-                (Some((v1, m1)), Some((v2, m2))) if v1 == v2 && (m1 || m2) => "err",
-                _ => k2,
-            },
+        parse_quote!(#attr #name: #ty_tok)
+    }
+
+    fn empty_sig(is_async: bool) -> Signature {
+        let f: syn::ItemFn = if is_async {
+            parse_quote!(
+                async fn f() {}
+            )
+        } else {
+            parse_quote!(
+                fn f() {}
+            )
         };
-        (k1, k2)
+        f.sig
     }
 
     #[test]
     fn classification_agrees_with_the_model() {
         let mut rows = 0;
         for (site_name, site) in SITES {
-            for h in HELPERS {
-                for t in TYPES {
-                    let p = param_tokens(0, h, t);
-                    let f: syn::ItemFn = parse_quote!(fn f(#p) {});
-                    let FnArg::Typed(pt) = &f.sig.inputs[0] else {
-                        unreachable!()
-                    };
-                    let helper = pt.attrs.first().map(|a| (h, a.clone()));
-                    let mut errors = Errors::default();
-                    let ident = format_ident!("p0");
-                    let got = role(&ident, &pt.ty, helper, site, false, &mut errors)
-                        .as_ref()
-                        .map_or("err", abstract_role);
-                    assert_eq!(got, model_classify(site_name, h, t), "{site_name} {h} {t}");
-                    assert_eq!(got == "err", !errors.is_empty(), "{site_name} {h} {t}");
-                    rows += 1;
+            for is_async in [false, true] {
+                let template = empty_sig(is_async);
+                for h in HELPERS {
+                    for t in TYPES {
+                        let mut sig = template.clone();
+                        sig.inputs.push(build_fn_arg(1, h, t));
+                        let mut errors = Errors::default();
+                        let helpers = strip_helpers(&mut sig, &mut errors);
+                        let func = parse(&sig, &helpers, site, &mut errors);
+                        let got = func.params.first().map_or("err", abstract_role);
+                        let want =
+                            model_admit(site_name, model_classify(site_name, is_async, h, t));
+                        assert_eq!(got, want, "{site_name} async={is_async} {h} {t}");
+                        assert_eq!(
+                            got == "err",
+                            !errors.is_empty(),
+                            "{site_name} async={is_async} {h} {t}"
+                        );
+                        rows += 1;
+                    }
                 }
             }
         }
-        assert_eq!(rows, 6 * 7 * 10);
+        assert_eq!(rows, 6 * 2 * 8 * 15);
     }
 
     #[test]
@@ -1864,7 +2543,6 @@ mod tests {
             Use::MoveRep,
             Use::BorrowRep,
         ];
-        // `Step` in the spec, transcribed.
         let step = |prev: Taken, moves: bool| match (prev, moves) {
             (Unused, true) => Some(Moved),
             (Unused | Borrowed, false) => Some(Borrowed),
@@ -1889,78 +2567,60 @@ mod tests {
         }
     }
 
-    /// Every row of `spec/Params.tla` (6 sites x 70 x 70 parameter pairs):
-    /// `parse` keeps exactly the roles the model keeps, and reports an
+    /// Every row of `spec/Params.tla` (6 sites x 2 async x 120 x 120 parameter
+    /// pairs): `parse` keeps exactly the roles the model keeps, and reports an
     /// error exactly when it drops one.
     #[test]
     fn pairs_agree_with_the_model() {
-        let params: Vec<(&str, &str)> = HELPERS
+        let params: Vec<(&str, &str, FnArg, FnArg)> = HELPERS
             .iter()
-            .flat_map(|h| TYPES.iter().map(move |t| (*h, *t)))
+            .flat_map(|h| {
+                TYPES
+                    .iter()
+                    .map(move |t| (*h, *t, build_fn_arg(1, h, t), build_fn_arg(2, h, t)))
+            })
             .collect();
         let mut rows = 0;
         for (site_name, site) in SITES {
-            for &(h1, t1) in &params {
-                for &(h2, t2) in &params {
-                    rows += 1;
-                    let a = param_tokens(1, h1, t1);
-                    let b = param_tokens(2, h2, t2);
-                    let mut f: syn::ItemFn = parse_quote!(fn f(#a, #b) {});
-                    let mut errors = Errors::default();
-                    let func = parse(&mut f.sig, site, &mut errors);
-                    let got: Vec<&str> =
-                        func.params.iter().map(|p| abstract_role(&p.role)).collect();
-                    let (k1, k2) = model_keep(
-                        site_name,
-                        model_classify(site_name, h1, t1),
-                        model_classify(site_name, h2, t2),
-                    );
-                    let want: Vec<&str> = [k1, k2].into_iter().filter(|k| *k != "err").collect();
-                    assert_eq!(got, want, "{site_name} ({h1} {t1}) ({h2} {t2})");
-                    assert_eq!(
-                        errors.is_empty(),
-                        want.len() == 2,
-                        "{site_name} ({h1} {t1}) ({h2} {t2})"
-                    );
-                    // The rules, on the real result.
-                    assert!(func.params.iter().all(|p| site.admits(&p.role)));
-                    let moved: Vec<Use> = func.params.iter().map(|p| Use::of(&p.role)).collect();
-                    assert!(
-                        moved
-                            .iter()
-                            .try_fold(Uses::default(), |u, m| u.take(*m))
-                            .is_ok(),
-                        "{site_name} ({h1} {t1}) ({h2} {t2})"
-                    );
+            for is_async in [false, true] {
+                let template = empty_sig(is_async);
+                for (h1, t1, a1, _) in &params {
+                    let r1 = model_classify(site_name, is_async, h1, t1);
+                    for (h2, t2, _, a2) in &params {
+                        rows += 1;
+                        let mut sig = template.clone();
+                        sig.inputs.push(a1.clone());
+                        sig.inputs.push(a2.clone());
+                        let mut errors = Errors::default();
+                        let helpers = strip_helpers(&mut sig, &mut errors);
+                        let func = parse(&sig, &helpers, site, &mut errors);
+                        let got: Vec<&str> = func.params.iter().map(abstract_role).collect();
+                        let r2 = model_classify(site_name, is_async, h2, t2);
+                        let (k1, k2) = model_keep(site_name, r1, r2);
+                        let want: Vec<&str> =
+                            [k1, k2].into_iter().filter(|k| *k != "err").collect();
+                        assert_eq!(
+                            got, want,
+                            "{site_name} async={is_async} ({h1} {t1}) ({h2} {t2})"
+                        );
+                        assert_eq!(
+                            errors.is_empty(),
+                            want.len() == 2,
+                            "{site_name} async={is_async} ({h1} {t1}) ({h2} {t2})"
+                        );
+                        assert!(func.params.iter().all(|p| site.admits(&p.role)));
+                        assert!(
+                            func.params
+                                .iter()
+                                .map(|p| Use::of(&p.role))
+                                .try_fold(Uses::default(), Uses::take)
+                                .is_ok(),
+                            "{site_name} async={is_async} ({h1} {t1}) ({h2} {t2})"
+                        );
+                    }
                 }
             }
         }
-        assert_eq!(rows, 29_400);
-    }
-
-    #[test]
-    fn sync_resolver_expansion() {
-        let (func, _, _) = parse_fn(
-            Site::Resolver,
-            parse_quote! { fn greet(name: String, #[data] db: &Db) -> String { todo!() } },
-        );
-        let g = Gen {
-            krate: CratePath::Default,
-            callee: Callee::Free(&func.ident),
-            type_name: "Query",
-            site: Site::Resolver,
-        };
-        let mut out = TokenStream::new();
-        emit_resolver_closure(&g, &func, &mut out);
-        let code = out.to_string();
-        let expected = quote! {
-            move |__artemis_ctx: ::artemis_server::Ctx<'_>| {
-                ::core::result::Result::Ok(greet(
-                    __artemis_ctx.arg::<String>("name")?,
-                    __artemis_ctx.try_data::<Db>()?
-                ))
-            }
-        };
-        assert_eq!(code, expected.to_string());
+        assert_eq!(rows, 6 * 2 * 120 * 120);
     }
 }

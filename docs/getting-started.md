@@ -11,6 +11,7 @@ repository:
 ```toml
 [dependencies]
 artemis-server = { path = "../artemis/crates/artemis-server" }
+artemis-schema-first = { path = "../artemis/crates/artemis-schema-first" }
 artemis-axum = { path = "../artemis/crates/artemis-axum" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
@@ -21,12 +22,19 @@ artemis-test = { path = "../artemis/crates/artemis-test" }
 
 ## A schema and its resolvers
 
-The SDL is the source of truth. You register code against its type and
-field names. `build` checks every registration against the schema before
-the server exists:
+The SDL is the source of truth. Derive `SimpleObject` on your domain structs
+and register resolvers against the schema's type and field names. `build`
+checks every registration against the schema before the server exists:
 
 ```rust
-use artemis_server::{Server, Value};
+use artemis_schema_first::SimpleObject;
+use artemis_server::Server;
+
+#[derive(SimpleObject)]
+struct Book {
+    id: String,
+    title: String,
+}
 
 let server = Server::builder()
     .sdl(r#"
@@ -35,10 +43,10 @@ let server = Server::builder()
     "#)
     .query("book", |ctx| {
         let id: String = ctx.arg("id")?;
-        Ok((id == "1").then(|| Value::object([("id", Value::from("1")), ("title", Value::from("Dune"))])))
+        Ok((id == "1").then(|| Book { id, title: "Dune".into() }))
     })
     .query("books", |_| {
-        Ok(vec![Value::object([("id", Value::from("1")), ("title", Value::from("Dune"))])])
+        Ok(vec![Book { id: "1".into(), title: "Dune".into() }])
     })
     .build()
     .expect("every registration matches the schema");
@@ -46,7 +54,8 @@ assert!(!server.is_federated());
 ```
 
 `Book.id` and `Book.title` have no resolver. Fields of an object type
-default to reading the property of the same name from the parent value.
+default to reading the matching field from the returned `Book` struct (or
+from a dynamic `Value::object` when you need one as an escape hatch).
 `Query.book` and `Query.books` are root fields, so they need one. A root
 field without a resolver, or a resolver for a field that does not exist, is
 a build error that lists every problem at once:
@@ -113,6 +122,9 @@ async fn main() -> std::io::Result<()> {
     axum::serve(listener, app).await
 }
 ```
+
+Attach per-request data from HTTP headers or middleware extensions with
+`GraphQL::context`, which accepts either a synchronous or an async hook.
 
 `examples/subgraph` is a complete service. It is a federated inventory
 subgraph with dataloaders, a custom scalar, mapped errors, per-request

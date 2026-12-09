@@ -32,7 +32,7 @@ fn tester() -> Tester {
         .query("products", |_| {
             Ok(vec![product("apollo-1", 3), product("gemini-7", 0)])
         })
-        .query("me", |ctx| Ok(ctx.data::<Viewer>().map(|v| v.0)))
+        .query("me", |ctx| Ok(ctx.data_opt::<Viewer>().map(|v| v.0)))
         .query("tenant", |ctx| {
             Ok(ctx
                 .request_extensions()

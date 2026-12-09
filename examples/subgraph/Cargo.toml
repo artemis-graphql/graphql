@@ -17,12 +17,15 @@ graphiql = ["artemis-axum/graphiql"]
 [dependencies]
 artemis-axum = { workspace = true, features = ["ws"] }
 artemis-dataloader = { workspace = true }
+artemis-schema-first = { workspace = true }
 artemis-server = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio"] }
 tokio = { workspace = true, features = ["net", "signal"] }
 
+[package.metadata.artemis]
+schema = "schema/inventory.graphql"
+
 [dev-dependencies]
-artemis-core = { workspace = true }
 artemis-test = { workspace = true, features = ["ws"] }
 bytes = { workspace = true }
 http-body-util = { workspace = true }

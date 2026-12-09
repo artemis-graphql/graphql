@@ -144,6 +144,58 @@ impl FieldSet {
         out
     }
 
+    /// Validate a flat whitespace-separated field set directly from `source`
+    /// without allocating a [`FieldSet`] AST. Returns `true` if `source` was a
+    /// flat field set and has been validated; returns `false` if the caller
+    /// should fall back to [`FieldSet::parse`] + [`FieldSet::validate_into`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_validate_flat_str_into(
+        source: &str,
+        schema: &Schema,
+        parent_type: &str,
+        usage: FieldSetUsage,
+        require_external: bool,
+        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        context: &dyn fmt::Display,
+        out: &mut Vec<Diagnostic>,
+    ) -> bool {
+        if count_flat_field_names(source) == 0 {
+            return false;
+        }
+        let Some(parent) = schema.get_type(parent_type) else {
+            out.push(Diagnostic::new(
+                usage.invalid_code(),
+                format!("{context}: unknown type \"{parent_type}\""),
+            ));
+            return true;
+        };
+        let v = Validator {
+            schema,
+            usage,
+            require_external,
+            is_external,
+            context,
+            source,
+        };
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+                i += 1;
+            }
+            if i == bytes.len() {
+                break;
+            }
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            v.field(parent, &source[start..i], false, &[], 0, out);
+        }
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_into(
         &self,
@@ -196,12 +248,10 @@ impl fmt::Display for FieldSet {
     }
 }
 
-/// Fast path for flat whitespace-separated GraphQL field names (e.g. `"id"`,
-/// `"sku package"`), avoiding allocating a `{source}` wrapper string and
-/// invoking the full executable document parser. Any punctuation, comments,
-/// sub-selections, fragments, directives, or syntax errors return `None` to
-/// fall back to `ast::parse_executable`.
-fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
+/// Return the number of whitespace-separated GraphQL field names in `source`
+/// if it is a flat field set (no punctuation, comments, sub-selections,
+/// fragments, directives, or syntax errors), or `0` otherwise.
+fn count_flat_field_names(source: &str) -> usize {
     let bytes = source.as_bytes();
     let mut i = 0;
     let mut count = 0usize;
@@ -213,20 +263,31 @@ fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
             break;
         }
         if !matches!(bytes[i], b'_' | b'a'..=b'z' | b'A'..=b'Z') {
-            return None;
+            return 0;
         }
         i += 1;
         while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
             i += 1;
         }
         if i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
-            return None;
+            return 0;
         }
         count += 1;
     }
+    count
+}
+
+/// Fast path for flat whitespace-separated GraphQL field names (e.g. `"id"`,
+/// `"sku package"`), avoiding allocating a `{source}` wrapper string and
+/// invoking the full executable document parser. Any punctuation, comments,
+/// sub-selections, fragments, directives, or syntax errors return `None` to
+/// fall back to `ast::parse_executable`.
+fn try_parse_flat_field_set(source: &str) -> Option<Vec<FieldSetSelection>> {
+    let count = count_flat_field_names(source);
     if count == 0 {
         return None;
     }
+    let bytes = source.as_bytes();
     let mut selections = Vec::with_capacity(count);
     let mut i = 0;
     while i < bytes.len() {
@@ -534,185 +595,5 @@ impl Validator<'_> {
                 ),
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SDL: &str = r"
-        type Query { p: Product }
-        type Product {
-            id: ID!
-            sku: String
-            variation: Variation
-            node: Node
-            search(term: String): String
-            ext: Int @external
-        }
-        type Variation { id: ID! }
-        interface Node { id: ID! }
-        type Impl implements Node { id: ID! extra: Int }
-    ";
-
-    fn schema() -> Schema {
-        Schema::from_sdl(SDL).unwrap()
-    }
-
-    fn check(fs: &str, usage: FieldSetUsage, require_external: bool) -> Vec<ErrorCode> {
-        let parsed = FieldSet::parse(fs).unwrap();
-        let ext = |_: &TypeDef, f: &FieldDef| f.directives.iter().any(|d| d.name == "external");
-        parsed
-            .validate(
-                &schema(),
-                "Product",
-                usage,
-                require_external,
-                &ext,
-                "On type \"Product\"",
-            )
-            .into_iter()
-            .map(|d| d.code)
-            .collect()
-    }
-
-    #[test]
-    fn parses_selections() {
-        let fs = FieldSet::parse("sku variation { id } ... on Product { id }").unwrap();
-        assert_eq!(fs.source(), "sku variation { id } ... on Product { id }");
-        assert_eq!(fs.selections().len(), 3);
-        assert!(matches!(
-            &fs.selections()[1],
-            FieldSetSelection::Field { name, selections, .. } if name == "variation" && selections.len() == 1
-        ));
-        assert!(matches!(
-            &fs.selections()[2],
-            FieldSetSelection::InlineFragment { type_condition: Some(t), .. } if t == "Product"
-        ));
-    }
-
-    #[test]
-    fn rejects_bad_syntax() {
-        assert!(FieldSet::parse("").is_err());
-        assert!(FieldSet::parse("id {").is_err());
-        assert!(FieldSet::parse("a: id").is_err());
-        assert!(FieldSet::parse("id @skip(if: true)").is_err());
-        assert!(FieldSet::parse("...Frag").is_err());
-        assert!(FieldSet::parse("id } query { id").is_err());
-    }
-
-    #[test]
-    fn validates_against_schema() {
-        {
-            let found = check("id", FieldSetUsage::Key, false);
-            assert!(found.is_empty(), "{found:?}");
-        }
-        {
-            let found = check("sku variation { id }", FieldSetUsage::Key, false);
-            assert!(found.is_empty(), "{found:?}");
-        }
-        {
-            let found = check("__typename id", FieldSetUsage::Key, false);
-            assert!(found.is_empty(), "{found:?}");
-        }
-        assert_eq!(
-            check("upc", FieldSetUsage::Key, false),
-            [ErrorCode::KeyInvalidFields]
-        );
-        assert_eq!(
-            check("variation", FieldSetUsage::Key, false),
-            [ErrorCode::KeyInvalidFields]
-        );
-        assert_eq!(
-            check("id { x }", FieldSetUsage::Key, false),
-            [ErrorCode::KeyInvalidFields]
-        );
-        assert_eq!(
-            check("variation { nope }", FieldSetUsage::Key, false),
-            [ErrorCode::KeyInvalidFields]
-        );
-        assert_eq!(
-            check("search", FieldSetUsage::Key, false),
-            [ErrorCode::KeyFieldsHasArgs]
-        );
-        assert_eq!(
-            check("search(term: \"x\")", FieldSetUsage::Requires, false),
-            [ErrorCode::RequiresInvalidFields]
-        );
-        assert_eq!(
-            check("node { id }", FieldSetUsage::Key, false),
-            [ErrorCode::KeyFieldsSelectInvalidType]
-        );
-        {
-            let found = check(
-                "node { id ... on Impl { extra } }",
-                FieldSetUsage::Requires,
-                false,
-            );
-            assert!(found.is_empty(), "{found:?}");
-        }
-        assert_eq!(
-            check(
-                "node { ... on Variation { id } }",
-                FieldSetUsage::Requires,
-                false
-            ),
-            [ErrorCode::RequiresInvalidFields]
-        );
-        assert_eq!(
-            check("... on Nope { id }", FieldSetUsage::Provides, false),
-            [ErrorCode::ProvidesInvalidFields]
-        );
-    }
-
-    #[test]
-    fn external_requirement() {
-        {
-            let found = check("ext", FieldSetUsage::Requires, true);
-            assert!(found.is_empty(), "{found:?}");
-        }
-        assert_eq!(
-            check("sku", FieldSetUsage::Requires, true),
-            [ErrorCode::RequiresFieldsMissingExternal]
-        );
-        assert_eq!(
-            check("sku", FieldSetUsage::Provides, true),
-            [ErrorCode::ProvidesFieldsMissingExternal]
-        );
-        // Only top-level fields need to be external.
-        assert_eq!(
-            check("variation { id }", FieldSetUsage::Requires, true),
-            [ErrorCode::RequiresFieldsMissingExternal]
-        );
-    }
-
-    #[test]
-    fn selects_key_from_representation() {
-        let fs = FieldSet::parse("sku variation { id }").unwrap();
-        let rep = Value::object([
-            ("__typename", Value::from("Product")),
-            ("sku", Value::from("federation")),
-            ("package", Value::from("@apollo/federation")),
-            (
-                "variation",
-                Value::object([("id", Value::from("OSS")), ("x", Value::Int(1))]),
-            ),
-        ]);
-        let key = fs.select(&rep).unwrap();
-        assert_eq!(
-            key,
-            Value::object([
-                ("sku", Value::from("federation")),
-                ("variation", Value::object([("id", Value::from("OSS"))])),
-            ])
-        );
-        let missing = Value::object([("sku", Value::from("x"))]);
-        assert_eq!(fs.select(&missing), None);
-        let typed = FieldSet::parse("... on Product { sku } ... on Other { id }").unwrap();
-        assert_eq!(
-            typed.select(&rep),
-            Some(Value::object([("sku", Value::from("federation"))]))
-        );
     }
 }

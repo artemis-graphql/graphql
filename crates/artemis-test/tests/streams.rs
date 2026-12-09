@@ -66,7 +66,7 @@ fn tester(feed: &Feed) -> Tester {
         .incremental_delivery(true)
         .query("fast", |_| Ok("now"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "items", |ctx| {
+        .query("items", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(stream::iter((1..=n).map(|i| {
                 Value::object([

@@ -144,7 +144,7 @@ impl PubSub {
         let (tx, rx) = channel();
         self.subscribers.lock().unwrap().push(tx);
         self.subscribed.fetch_add(1, Ordering::SeqCst);
-        Box::pin(rx)
+        artemis_core::subscription::event_stream(rx)
     }
 
     /// Publish to every live subscriber; returns how many received it.

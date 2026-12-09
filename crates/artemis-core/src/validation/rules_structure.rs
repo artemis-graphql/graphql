@@ -231,14 +231,33 @@ enum FragmentVisitState {
 /// 5.5.2.2 Fragment Spreads Must Not Form Cycles (`NoFragmentCycles`)
 fn no_fragment_cycles(ctx: &mut ValidationContext<'_>) {
     let frag_count = ctx.fragments.len();
-    let mut state = vec![FragmentVisitState::Unvisited; frag_count];
-    let mut spread_path: Vec<&ast::FragmentSpread> = Vec::new();
+    let mut inline_state = [FragmentVisitState::Unvisited; 64];
+    let mut heap_state = if frag_count > 64 {
+        vec![FragmentVisitState::Unvisited; frag_count]
+    } else {
+        Vec::new()
+    };
+    let state: &mut [FragmentVisitState] = if frag_count > 64 {
+        &mut heap_state
+    } else {
+        &mut inline_state[..frag_count]
+    };
+    let mut spread_path: crate::depth::InlineStack<Option<&ast::FragmentSpread>, 32> =
+        crate::depth::InlineStack::new(None);
+    let mut spread_path_len = 0usize;
     let mut errors = Vec::new();
 
     let frags_slice = ctx.fragments.as_slice();
     for idx in 0..frag_count {
         if matches!(state[idx], FragmentVisitState::Unvisited) {
-            detect_fragment_cycle(idx, frags_slice, &mut state, &mut spread_path, &mut errors);
+            detect_fragment_cycle(
+                idx,
+                frags_slice,
+                state,
+                &mut spread_path,
+                &mut spread_path_len,
+                &mut errors,
+            );
         }
     }
 
@@ -251,7 +270,8 @@ fn detect_fragment_cycle<'a>(
     start_idx: usize,
     fragments: &[(&'a str, crate::validation::FragmentEntry<'a>)],
     state: &mut [FragmentVisitState],
-    spread_path: &mut Vec<&'a ast::FragmentSpread>,
+    spread_path: &mut crate::depth::InlineStack<Option<&'a ast::FragmentSpread>, 32>,
+    spread_path_len: &mut usize,
     errors: &mut Vec<(String, ast::Span)>,
 ) {
     if fragments[start_idx].1.spreads.is_empty() {
@@ -259,18 +279,29 @@ fn detect_fragment_cycle<'a>(
         return;
     }
 
-    state[start_idx] = FragmentVisitState::Visiting(spread_path.len());
+    state[start_idx] = FragmentVisitState::Visiting(*spread_path_len);
     let mut stack = crate::depth::InlineStack::<(usize, usize), 32>::new((0, 0));
     stack.push((start_idx, 0));
 
     while let Some(&mut (frag_idx, ref mut next)) = stack.last_mut() {
-        let spreads = &fragments[frag_idx].1.spreads;
+        let spreads = fragments[frag_idx].1.spreads.as_slice();
         if let Some(&(target_idx, spread)) = spreads.get(*next) {
             *next += 1;
             match state[target_idx] {
                 FragmentVisitState::Visiting(cycle_index) => {
                     let target_name = fragments[target_idx].0;
-                    let cycle_path = &spread_path[cycle_index..];
+                    let mut all_path: Vec<&ast::FragmentSpread> =
+                        Vec::with_capacity(*spread_path_len);
+                    while let Some(s) = spread_path.pop() {
+                        if let Some(sp) = s {
+                            all_path.push(sp);
+                        }
+                    }
+                    all_path.reverse();
+                    for &sp in &all_path {
+                        spread_path.push(Some(sp));
+                    }
+                    let cycle_path = &all_path[cycle_index..];
                     let via = if cycle_path.is_empty() {
                         String::new()
                     } else {
@@ -290,8 +321,9 @@ fn detect_fragment_cycle<'a>(
                     if fragments[target_idx].1.spreads.is_empty() {
                         state[target_idx] = FragmentVisitState::Visited;
                     } else {
-                        spread_path.push(spread);
-                        state[target_idx] = FragmentVisitState::Visiting(spread_path.len());
+                        spread_path.push(Some(spread));
+                        *spread_path_len += 1;
+                        state[target_idx] = FragmentVisitState::Visiting(*spread_path_len);
                         stack.push((target_idx, 0));
                     }
                 }
@@ -301,6 +333,7 @@ fn detect_fragment_cycle<'a>(
             stack.pop();
             if !stack.is_empty() {
                 spread_path.pop();
+                *spread_path_len -= 1;
             }
         }
     }
@@ -315,7 +348,7 @@ fn no_unused_fragments(ctx: &mut ValidationContext<'_>) {
             let is_used = ctx
                 .fragments
                 .get_full(fname)
-                .is_some_and(|(idx, _)| ctx.used_fragments[idx]);
+                .is_some_and(|(idx, _)| ctx.used_fragments.get(idx));
             if !is_used {
                 unused.push((format!("Fragment \"{fname}\" is never used."), frag.span));
             }

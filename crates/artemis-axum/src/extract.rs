@@ -42,7 +42,10 @@ pub(crate) enum GetParams {
     Pending(Params),
 }
 
-fn mutation_over_get() -> GraphQLRejection {
+/// The refusal of a mutation over GET (or HEAD): `405` with `Allow: POST`,
+/// whether the decode-time check saw the mutation or the server refused it
+/// by the request's operation types.
+pub(crate) fn mutation_over_get() -> GraphQLRejection {
     GraphQLRejection::new(
         Failure::MutationOverGet,
         "mutations cannot be executed over GET; use POST",
@@ -149,7 +152,7 @@ pub(crate) fn finish_decoding(
 ///
 /// let server = Server::builder()
 ///     .sdl("type Query { tenant: String! }")
-///     .query("tenant", |ctx| Ok(ctx.try_data::<Tenant>()?.0.clone()))
+///     .query("tenant", |ctx| Ok(ctx.data::<Tenant>()?.0.clone()))
 ///     .build()
 ///     .unwrap();
 /// let app: Router = Router::new().route("/graphql", post(graphql).get(graphql)).with_state(server);
@@ -189,11 +192,17 @@ impl GraphQLRequest {
 
     /// Split into the GraphQL request and the negotiated media type.
     ///
-    /// A GET (or HEAD) naming a persisted operation (`documentId` or
-    /// `extensions.persistedQuery`, no `query`) has not been checked for a
-    /// mutation yet: the extractor has no server to look it up in.
-    /// [`GraphQLRequest::execute`] checks it; a handler that executes the
-    /// parts itself must refuse persisted mutations over GET itself.
+    /// The request of a GET (or HEAD) may not run a mutation: its
+    /// [`Request::allowed_operations`](artemis_server::Request::allowed_operations)
+    /// excludes them, so the server refuses one whatever resolves its
+    /// document (a persisted operation, which the extractor has no server
+    /// to look up, or an instrumentation), with a request error coded
+    /// [`OPERATION_NOT_ALLOWED`](artemis_server::OPERATION_NOT_ALLOWED_CODE).
+    /// Pair the response with the format in a
+    /// [`GraphQLResponse::new`](crate::GraphQLResponse::new) to answer that
+    /// refusal as [`GraphQLRequest::execute`] does (`405`, `Allow: POST`).
+    /// Keep the restriction: widening `allowed_operations` lets a GET run a
+    /// mutation.
     pub fn into_parts(self) -> (Request, ResponseFormat) {
         (self.request, self.format)
     }
@@ -204,8 +213,11 @@ impl GraphQLRequest {
     /// A GET (or HEAD) naming a persisted mutation is refused here, with
     /// `405` and `Allow: POST`, as [`crate::GraphQL`] refuses it (GET
     /// parameters with inline `query` text were already checked by the
-    /// extractor). A persisted request to a server that handles none is
-    /// answered with `PERSISTED_QUERY_NOT_SUPPORTED`.
+    /// extractor); one the server resolves to a mutation only when it
+    /// executes (registered since, or resolved by an instrumentation) is
+    /// refused by the server and answered the same way. A persisted request
+    /// to a server that handles none is answered with
+    /// `PERSISTED_QUERY_NOT_SUPPORTED`.
     pub async fn execute(mut self, server: &Server) -> GraphQLResponse {
         if self.get_check_pending {
             let request = &self.request;
@@ -305,8 +317,11 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
         let Delivery::Single(format) = delivery else {
             unreachable!("event streams are not negotiated here")
         };
+        let mut request = params.into_request();
+        // A GET (or HEAD) may not run a mutation, whoever executes it.
+        method.restrict(&mut request);
         Ok(Self {
-            request: params.into_request(),
+            request,
             format,
             get_check_pending,
         })

@@ -22,12 +22,12 @@ fn server() -> Server {
             ",
         )
         .incremental_delivery(true)
-        .query("me", |ctx| Ok(ctx.data::<Viewer>().map(|v| v.0.clone())))
+        .query("me", |ctx| {
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
+        })
         .query("fast", |_| Ok("now"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "items", |ctx| {
-            Ok(stream::iter(1..=ctx.arg::<i64>("n")?))
-        })
+        .query("items", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("n")?)))
         .mutation("bump", |_| Ok(1))
         .subscription("count", |ctx| {
             let to: i64 = ctx.arg("to")?;
@@ -42,7 +42,7 @@ fn server() -> Server {
 
 fn graphql() -> GraphQL {
     GraphQL::new(server()).sse_keep_alive(None).context(
-        |parts: &Parts, request: artemis_server::Request| {
+        |parts: Parts, request: artemis_server::Request| {
             Ok(match parts.headers.get("x-user") {
                 Some(v) => request.data(Viewer(v.to_str().unwrap().to_owned())),
                 None => request,
@@ -191,7 +191,7 @@ mod ws {
     use artemis_test::ws::{OperationError, WsClient, WsMessage};
 
     fn ws() -> GraphQLWs {
-        GraphQLWs::new(super::server()).on_connection_init(|init: &ConnectionInit| {
+        GraphQLWs::new(super::server()).on_connection_init(|init: ConnectionInit| {
             Ok(match init.payload_field("user") {
                 Some(Value::String(u)) => ConnectionData::new().data(super::Viewer(u.clone())),
                 _ => ConnectionData::new(),

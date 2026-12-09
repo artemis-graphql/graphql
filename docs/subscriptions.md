@@ -14,9 +14,9 @@ let server = Server::builder()
     .query("ok", |_| Ok(true))
     // The subscribe step: a stream of source events.
     .subscription("greetings", |ctx| Ok(stream::iter(ctx.arg::<Vec<String>>("to")?)))
-    // Optional: map each event (`ctx.parent()`) to the field's value.
+    // Optional: map each event (`ctx.parent_value()`) to the field's value.
     .subscription_event("greetings", |ctx| {
-        Ok(format!("Hello, {}!", ctx.parent().as_str().unwrap_or_default()))
+        Ok(format!("Hello, {}!", ctx.parent_value().as_str().unwrap_or_default()))
     })
     .build()
     .unwrap();
@@ -39,10 +39,10 @@ block_on(async {
   `futures-core`'s trait) whose items implement `IntoEvent` works. That
   includes values and `Result<T, E>`. An `Err` item ends the stream with
   an error response.
-- `subscription_async` and `try_subscription_async` are for subscribe
-  steps that await, for example connecting to a broker.
-  `subscription_event_async` runs async per-event steps, which can use
-  dataloaders. Each event gets its own loader scope.
+- `subscription` and `subscription_event` accept synchronous closures, async
+  closures, or fallible-setup async closures (`Result<Fut, Error>`). Async
+  subscribe steps can await connecting to a broker; per-event steps can use
+  dataloaders, and each event gets its own loader scope.
 - `Server::subscribe` returns `Err(response)` for a request error, or when
   the subscribe step fails.
 - Dropping the stream drops the source stream and any event in progress.
@@ -52,14 +52,15 @@ block_on(async {
 ## Over WebSocket
 
 `artemis-axum`'s `ws` feature serves the `graphql-transport-ws` protocol
-(`GraphQLWs`). `on_connection_init` turns the `connection_init` payload
-into connection data that every operation's resolvers can read. `context`
-is the per-operation hook. You can also set `max_operations`,
+(`GraphQLWs`). `on_connection_init` accepts either a synchronous or an async
+closure or function, turning the `connection_init` payload (and the upgrade
+request's parts) into connection data that every operation's resolvers can
+read. `context` is the per-operation hook. You can also set `max_operations`,
 `max_message_size`, `connection_init_timeout` (4408), `keep_alive` and
 `shutdown` (1001):
 
 ```rust
-use artemis_axum::ws::{ConnectionData, ConnectionInit, GraphQLWs};
+use artemis_axum::ws::{ConnectionData, GraphQLWs};
 use artemis_server::{Server, Value, stream};
 use artemis_test::ws::WsClient;
 
@@ -69,12 +70,12 @@ let server = Server::builder()
     .sdl("type Query { ok: Boolean } type Subscription { hello: String! }")
     .query("ok", |_| Ok(true))
     .subscription("hello", |ctx| {
-        let name = ctx.data::<Viewer>().map_or("stranger", |v| v.0.as_str()).to_owned();
+        let name = ctx.data_opt::<Viewer>().map_or("stranger", |v| v.0.as_str()).to_owned();
         Ok(stream::iter([format!("hi {name}")]))
     })
     .build()
     .unwrap();
-let ws = GraphQLWs::new(server).on_connection_init(|init: &ConnectionInit| {
+let ws = GraphQLWs::new(server).on_connection_init(|init| {
     Ok(match init.payload_field("user") {
         Some(Value::String(u)) => ConnectionData::new().data(Viewer(u.clone())),
         _ => ConnectionData::new(),

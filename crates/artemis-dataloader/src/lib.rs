@@ -7,7 +7,7 @@
 //! # Core concepts
 //!
 //! - [`BatchLoader`]: trait implemented by data sources to fetch a batch of keys at once,
-//!   returning a `HashMap<K, Self::Value>`.
+//!   returning a `HashMap<Self::Key, Self::Value>`.
 //! - [`DataLoader`]: per-request handle with [`DataLoader::load`], [`DataLoader::load_many`],
 //!   [`DataLoader::prime`], [`DataLoader::clear`], and [`DataLoader::dispatch`].
 //! - [`LoaderConfig`]: configures caching, in-batch deduplication, error caching, and
@@ -32,7 +32,8 @@
 //!
 //! struct Squares;
 //!
-//! impl BatchLoader<u64> for Squares {
+//! impl BatchLoader for Squares {
+//!     type Key = u64;
 //!     type Value = u64;
 //!     type Error = std::convert::Infallible;
 //!

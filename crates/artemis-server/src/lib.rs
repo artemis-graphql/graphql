@@ -1,5 +1,5 @@
-//! Schema-first GraphQL server framework for Artemis (the DGS / Spring
-//! GraphQL analog).
+//! Shared GraphQL server runtime for Artemis (the DGS / Spring GraphQL
+//! analog).
 //!
 //! The SDL is the source of truth. A [`ServerBuilder`] loads it (strings,
 //! files, directories), and you register code against its type and field
@@ -14,10 +14,13 @@
 //!
 //! The resulting [`Server`] executes transport-independent [`Request`]s:
 //!
-//! - **Context and DI.** Resolvers receive a [`Ctx`]: typed arguments
-//!   ([`Ctx::arg`]), application data registered once
-//!   ([`ServerBuilder::app_data`]) and request data attached by the
-//!   transport ([`Request::data`]), both looked up by type
+//! - **Context, typed outputs and DI.** Resolvers receive a [`Ctx`]: typed
+//!   arguments ([`Ctx::arg`]), typed parents ([`Ctx::parent`],
+//!   [`Ctx::parent_arc`] for structs implementing [`TypedObject`], e.g. via
+//!   `artemis-schema-first`'s `#[derive(SimpleObject)]`, or [`Ctx::parent_field`]
+//!   / [`Ctx::parent_field_ref`] for dynamic `Value::Object`s), application data
+//!   registered once ([`ServerBuilder::app_data`]) and request data attached by
+//!   the transport ([`Request::data`]), both looked up by type
 //!   ([`Ctx::data`]).
 //! - **Dataloaders.** Loaders are registered once ([`ServerBuilder::loader`])
 //!   and created fresh for every request; `artemis-core`'s executor
@@ -27,9 +30,9 @@
 //! - **Federation.** When the SDL is a federation subgraph (it links the
 //!   federation spec, or uses `@key`), the schema is built by
 //!   `artemis-federation` and entity resolvers registered with
-//!   [`ServerBuilder::entity_fn`], [`ServerBuilder::entity_batch`] or
-//!   [`ServerBuilder::entity_loader`] (backed by a dataloader) serve
-//!   `_entities`. Plain schemas work the same way without it.
+//!   [`ServerBuilder::entity`], [`ServerBuilder::entity_batch`], or
+//!   [`ServerBuilder::entity_loader`] / [`ServerBuilder::entity_loader_with_key`]
+//!   (backed by a dataloader) serve `_entities`. Plain schemas work the same way without it.
 //! - **Subscriptions.** A subscription field gets a *subscribe resolver*
 //!   ([`ServerBuilder::subscription`]) returning a stream of events, and
 //!   optionally an event resolver ([`ServerBuilder::subscription_event`])
@@ -42,20 +45,33 @@
 //!   [`ServerBuilder::incremental_delivery`] (off by default), `@defer` and
 //!   `@stream` exist and [`Server::execute_incremental`] answers with the
 //!   initial result and then one payload per batch of deferred fragments
-//!   and streamed items; list fields registered with
-//!   [`ServerBuilder::list_stream`] produce their items as a stream.
+//!   and streamed items; list fields returning a [`stream::Stream`] from
+//!   [`ServerBuilder::query`], [`ServerBuilder::mutation`], or
+//!   [`ServerBuilder::resolver`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
 //!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
 //!
-//! Everything is plain method calls — no macros are needed. The optional
-//! `macros` feature re-exports `artemis-macros` (`#[resolvers]`,
-//! `#[query]`, `#[mutation]`, `#[resolver]`, `#[entity]`, and the
-//! `InputObject`, `Enum` and `Scalar` derives), which only generate these
-//! calls — with typed argument and context extraction and, given the
-//! schema path, compile-time checks against the SDL. Group registrations
-//! with [`Registration`] and apply them with [`ServerBuilder::register`].
-//! The crate depends on no async runtime and knows nothing about HTTP.
+//! Everything is plain method calls — no macros are needed. Front-end
+//! crates such as `artemis-schema-first` (proc macros with compile-time
+//! SDL checks), `artemis-codegenerator` (`build.rs` code generation) and
+//! `artemis-code-first` generate these same [`ServerBuilder`] calls. Group
+//! registrations with [`Registration`] and apply them with
+//! [`ServerBuilder::register`]. The crate depends on no async runtime and
+//! knows nothing about HTTP.
+//!
+//! # Built-in scalar mapping
+//!
+//! Every tier uses the same Rust scalar conversions from this crate
+//! ([`FromValue`], [`IntoValue`], [`AsFieldValue`], [`TakeFieldValue`]):
+//!
+//! | GraphQL scalar | Accepted Rust types | Notes |
+//! |---|---|---|
+//! | `Boolean` | `bool` | |
+//! | `Int` | `i32`, `i64`, `u32`, `u64`, `usize` | 32-bit signed range; negative inputs for unsigned types fail with `BAD_USER_INPUT` (`expected non-negative Int, found Int`), and out-of-range outputs fail leaf serialization (`Int cannot represent non 32-bit signed integer value: <n>`) identically in every tier |
+//! | `Float` | `f64` | |
+//! | `String` | `String`, `&str`, `Cow<'_, str>` | `&str` via [`FromValueRef`] for zero-copy reads |
+//! | `ID` | [`Id`], `String` | [`Id`] is zero-overhead over `String` (re-exported from `artemis-code-first`); accepts string and integer inputs |
 //!
 //! # Example
 //!
@@ -63,13 +79,14 @@
 //! use std::collections::HashMap;
 //! use std::future::Future;
 //!
-//! use artemis_dataloader::{BatchLoader, DataLoader};
+//! use artemis_dataloader::BatchLoader;
 //! use artemis_server::{Request, Server, Value};
 //!
 //! #[derive(Clone)]
 //! struct AuthorLoader;
 //!
-//! impl BatchLoader<i64> for AuthorLoader {
+//! impl BatchLoader for AuthorLoader {
+//!     type Key = i64;
 //!     type Value = Value;
 //!     type Error = std::convert::Infallible;
 //!     fn load(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
@@ -84,16 +101,16 @@
 //!         type Book { title: String! authorId: Int! author: Author! }
 //!         type Author { name: String! }
 //!     "#)
-//!     .batch_loader(AuthorLoader)
+//!     .loader(AuthorLoader)
 //!     .query("books", |_ctx| {
 //!         Ok((1..=3_i64)
 //!             .map(|i| Value::object([("title", Value::from(format!("Book {i}"))), ("authorId", Value::Int(i % 2))]))
 //!             .collect::<Vec<_>>())
 //!     })
-//!     .resolver_async("Book", "author", |ctx| {
-//!         let loader = ctx.loader::<i64, AuthorLoader>();
-//!         let id = ctx.parent_as::<i64>("authorId");
-//!         async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
+//!     .resolver("Book", "author", |ctx| {
+//!         let loader = ctx.loader::<AuthorLoader>()?;
+//!         let id = ctx.parent_field::<i64>("authorId")?;
+//!         Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
 //!     })
 //!     .build()
 //!     .expect("valid server");
@@ -109,8 +126,11 @@ mod diagnostics;
 mod directive;
 mod entity;
 mod error;
+mod handler;
+mod id;
 mod lifecycle;
 mod loaders;
+mod local;
 mod pipeline;
 mod registration;
 mod resolver;
@@ -125,16 +145,17 @@ pub use artemis_core::{
     CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE, Cancellation,
     CancelledFuture, DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig,
-    DocumentCacheStats, DocumentKey, FieldError, ManifestError, ManifestOperation,
-    OperationManifest, OperationStore, OrderedMap, PERSISTED_QUERY_HASH_MISMATCH_CODE,
-    PERSISTED_QUERY_HASH_MISMATCH_MESSAGE, PERSISTED_QUERY_NOT_FOUND_CODE,
-    PERSISTED_QUERY_NOT_FOUND_MESSAGE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-    PERSISTED_QUERY_NOT_SUPPORTED_CODE, PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE,
-    PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
+    DocumentCacheStats, DocumentKey, FieldError, LocalContext, LocalContextTree,
+    LocalContextUpdate, ManifestError, ManifestOperation, OPERATION_NOT_ALLOWED_CODE, ObjectField,
+    OperationManifest, OperationStore, OperationTypes, OrderedMap,
+    PERSISTED_QUERY_HASH_MISMATCH_CODE, PERSISTED_QUERY_HASH_MISMATCH_MESSAGE,
+    PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_FOUND_MESSAGE,
+    PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE,
+    PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE, PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
     PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PathSegment, PersistedOperations,
-    REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, Sha256, StoredOperation, Timer,
-    TrustedOperationsConfig, Value, encode_sha256_hex, is_timeout_response, parse_sha256_hex,
-    persisted_query_not_found_response, persisted_query_not_supported_response,
+    REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, ResolvedValue, Sha256, StoredOperation, Timer,
+    TrustedOperationsConfig, TypedObject, Value, encode_sha256_hex, is_timeout_response,
+    parse_sha256_hex, persisted_query_not_found_response, persisted_query_not_supported_response,
     request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };
 pub use artemis_federation::{
@@ -146,20 +167,23 @@ pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+pub use entity::AsyncEntityResolver;
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
-pub use registration::Registration;
-
-/// The `artemis-macros` proc macros (with the `macros` feature): see the
-/// `artemis-macros` documentation.
-#[cfg(feature = "macros")]
-pub use artemis_macros::{
-    Enum, InputObject, Scalar, entity, mutation, query, resolver, resolvers, subscription,
+pub use handler::{
+    EntityOutput, FieldItem, FieldOutput, IntoEntityResolver, IntoFieldResolver,
+    IntoListStreamResolver, IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
 };
-pub use resolver::{MapResult, PropertyResolver};
+pub use id::Id;
+pub use local::{IntoResolveOutput, WithLocal};
+pub use registration::Registration;
+pub use resolver::{
+    AsyncResolver, DetachedAsyncResolver, MapResult, PropertyResolver, map_future_err,
+    map_future_ok,
+};
 pub use server::{Request, Response, Server};
-pub use subscription::{EventStream, IntoEvent, ResponseStream};
+pub use subscription::{AsyncStreamResolver, EventStream, IntoEvent, ResponseStream, StreamItem};
 
 /// Streams for subscriptions: the [`Stream`](stream::Stream) trait
 /// (`futures-core`'s) and [`iter`](stream::iter), a stream over an
@@ -169,6 +193,218 @@ pub mod stream {
     pub use artemis_core::subscription::{Iter, iter};
 }
 pub use value::{
-    FromValue, FromValueRef, IntoValue, enum_value, input_field, input_field_or_else,
-    input_field_ref, input_object, unknown_enum_value,
+    AsFieldValue, FromValue, FromValueRef, IntoValue, TakeFieldValue, enum_value, input_field,
+    input_field_or_else, input_field_ref, input_object, object_field, unknown_enum_value,
 };
+
+/// Internal dispatch helpers used by `artemis-schema-first` and
+/// `artemis-code-first` proc-macro expansions. Not part of the public API.
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub mod __private {
+    use std::marker::PhantomData;
+    use std::ops::{Deref, DerefMut};
+    use std::sync::Arc;
+
+    use crate::{
+        AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, TypedObject,
+        Value,
+    };
+
+    // --- Borrowed field dispatch (`AsFieldValue` -> `IntoValue + Clone`) ---
+
+    pub struct Field2<'a, T: ?Sized>(&'a T);
+    pub struct Field1<'a, T: ?Sized>(Field2<'a, T>);
+
+    impl<'a, T: ?Sized> Field1<'a, T> {
+        #[inline]
+        pub const fn new(v: &'a T) -> Self {
+            Self(Field2(v))
+        }
+    }
+
+    impl<'a, T: ?Sized> Deref for Field1<'a, T> {
+        type Target = Field2<'a, T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub trait FieldTier1<'a> {
+        fn __artemis_field(&self) -> ObjectField<'a>;
+    }
+    impl<'a, T: AsFieldValue> FieldTier1<'a> for Field1<'a, T> {
+        #[inline]
+        fn __artemis_field(&self) -> ObjectField<'a> {
+            self.0.0.as_field_value()
+        }
+    }
+
+    pub trait FieldTier2<'a> {
+        fn __artemis_field(&self) -> ObjectField<'a>;
+    }
+    impl<'a, T: IntoValue + Clone> FieldTier2<'a> for Field2<'a, T> {
+        #[inline]
+        fn __artemis_field(&self) -> ObjectField<'a> {
+            ObjectField::Owned(self.0.clone().into_value())
+        }
+    }
+
+    // --- Owned take_field dispatch (`TakeFieldValue` -> `AsFieldValue` -> `IntoValue + Clone`) ---
+
+    pub struct Take3<'a, T: ?Sized>(&'a mut T);
+    pub struct Take2<'a, T: ?Sized>(Take3<'a, T>);
+    pub struct Take1<'a, T: ?Sized>(Take2<'a, T>);
+
+    impl<'a, T: ?Sized> Take1<'a, T> {
+        #[inline]
+        pub const fn new(v: &'a mut T) -> Self {
+            Self(Take2(Take3(v)))
+        }
+    }
+
+    impl<'a, T: ?Sized> Deref for Take1<'a, T> {
+        type Target = Take2<'a, T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl<T: ?Sized> DerefMut for Take1<'_, T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+    impl<'a, T: ?Sized> Deref for Take2<'a, T> {
+        type Target = Take3<'a, T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl<T: ?Sized> DerefMut for Take2<'_, T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
+
+    pub trait TakeTier1 {
+        fn __artemis_take(&mut self) -> Value;
+    }
+    impl<T: TakeFieldValue> TakeTier1 for Take1<'_, T> {
+        #[inline]
+        fn __artemis_take(&mut self) -> Value {
+            self.0.0.0.take_field_value()
+        }
+    }
+
+    pub trait TakeTier2 {
+        fn __artemis_take(&mut self) -> Value;
+    }
+    impl<T: AsFieldValue> TakeTier2 for Take2<'_, T> {
+        #[inline]
+        fn __artemis_take(&mut self) -> Value {
+            self.0.0.as_field_value().into_value()
+        }
+    }
+
+    pub trait TakeTier3 {
+        fn __artemis_take(&mut self) -> Value;
+    }
+    impl<T: IntoValue + Clone> TakeTier3 for Take3<'_, T> {
+        #[inline]
+        fn __artemis_take(&mut self) -> Value {
+            self.0.clone().into_value()
+        }
+    }
+
+    // --- Optional Clone -> Arc<dyn TypedObject> dispatch ---
+
+    pub struct Clone2<'a, T: ?Sized>(&'a T);
+    pub struct Clone1<'a, T: ?Sized>(Clone2<'a, T>);
+
+    impl<'a, T: ?Sized> Clone1<'a, T> {
+        #[inline]
+        pub const fn new(v: &'a T) -> Self {
+            Self(Clone2(v))
+        }
+    }
+
+    impl<'a, T: ?Sized> Deref for Clone1<'a, T> {
+        type Target = Clone2<'a, T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub trait CloneTier1 {
+        fn __artemis_clone_arc(&self) -> Option<Arc<dyn TypedObject>>;
+    }
+    impl<T: TypedObject + Clone + 'static> CloneTier1 for Clone1<'_, T> {
+        #[inline]
+        fn __artemis_clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+            Some(Arc::new(self.0.0.clone()))
+        }
+    }
+
+    pub trait CloneTier2 {
+        fn __artemis_clone_arc(&self) -> Option<Arc<dyn TypedObject>>;
+    }
+    impl<T: ?Sized> CloneTier2 for Clone2<'_, T> {
+        #[inline]
+        fn __artemis_clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+            None
+        }
+    }
+
+    // --- Owned #[parent] p: T extraction (`TypedObject + Clone` -> `FromValue`) ---
+
+    pub struct ParentOwned2<T>(PhantomData<fn() -> T>);
+    pub struct ParentOwned1<T>(ParentOwned2<T>);
+
+    impl<T> ParentOwned1<T> {
+        #[inline]
+        pub const fn new() -> Self {
+            Self(ParentOwned2(PhantomData))
+        }
+    }
+
+    impl<T> Default for ParentOwned1<T> {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<T> Deref for ParentOwned1<T> {
+        type Target = ParentOwned2<T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub trait ParentOwnedTier1<T> {
+        fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error>;
+    }
+    impl<T: TypedObject + Clone + 'static> ParentOwnedTier1<T> for ParentOwned1<T> {
+        #[inline]
+        fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
+            ctx.parent::<T>().cloned()
+        }
+    }
+
+    pub trait ParentOwnedTier2<T> {
+        fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromValue> ParentOwnedTier2<T> for ParentOwned2<T> {
+        #[inline]
+        fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
+            T::from_value(ctx.parent_value())
+        }
+    }
+}

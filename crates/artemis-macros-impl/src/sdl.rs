@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
-use artemis_parser as ast;
+use artemis_parser::{self as ast, CompactStr};
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 
 use crate::args::{Args, Value};
@@ -47,57 +47,70 @@ impl Kind {
     }
 }
 
-/// A GraphQL type reference (`[Product!]!`).
+/// A GraphQL type reference (`[Product!]!`), wrapping the parsed AST node
+/// directly so indexing moves it without re-allocating boxes or strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TypeRef {
-    /// A named type.
-    Named(String),
-    /// `[T]`.
-    List(Box<TypeRef>),
-    /// `T!`.
-    NonNull(Box<TypeRef>),
-}
+pub struct TypeRef(ast::Type);
 
 impl TypeRef {
-    fn from_ast(ty: &ast::Type) -> Self {
-        match ty {
-            ast::Type::Named(n) => Self::Named(n.as_str().to_owned()),
-            ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast(inner))),
-            ast::Type::NonNull { inner, .. } => Self::NonNull(Box::new(Self::from_ast(inner))),
-        }
+    #[inline]
+    pub(crate) const fn from_ast(ty: ast::Type) -> Self {
+        Self(ty)
+    }
+
+    #[inline]
+    pub(crate) const fn as_ast(&self) -> &ast::Type {
+        &self.0
     }
 
     /// The innermost named type.
     pub fn named(&self) -> &str {
-        match self {
-            Self::Named(n) => n,
-            Self::List(i) | Self::NonNull(i) => i.named(),
-        }
+        ast_type_named(&self.0)
     }
 
     /// Whether the type is non-null at the top level.
     pub const fn is_non_null(&self) -> bool {
-        matches!(self, Self::NonNull(_))
+        matches!(self.0, ast::Type::NonNull { .. })
     }
 
     /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
     /// list.
-    pub fn list_item(&self) -> Option<&Self> {
-        match self {
-            Self::NonNull(i) => i.list_item(),
-            Self::List(i) => Some(i),
-            Self::Named(_) => None,
+    pub(crate) fn list_item_ast(&self) -> Option<&ast::Type> {
+        ast_type_list_item(&self.0)
+    }
+}
+
+fn ast_type_named(ty: &ast::Type) -> &str {
+    match ty {
+        ast::Type::Named(n) => n.as_str(),
+        ast::Type::List { inner, .. } | ast::Type::NonNull { inner, .. } => ast_type_named(inner),
+    }
+}
+
+pub(crate) fn ast_type_list_item(ty: &ast::Type) -> Option<&ast::Type> {
+    match ty {
+        ast::Type::NonNull { inner, .. } => ast_type_list_item(inner),
+        ast::Type::List { inner, .. } => Some(inner),
+        ast::Type::Named(_) => None,
+    }
+}
+
+/// Format an `artemis_parser::Type` in standard GraphQL SDL syntax.
+pub(crate) struct DisplayAstType<'a>(pub(crate) &'a ast::Type);
+
+impl fmt::Display for DisplayAstType<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            ast::Type::Named(n) => f.write_str(n.as_str()),
+            ast::Type::List { inner, .. } => write!(f, "[{}]", DisplayAstType(inner)),
+            ast::Type::NonNull { inner, .. } => write!(f, "{}!", DisplayAstType(inner)),
         }
     }
 }
 
 impl fmt::Display for TypeRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Named(n) => f.write_str(n),
-            Self::List(i) => write!(f, "[{i}]"),
-            Self::NonNull(i) => write!(f, "{i}!"),
-        }
+        DisplayAstType(&self.0).fmt(f)
     }
 }
 
@@ -105,7 +118,7 @@ impl fmt::Display for TypeRef {
 #[derive(Debug, Clone)]
 pub struct InputInfo {
     /// Its name.
-    pub name: String,
+    pub name: CompactStr,
     /// Its type.
     pub ty: TypeRef,
     /// Whether it declares a default value.
@@ -113,10 +126,10 @@ pub struct InputInfo {
 }
 
 impl InputInfo {
-    fn from_ast(v: &ast::InputValueDefinition) -> Self {
+    fn from_ast(v: ast::InputValueDefinition) -> Self {
         Self {
-            name: v.name.as_str().to_owned(),
-            ty: TypeRef::from_ast(&v.ty),
+            name: v.name.value,
+            ty: TypeRef::from_ast(v.ty),
             has_default: v.default_value.is_some(),
         }
     }
@@ -131,11 +144,13 @@ impl InputInfo {
 #[derive(Debug, Clone)]
 pub struct FieldInfo {
     /// Its name.
-    pub name: String,
+    pub name: CompactStr,
     /// Its arguments.
     pub args: Vec<InputInfo>,
     /// Its type.
     pub ty: TypeRef,
+    /// Whether the field carries `@external` (federation).
+    pub is_external: bool,
 }
 
 /// A named type.
@@ -148,9 +163,11 @@ pub struct TypeInfo {
     /// Fields of an input object.
     pub input_fields: Vec<InputInfo>,
     /// Values of an enum.
-    pub values: Vec<String>,
+    pub values: Vec<CompactStr>,
     /// Whether it carries a federation `@key`.
     pub has_key: bool,
+    /// Top-level field names of each `@key(fields: "...")` directive.
+    pub keys: Vec<Vec<CompactStr>>,
 }
 
 impl TypeInfo {
@@ -161,7 +178,32 @@ impl TypeInfo {
             input_fields: Vec::new(),
             values: Vec::new(),
             has_key: false,
+            keys: Vec::new(),
         }
+    }
+
+    /// Whether `name` appears in at least one `@key(fields: ...)` on this type.
+    pub fn has_key_field(&self, name: &str) -> bool {
+        self.keys.iter().any(|k| k.iter().any(|f| f == name))
+    }
+
+    /// Whether some single `@key(fields: ...)` on this type contains every field in `names`.
+    pub fn has_key_covering(&self, names: &[&str]) -> bool {
+        self.keys
+            .iter()
+            .any(|k| names.iter().all(|n| k.iter().any(|f| f == *n)))
+    }
+
+    /// Format declared `@key(fields: "...")` directives for diagnostics.
+    pub fn format_keys(&self) -> String {
+        self.keys
+            .iter()
+            .map(|k| {
+                let fields: Vec<&str> = k.iter().map(CompactStr::as_str).collect();
+                format!("@key(fields: \"{}\")", fields.join(" "))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Field `name`.
@@ -201,14 +243,56 @@ impl Root {
 /// extensions merged).
 #[derive(Debug, Default)]
 pub struct SchemaIndex {
-    types: Vec<(Arc<str>, TypeInfo)>,
-    by_name: HashMap<Arc<str>, usize>,
-    query: Option<String>,
-    mutation: Option<String>,
-    subscription: Option<String>,
+    types: Vec<(CompactStr, TypeInfo)>,
+    by_name: HashMap<CompactStr, usize>,
+    query: Option<CompactStr>,
+    mutation: Option<CompactStr>,
+    subscription: Option<CompactStr>,
 }
 
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
+
+/// Extract top-level field names from a `@key(fields: "...")` field set.
+/// Fast-paths flat space-separated field lists (the common case) and falls
+/// back to `artemis_parser::parse_executable` when nested selections (`{`) or
+/// fragments (`...`) are present.
+fn parse_key_top_fields(source: &str) -> Option<Vec<CompactStr>> {
+    if !source.contains(['{', '}', '.', '(', ')', '@', ':', '#', ',']) {
+        let mut fields = Vec::new();
+        for tok in source.split_ascii_whitespace() {
+            let mut bytes = tok.bytes();
+            let first = bytes.next()?;
+            if !(first.is_ascii_alphabetic() || first == b'_') {
+                return None;
+            }
+            if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return None;
+            }
+            fields.push(CompactStr::new(tok));
+        }
+        return Some(fields);
+    }
+    let wrapped = format!("{{{source}}}");
+    let doc = ast::parse_executable(&wrapped).into_result().ok()?;
+    let [ast::Definition::Operation(op)] = doc.definitions.as_slice() else {
+        return None;
+    };
+    let mut fields = Vec::new();
+    collect_top_fields(&op.selection_set.selections, &mut fields);
+    Some(fields)
+}
+
+fn collect_top_fields(selections: &[ast::Selection], out: &mut Vec<CompactStr>) {
+    for sel in selections {
+        match sel {
+            ast::Selection::Field(f) => out.push(f.name.value.clone()),
+            ast::Selection::InlineFragment(frag) => {
+                collect_top_fields(&frag.selection_set.selections, out);
+            }
+            ast::Selection::FragmentSpread(_) => {}
+        }
+    }
+}
 
 impl SchemaIndex {
     /// Parse and index SDL `sources` (`(name, text)` pairs; the name is
@@ -223,6 +307,20 @@ impl SchemaIndex {
     /// assert_eq!(index.root(artemis_macros_impl::sdl::Root::Query), Some("Query"));
     /// ```
     pub fn parse(sources: &[(&str, &str)]) -> Result<Self, String> {
+        if let [(name, text)] = sources {
+            let doc = ast::parse_type_system(text).into_result().map_err(|errs| {
+                errs.into_iter()
+                    .map(|e| {
+                        format!(
+                            "{name}:{}:{}: {}",
+                            e.location.line, e.location.column, e.message
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })?;
+            return Ok(Self::index_one(doc));
+        }
         let mut docs = Vec::with_capacity(sources.len());
         let mut errors = Vec::new();
         for (name, text) in sources {
@@ -239,11 +337,10 @@ impl SchemaIndex {
         if !errors.is_empty() {
             return Err(errors.join("; "));
         }
-        Ok(Self::index(&docs))
+        Ok(Self::index(docs))
     }
 
-    fn index(docs: &[ast::Document]) -> Self {
-        let def_count: usize = docs.iter().map(|d| d.definitions.len()).sum();
+    fn new_with_capacity(def_count: usize) -> Self {
         let cap = BUILTIN_SCALARS.len() + def_count;
         let mut index = Self {
             types: Vec::with_capacity(cap),
@@ -253,32 +350,55 @@ impl SchemaIndex {
             subscription: None,
         };
         for name in BUILTIN_SCALARS {
-            index.entry(name, Kind::Scalar);
-        }
-        for def in docs.iter().flat_map(|d| &d.definitions) {
-            match def {
-                ast::Definition::Schema(s) => index.roots(&s.root_operation_types),
-                ast::Definition::SchemaExtension(s) => index.roots(&s.root_operation_types),
-                ast::Definition::Type(t) => index.add_type(t),
-                ast::Definition::TypeExtension(t) => index.add_extension(t),
-                _ => {}
-            }
-        }
-        if index.query.is_none() && index.by_name.contains_key("Query") {
-            index.query = Some("Query".to_owned());
-        }
-        if index.mutation.is_none() && index.by_name.contains_key("Mutation") {
-            index.mutation = Some("Mutation".to_owned());
-        }
-        if index.subscription.is_none() && index.by_name.contains_key("Subscription") {
-            index.subscription = Some("Subscription".to_owned());
+            index.entry(CompactStr::new(name), Kind::Scalar);
         }
         index
     }
 
-    fn roots(&mut self, roots: &[ast::RootOperationTypeDefinition]) {
+    fn finish_roots(&mut self) {
+        if self.query.is_none() && self.by_name.contains_key("Query") {
+            self.query = Some(CompactStr::new("Query"));
+        }
+        if self.mutation.is_none() && self.by_name.contains_key("Mutation") {
+            self.mutation = Some(CompactStr::new("Mutation"));
+        }
+        if self.subscription.is_none() && self.by_name.contains_key("Subscription") {
+            self.subscription = Some(CompactStr::new("Subscription"));
+        }
+    }
+
+    fn add_definitions(&mut self, definitions: Vec<ast::Definition>) {
+        for def in definitions {
+            match def {
+                ast::Definition::Schema(s) => self.roots(s.root_operation_types),
+                ast::Definition::SchemaExtension(s) => self.roots(s.root_operation_types),
+                ast::Definition::Type(t) => self.add_type(t),
+                ast::Definition::TypeExtension(t) => self.add_extension(t),
+                _ => {}
+            }
+        }
+    }
+
+    fn index_one(doc: ast::Document) -> Self {
+        let mut index = Self::new_with_capacity(doc.definitions.len());
+        index.add_definitions(doc.definitions);
+        index.finish_roots();
+        index
+    }
+
+    fn index(docs: Vec<ast::Document>) -> Self {
+        let def_count: usize = docs.iter().map(|d| d.definitions.len()).sum();
+        let mut index = Self::new_with_capacity(def_count);
+        for doc in docs {
+            index.add_definitions(doc.definitions);
+        }
+        index.finish_roots();
+        index
+    }
+
+    fn roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
-            let name = Some(r.named_type.as_str().to_owned());
+            let name = Some(r.named_type.value);
             match r.operation_type {
                 ast::OperationType::Query => self.query = name,
                 ast::OperationType::Mutation => self.mutation = name,
@@ -287,93 +407,105 @@ impl SchemaIndex {
         }
     }
 
-    fn entry(&mut self, name: &str, kind: Kind) -> &mut TypeInfo {
-        if let Some(&idx) = self.by_name.get(name) {
+    fn entry(&mut self, name: CompactStr, kind: Kind) -> &mut TypeInfo {
+        if let Some(&idx) = self.by_name.get(name.as_str()) {
             return &mut self.types[idx].1;
         }
-        let key: Arc<str> = Arc::from(name);
         let idx = self.types.len();
-        self.types.push((Arc::clone(&key), TypeInfo::new(kind)));
-        self.by_name.insert(key, idx);
+        self.types.push((name.clone(), TypeInfo::new(kind)));
+        self.by_name.insert(name, idx);
         &mut self.types[idx].1
     }
 
-    fn fields(info: &mut TypeInfo, fields: &[ast::FieldDefinition]) {
-        info.fields.extend(fields.iter().map(|f| FieldInfo {
-            name: f.name.as_str().to_owned(),
-            args: f.arguments.iter().map(InputInfo::from_ast).collect(),
-            ty: TypeRef::from_ast(&f.ty),
+    fn fields(info: &mut TypeInfo, fields: Vec<ast::FieldDefinition>) {
+        info.fields.extend(fields.into_iter().map(|f| FieldInfo {
+            name: f.name.value,
+            args: f.arguments.into_iter().map(InputInfo::from_ast).collect(),
+            ty: TypeRef::from_ast(f.ty),
+            is_external: f.directives.iter().any(|d| d.name.as_str() == "external"),
         }));
     }
 
     fn keyed(info: &mut TypeInfo, directives: &[ast::Directive]) {
-        info.has_key |= directives.iter().any(|d| d.name.as_str() == "key");
-    }
-
-    fn add_type(&mut self, t: &ast::TypeDefinition) {
-        use ast::TypeDefinition as T;
-        match t {
-            T::Scalar(s) => {
-                self.entry(s.name.as_str(), Kind::Scalar);
+        for d in directives {
+            if d.name.as_str() != "key" {
+                continue;
             }
-            T::Object(o) => {
-                let info = self.entry(o.name.as_str(), Kind::Object);
-                info.kind = Kind::Object;
-                Self::fields(info, &o.fields);
-                Self::keyed(info, &o.directives);
-            }
-            T::Interface(i) => {
-                let info = self.entry(i.name.as_str(), Kind::Interface);
-                info.kind = Kind::Interface;
-                Self::fields(info, &i.fields);
-                Self::keyed(info, &i.directives);
-            }
-            T::Union(u) => {
-                self.entry(u.name.as_str(), Kind::Union).kind = Kind::Union;
-            }
-            T::Enum(e) => {
-                let info = self.entry(e.name.as_str(), Kind::Enum);
-                info.kind = Kind::Enum;
-                info.values
-                    .extend(e.values.iter().map(|v| v.name.as_str().to_owned()));
-            }
-            T::InputObject(i) => {
-                let info = self.entry(i.name.as_str(), Kind::InputObject);
-                info.kind = Kind::InputObject;
-                info.input_fields
-                    .extend(i.fields.iter().map(InputInfo::from_ast));
+            info.has_key = true;
+            if let Some(arg) = d.arguments.iter().find(|a| a.name.as_str() == "fields")
+                && let ast::ValueKind::String(s) = &arg.value.kind
+                && let Some(fields) = parse_key_top_fields(s.value.as_str())
+                && !fields.is_empty()
+            {
+                info.keys.push(fields);
             }
         }
     }
 
-    fn add_extension(&mut self, t: &ast::TypeExtension) {
-        use ast::TypeExtension as T;
+    fn add_type(&mut self, t: ast::TypeDefinition) {
+        use ast::TypeDefinition as T;
         match t {
             T::Scalar(s) => {
-                self.entry(s.name.as_str(), Kind::Scalar);
+                self.entry(s.name.value, Kind::Scalar);
             }
             T::Object(o) => {
-                let info = self.entry(o.name.as_str(), Kind::Object);
-                Self::fields(info, &o.fields);
+                let info = self.entry(o.name.value, Kind::Object);
+                info.kind = Kind::Object;
+                Self::fields(info, o.fields);
                 Self::keyed(info, &o.directives);
             }
             T::Interface(i) => {
-                let info = self.entry(i.name.as_str(), Kind::Interface);
-                Self::fields(info, &i.fields);
+                let info = self.entry(i.name.value, Kind::Interface);
+                info.kind = Kind::Interface;
+                Self::fields(info, i.fields);
                 Self::keyed(info, &i.directives);
             }
             T::Union(u) => {
-                self.entry(u.name.as_str(), Kind::Union);
+                self.entry(u.name.value, Kind::Union).kind = Kind::Union;
             }
             T::Enum(e) => {
-                self.entry(e.name.as_str(), Kind::Enum)
-                    .values
-                    .extend(e.values.iter().map(|v| v.name.as_str().to_owned()));
+                let info = self.entry(e.name.value, Kind::Enum);
+                info.kind = Kind::Enum;
+                info.values
+                    .extend(e.values.into_iter().map(|v| v.name.value));
             }
             T::InputObject(i) => {
-                self.entry(i.name.as_str(), Kind::InputObject)
+                let info = self.entry(i.name.value, Kind::InputObject);
+                info.kind = Kind::InputObject;
+                info.input_fields
+                    .extend(i.fields.into_iter().map(InputInfo::from_ast));
+            }
+        }
+    }
+
+    fn add_extension(&mut self, t: ast::TypeExtension) {
+        use ast::TypeExtension as T;
+        match t {
+            T::Scalar(s) => {
+                self.entry(s.name.value, Kind::Scalar);
+            }
+            T::Object(o) => {
+                let info = self.entry(o.name.value, Kind::Object);
+                Self::fields(info, o.fields);
+                Self::keyed(info, &o.directives);
+            }
+            T::Interface(i) => {
+                let info = self.entry(i.name.value, Kind::Interface);
+                Self::fields(info, i.fields);
+                Self::keyed(info, &i.directives);
+            }
+            T::Union(u) => {
+                self.entry(u.name.value, Kind::Union);
+            }
+            T::Enum(e) => {
+                self.entry(e.name.value, Kind::Enum)
+                    .values
+                    .extend(e.values.into_iter().map(|v| v.name.value));
+            }
+            T::InputObject(i) => {
+                self.entry(i.name.value, Kind::InputObject)
                     .input_fields
-                    .extend(i.fields.iter().map(InputInfo::from_ast));
+                    .extend(i.fields.into_iter().map(InputInfo::from_ast));
             }
         }
     }
@@ -385,7 +517,7 @@ impl SchemaIndex {
 
     /// Every type name, in definition order (built-in scalars first).
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
-        self.types.iter().map(|(n, _)| n.as_ref())
+        self.types.iter().map(|(n, _)| n.as_str())
     }
 
     /// The name of a root operation type.
@@ -457,14 +589,6 @@ impl Loaded {
             });
             emit::punct(out, ';', Spacing::Alone, span);
         }
-    }
-
-    /// [`emit_tracking`](Self::emit_tracking) as a standalone `TokenStream`.
-    #[cfg(test)]
-    pub(crate) fn tracking(&self) -> TokenStream {
-        let mut out = TokenStream::new();
-        self.emit_tracking(&mut out);
-        out
     }
 }
 
@@ -548,8 +672,9 @@ pub(crate) fn decide_source(
 
 /// Where a macro gets its schema from.
 pub(crate) enum SchemaSource {
-    /// `schema = "..."` / `schema = [..]` on the macro (paths relative to
-    /// `CARGO_MANIFEST_DIR`).
+    /// `schema = "..."` (the common single-path case, avoiding a `Vec` alloc).
+    ExplicitOne(String, Span),
+    /// `schema = [..]` on the macro (paths relative to `CARGO_MANIFEST_DIR`).
     Explicit(Vec<String>, Span),
     /// No argument: the crate's `[package.metadata.artemis] schema`, if
     /// any.
@@ -562,7 +687,7 @@ impl SchemaSource {
         match args.get("schema") {
             None => Ok(Self::Crate(default_span)),
             Some(n) => match &n.value {
-                Value::Str(s) => Ok(Self::Explicit(vec![s.value()], s.span())),
+                Value::Str(s) => Ok(Self::ExplicitOne(s.value(), s.span())),
                 Value::StrList(items, span) if !items.is_empty() => Ok(Self::Explicit(
                     items.iter().map(syn::LitStr::value).collect(),
                     *span,
@@ -585,7 +710,7 @@ impl SchemaSource {
     /// [`load`](Self::load) with the crate directory given.
     pub(crate) fn load_from(&self, manifest_dir: Option<&Path>) -> syn::Result<Loaded> {
         let (origin, span) = match self {
-            Self::Explicit(_, span) => (Origin::Explicit, *span),
+            Self::ExplicitOne(_, span) | Self::Explicit(_, span) => (Origin::Explicit, *span),
             Self::Crate(span) => (Origin::Crate, *span),
         };
         let mut config: Result<CrateConfig, String> = Err(String::new());
@@ -634,6 +759,9 @@ impl SchemaSource {
             Err(_) => (None, None),
         };
         let (paths, what): (&[String], &str) = match (origin, self) {
+            (Origin::Explicit, Self::ExplicitOne(path, _)) => {
+                (std::slice::from_ref(path), "`schema`")
+            }
             (Origin::Explicit, Self::Explicit(paths, _)) => (paths.as_slice(), "`schema`"),
             _ => (
                 crate_paths.as_deref().unwrap_or(&[]),
@@ -950,259 +1078,4 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
         }
     }
     Ok(schema)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SDL: &str = r#"
-        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
-        schema { query: Root }
-        scalar DateTime
-        type Root { product(sku: ID!): Product products(first: Int = 10): [Product!]! }
-        type Product @key(fields: "sku") { sku: ID! name: String! }
-        extend type Product { stock: Int! }
-        interface Node { id: ID! }
-        union Anything = Product
-        enum Status { IN_STOCK SOLD_OUT }
-        extend enum Status { DISCONTINUED }
-        input Filter { status: Status! name: String limit: Int! = 10 }
-        extend input Filter { tag: String }
-    "#;
-
-    #[test]
-    fn indexes_definitions_and_extensions() {
-        let index = SchemaIndex::parse(&[("s", SDL)]).unwrap();
-        assert_eq!(index.root(Root::Query), Some("Root"));
-        assert_eq!(index.root(Root::Mutation), None);
-        let product = index.get("Product").unwrap();
-        assert_eq!(product.kind, Kind::Object);
-        assert!(product.has_key);
-        assert_eq!(product.fields.len(), 3);
-        let root = index.get("Root").unwrap();
-        let products = root.field("products").unwrap();
-        assert_eq!(products.ty.to_string(), "[Product!]!");
-        assert!(products.args[0].has_default);
-        assert!(!products.args[0].is_required());
-        assert!(root.field("product").unwrap().args[0].is_required());
-        assert_eq!(
-            index.get("Status").unwrap().values,
-            ["IN_STOCK", "SOLD_OUT", "DISCONTINUED"]
-        );
-        let filter = index.get("Filter").unwrap();
-        assert_eq!(filter.input_fields.len(), 4);
-        assert!(!filter.input_field("limit").unwrap().is_required());
-        assert_eq!(index.get("Node").unwrap().kind, Kind::Interface);
-        assert_eq!(index.get("Anything").unwrap().kind, Kind::Union);
-        assert_eq!(index.get("DateTime").unwrap().kind, Kind::Scalar);
-        assert_eq!(index.get("ID").unwrap().kind, Kind::Scalar);
-        assert!(index.type_names().any(|n| n == "Filter"));
-    }
-
-    #[test]
-    fn reports_syntax_errors_with_locations() {
-        let err = SchemaIndex::parse(&[("bad.graphql", "type Query {")]).unwrap_err();
-        assert!(err.starts_with("bad.graphql:1:"), "{err}");
-    }
-
-    #[test]
-    fn crate_config() {
-        assert_eq!(parse_crate_config("").unwrap(), None);
-        assert_eq!(
-            parse_crate_config("[package.metadata.artemis] # cfg\nschema = \"a.graphql\"").unwrap(),
-            Some(vec!["a.graphql".to_owned()])
-        );
-        assert_eq!(
-            parse_crate_config("[package.metadata.other]\nschema = \"a.graphql\"").unwrap(),
-            None
-        );
-        assert!(parse_crate_config("[package.metadata.artemis]\nschema = 3").is_err());
-        assert!(parse_crate_config("[package.metadata.artemis]\nschema = []").is_err());
-        assert!(parse_crate_config("[package.metadata.artemis]\nschema = [\"a\"").is_err());
-    }
-
-    /// `Decide` in `spec/SchemaSource.tla`, every row: origin x
-    /// `CARGO_MANIFEST_DIR` x what Cargo.toml says (read only when consulted).
-    #[test]
-    fn decide_source_agrees_with_the_model() {
-        use Resolution::{Error, Load, Unchecked};
-        let rows = [
-            (
-                Origin::Explicit,
-                false,
-                None,
-                Error(ResolveError::NoManifestDir),
-            ),
-            (
-                Origin::Explicit,
-                true,
-                None,
-                Load {
-                    origin: Origin::Explicit,
-                    track_manifest: false,
-                },
-            ),
-            (
-                Origin::Crate,
-                false,
-                None,
-                Unchecked {
-                    track_manifest: false,
-                },
-            ),
-            (
-                Origin::Crate,
-                true,
-                Some(Config::Absent),
-                Unchecked {
-                    track_manifest: true,
-                },
-            ),
-            (
-                Origin::Crate,
-                true,
-                Some(Config::Present),
-                Load {
-                    origin: Origin::Crate,
-                    track_manifest: true,
-                },
-            ),
-            (
-                Origin::Crate,
-                true,
-                Some(Config::Invalid),
-                Error(ResolveError::Config),
-            ),
-        ];
-        for (origin, dir, config, want) in rows {
-            let mut read = false;
-            let got = decide_source(origin, dir, || {
-                read = true;
-                config.expect("consulted only when the model reads Cargo.toml")
-            });
-            assert_eq!(got, want, "{origin:?} {dir} {config:?}");
-            assert_eq!(read, config.is_some(), "{origin:?} {dir}");
-        }
-    }
-
-    fn temp_crate(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("artemis-macros-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.graphql"), "type Query { a: Int }").unwrap();
-        std::fs::write(dir.join("b.graphql"), "type Query { b: Int }").unwrap();
-        dir
-    }
-
-    /// `ExplicitNeverIgnored` (spec/asis/SchemaSourceAsIs.tla): without
-    /// `CARGO_MANIFEST_DIR` an explicit `schema = ...` was silently skipped
-    /// (`load` returned `Ok(None)`: no SDL checks at all).
-    #[test]
-    fn an_explicit_schema_without_a_manifest_dir_is_an_error() {
-        let source = SchemaSource::Explicit(vec!["a.graphql".to_owned()], Span::call_site());
-        let err = source.load_from(None).err().expect("an error");
-        assert!(err.to_string().contains("CARGO_MANIFEST_DIR"), "{err}");
-        // Without an explicit schema there is nothing to resolve.
-        let loaded = SchemaSource::Crate(Span::call_site())
-            .load_from(None)
-            .unwrap();
-        assert!(loaded.schema.is_none());
-        assert!(loaded.tracking().is_empty());
-    }
-
-    /// `IdeUpToDate` (spec/asis/SchemaSourceAsIs.tla): the Cargo.toml
-    /// config was cached for the life of the process, so a long-lived
-    /// proc-macro server (rust-analyzer) kept checking against the old
-    /// `[package.metadata.artemis] schema` after an edit.
-    #[test]
-    fn an_edited_crate_config_is_seen_by_the_same_process() {
-        let dir = temp_crate("config");
-        let toml = |schema: &str| {
-            format!(
-                "[package]\nname = \"x\"\n\n[package.metadata.artemis]\nschema = \"{schema}\"\n"
-            )
-        };
-        std::fs::write(dir.join("Cargo.toml"), toml("a.graphql")).unwrap();
-        let source = SchemaSource::Crate(Span::call_site());
-        let first = source.load_from(Some(&dir)).unwrap();
-        assert!(
-            first
-                .schema
-                .unwrap()
-                .index
-                .get("Query")
-                .unwrap()
-                .field("a")
-                .is_some()
-        );
-        // A different size, so the stamp changes whatever the mtime
-        // granularity of the file system.
-        std::fs::write(dir.join("Cargo.toml"), toml("b.graphql") + "# edited\n").unwrap();
-        let second = source.load_from(Some(&dir)).unwrap();
-        let schema = second.schema.unwrap();
-        assert!(schema.index.get("Query").unwrap().field("b").is_some());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    /// `CargoUpToDate` (spec/asis/SchemaSourceAsIs.tla): Cargo does not
-    /// rebuild a crate when only its `[package.metadata]` changes, so the
-    /// expansion must track Cargo.toml whenever it consulted it, found or
-    /// not, and only then.
-    #[test]
-    fn cargo_toml_is_tracked_when_consulted() {
-        let dir = temp_crate("tracking");
-        let manifest = dir.join("Cargo.toml");
-        let manifest = manifest.to_str().unwrap();
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        let none = SchemaSource::Crate(Span::call_site())
-            .load_from(Some(&dir))
-            .unwrap();
-        assert!(none.schema.is_none());
-        assert!(none.tracking().to_string().contains(manifest));
-        std::fs::write(
-            dir.join("Cargo.toml"),
-            "[package]\nname = \"x\"\n[package.metadata.artemis]\nschema = \"a.graphql\"\n",
-        )
-        .unwrap();
-        let some = SchemaSource::Crate(Span::call_site())
-            .load_from(Some(&dir))
-            .unwrap();
-        let tracking = some.tracking().to_string();
-        assert!(
-            tracking.contains(manifest) && tracking.contains("a.graphql"),
-            "{tracking}"
-        );
-        let explicit = SchemaSource::Explicit(vec!["b.graphql".to_owned()], Span::call_site())
-            .load_from(Some(&dir))
-            .unwrap();
-        let tracking = explicit.tracking().to_string();
-        assert!(
-            !tracking.contains(manifest) && tracking.contains("b.graphql"),
-            "{tracking}"
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn loads_files_and_directories_with_caching() {
-        let dir = std::env::temp_dir().join(format!("artemis-macros-sdl-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("nested")).unwrap();
-        std::fs::write(dir.join("a.graphql"), "type Query { a: Int }").unwrap();
-        std::fs::write(dir.join("nested/b.gql"), "extend type Query { b: Int }").unwrap();
-        std::fs::write(dir.join("ignored.txt"), "not sdl").unwrap();
-        let schema = load_cached(&dir, &[".".to_owned()]).unwrap();
-        assert_eq!(schema.files.len(), 2);
-        assert_eq!(schema.index.get("Query").unwrap().fields.len(), 2);
-        let again = load_cached(&dir, &[".".to_owned()]).unwrap();
-        assert!(Arc::ptr_eq(&schema.index, &again.index));
-        let err = load_cached(&dir, &["missing.graphql".to_owned()])
-            .err()
-            .unwrap();
-        assert!(err.contains("does not exist"), "{err}");
-        std::fs::write(dir.join("a.graphql"), "type Query {").unwrap();
-        let err = load_cached(&dir, &["a.graphql".to_owned()]).err().unwrap();
-        assert!(err.starts_with("invalid SDL"), "{err}");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

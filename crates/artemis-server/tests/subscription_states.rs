@@ -23,7 +23,8 @@ struct Names {
     batches: Arc<Mutex<Vec<Vec<i64>>>>,
 }
 
-impl BatchLoader<i64> for Names {
+impl BatchLoader for Names {
+    type Key = i64;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -43,7 +44,7 @@ impl BatchLoader<i64> for Names {
 /// A source stream that loads each event through a dataloader handle it
 /// took from the subscribe resolver's `Ctx`.
 struct LoadEach {
-    loader: DataLoader<i64, Names>,
+    loader: DataLoader<Names>,
     keys: VecDeque<i64>,
     pending: Option<LoadFuture<Value, FieldError>>,
 }
@@ -118,10 +119,10 @@ fn a_source_awaiting_the_subscriptions_loader_is_dispatched() {
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { names: String! }")
         .query("ok", |_| Ok(true))
-        .batch_loader(names.clone())
+        .loader(names.clone())
         .subscription("names", |ctx| {
             Ok(LoadEach {
-                loader: ctx.loader::<i64, Names>()?,
+                loader: ctx.loader::<Names>()?,
                 keys: VecDeque::from([1, 2]),
                 pending: None,
             })
@@ -159,7 +160,8 @@ impl Drop for DropFlag {
     }
 }
 
-impl BatchLoader<i64> for Stalls {
+impl BatchLoader for Stalls {
+    type Key = i64;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -189,7 +191,7 @@ fn dropping_mid_wave_cancels_the_events_batch() {
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { slow: Item! } type Item { id: Int! name: String }")
         .query("ok", |_| Ok(true))
-        .batch_loader(stalls.clone())
+        .loader(stalls.clone())
         .subscription("slow", move |_| {
             let flag = DropFlag(Arc::clone(&flag));
             Ok(WithGuard {
@@ -197,9 +199,9 @@ fn dropping_mid_wave_cancels_the_events_batch() {
                 _guard: flag,
             })
         })
-        .resolver_async("Item", "name", |ctx| {
-            let loader = ctx.loader::<i64, Stalls>();
-            async move { Ok(loader?.load(1).await?.unwrap_or(Value::Null)) }
+        .resolver("Item", "name", |ctx| {
+            let loader = ctx.loader::<Stalls>()?;
+            Ok(async move { Ok(loader.load(1).await?.unwrap_or(Value::Null)) })
         })
         .build()
         .unwrap();

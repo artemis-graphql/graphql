@@ -90,7 +90,7 @@ struct Fragment {
 /// already linked to its fragments, or a stream.
 enum Linked<'a> {
     Group(usize),
-    Stream(StreamRecord<'a>),
+    Stream(Box<StreamRecord<'a>>),
 }
 
 struct Group<'a> {
@@ -106,8 +106,9 @@ struct StreamState<'a> {
     label: Option<String>,
     phase: RecordPhase,
     id: Option<String>,
-    /// Present while no batch runs.
-    record: Option<StreamRecord<'a>>,
+    /// Present while no batch runs (kept boxed so async batches reuse the
+    /// same allocation across items).
+    record: Option<Box<StreamRecord<'a>>>,
     /// Fragments whose completion releases the stream (empty: released
     /// with the result that found it).
     parents: Vec<usize>,
@@ -122,6 +123,26 @@ enum Task {
 enum Done<'a> {
     Group(usize, GroupDone<'a>),
     Stream(usize, StreamDone<'a>),
+}
+
+/// A running incremental unit future, stored directly without a second
+/// `Box::pin` wrapper to tag the completion with its task index.
+enum RunningFuture<'a> {
+    Group(BoxFuture<'a, GroupDone<'a>>),
+    Stream(BoxFuture<'a, StreamDone<'a>>),
+}
+
+impl<'a> RunningFuture<'a> {
+    #[inline]
+    fn poll_task(&mut self, task: Task, cx: &mut Context<'_>) -> Poll<Done<'a>> {
+        match (self, task) {
+            (Self::Group(fut), Task::Group(g)) => fut.as_mut().poll(cx).map(|d| Done::Group(g, d)),
+            (Self::Stream(fut), Task::Stream(s)) => {
+                fut.as_mut().poll(cx).map(|d| Done::Stream(s, d))
+            }
+            _ => unreachable!("RunningFuture kind always matches its Task"),
+        }
+    }
 }
 
 /// Whose result new records were found in.
@@ -230,7 +251,7 @@ impl<'a> Graph<'a> {
                     );
                 }
                 NewRecord::Group(g) => rest.push(Linked::Group(self.link_group(g))),
-                NewRecord::Stream(s) => rest.push(Linked::Stream(s)),
+                NewRecord::Stream(s) => rest.push(Linked::Stream(Box::new(s))),
             }
         }
         for record in rest {
@@ -290,7 +311,7 @@ impl<'a> Graph<'a> {
 
     /// A stream is released with the result that found it, or when one of
     /// the fragments delivering that result completes.
-    fn add_stream(&mut self, mut record: StreamRecord<'a>, parents: &[usize]) {
+    fn add_stream(&mut self, mut record: Box<StreamRecord<'a>>, parents: &[usize]) {
         let idx = self.streams.len();
         self.streams.push(StreamState {
             path: record.path.clone(),
@@ -683,7 +704,6 @@ impl<'a> Graph<'a> {
             return;
         }
         let StreamDone {
-            record,
             items,
             errors,
             extensions,
@@ -703,7 +723,7 @@ impl<'a> Graph<'a> {
             self.add_records(records, Owner::Delivered);
         }
         match end {
-            BatchEnd::More => {
+            BatchEnd::More(record) => {
                 self.streams[s].record = Some(record);
                 self.resume.push(s);
             }
@@ -735,15 +755,15 @@ impl<'a> Graph<'a> {
         }
     }
 
-    /// Start `task` and poll it once with `cx`. Returns `StepResult::Ready`
-    /// when it finishes immediately (avoiding `BoxFuture` allocation for
-    /// synchronous stream batches), or `StepResult::Pending` when it awaits.
+    /// Start `task` and poll it once with `cx`. Returns `Ready` when it
+    /// finishes immediately (avoiding `BoxFuture` allocation for synchronous
+    /// stream batches), or `Pending` when it awaits.
     fn start_and_poll_task(
         &mut self,
         op: &'a OpCtx<'a>,
         task: Task,
         cx: &mut Context<'_>,
-    ) -> StepResult<'a, Done<'a>> {
+    ) -> Result<Done<'a>, RunningFuture<'a>> {
         match task {
             Task::Group(g) => {
                 let record = self.groups[g]
@@ -751,15 +771,11 @@ impl<'a> Graph<'a> {
                     .take()
                     .expect("a started group has its record");
                 match start_group_step(op, record) {
-                    StepResult::Ready(done) => StepResult::Ready(Done::Group(g, done)),
-                    StepResult::Pending(fut) => {
-                        let mut wrapped: BoxFuture<'a, Done<'a>> =
-                            Box::pin(async move { Done::Group(g, fut.await) });
-                        match wrapped.as_mut().poll(cx) {
-                            Poll::Ready(output) => StepResult::Ready(output),
-                            Poll::Pending => StepResult::Pending(wrapped),
-                        }
-                    }
+                    StepResult::Ready(done) => Ok(Done::Group(g, done)),
+                    StepResult::Pending(mut fut) => match fut.as_mut().poll(cx) {
+                        Poll::Ready(output) => Ok(Done::Group(g, output)),
+                        Poll::Pending => Err(RunningFuture::Group(fut)),
+                    },
                 }
             }
             Task::Stream(s) => {
@@ -769,18 +785,16 @@ impl<'a> Graph<'a> {
                     .expect("an idle stream has its record");
                 let was_sync = op.inline_stream_batch(&record);
                 match start_stream_batch(op, record, cx) {
-                    StepResult::Ready(done) => StepResult::Ready(Done::Stream(s, done)),
-                    StepResult::Pending(fut) => {
-                        let mut wrapped: BoxFuture<'a, Done<'a>> =
-                            Box::pin(async move { Done::Stream(s, fut.await) });
+                    StepResult::Ready(done) => Ok(Done::Stream(s, done)),
+                    StepResult::Pending(mut fut) => {
                         if was_sync {
                             // `start_stream_batch` already polled the underlying
                             // `ItemStream` with `cx` and got `Poll::Pending`.
-                            StepResult::Pending(wrapped)
+                            Err(RunningFuture::Stream(fut))
                         } else {
-                            match wrapped.as_mut().poll(cx) {
-                                Poll::Ready(output) => StepResult::Ready(output),
-                                Poll::Pending => StepResult::Pending(wrapped),
+                            match fut.as_mut().poll(cx) {
+                                Poll::Ready(output) => Ok(Done::Stream(s, output)),
+                                Poll::Pending => Err(RunningFuture::Stream(fut)),
                             }
                         }
                     }
@@ -790,33 +804,38 @@ impl<'a> Graph<'a> {
     }
 }
 
-type Running<'a> = Vec<(Task, BoxFuture<'a, Done<'a>>)>;
+type Running<'a> = Vec<(Task, RunningFuture<'a>)>;
 
 /// Polls every running unit; ready with all that finished in one poll (and
 /// hands the rest back).
 struct NextCompletions<'a> {
     running: Option<Running<'a>>,
+    done: Vec<Done<'a>>,
 }
 
 impl<'a> Future for NextCompletions<'a> {
     type Output = (Running<'a>, Vec<Done<'a>>);
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let running = self.running.as_mut().expect("polled after completion");
-        let mut done = Vec::new();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let running = this.running.as_mut().expect("polled after completion");
         let mut i = 0;
         while i < running.len() {
-            if let Poll::Ready(output) = running[i].1.as_mut().poll(cx) {
+            let task = running[i].0;
+            if let Poll::Ready(output) = running[i].1.poll_task(task, cx) {
                 drop(running.remove(i));
-                done.push(output);
+                this.done.push(output);
             } else {
                 i += 1;
             }
         }
-        if done.is_empty() {
+        if this.done.is_empty() {
             Poll::Pending
         } else {
-            Poll::Ready((self.running.take().expect("checked above"), done))
+            Poll::Ready((
+                this.running.take().expect("checked above"),
+                std::mem::take(&mut this.done),
+            ))
         }
     }
 }
@@ -897,7 +916,8 @@ pub(crate) async fn publish<'a>(
             std::future::poll_fn(|cx| {
                 let mut i = 0;
                 while i < running.len() {
-                    if let Poll::Ready(output) = running[i].1.as_mut().poll(cx) {
+                    let task = running[i].0;
+                    if let Poll::Ready(output) = running[i].1.poll_task(task, cx) {
                         drop(running.remove(i));
                         done_buf.push(output);
                     } else {
@@ -911,8 +931,8 @@ pub(crate) async fn publish<'a>(
                         continue;
                     }
                     match graph.start_and_poll_task(op, task, cx) {
-                        StepResult::Ready(output) => done_buf.push(output),
-                        StepResult::Pending(fut) => running.push((task, fut)),
+                        Ok(output) => done_buf.push(output),
+                        Err(fut) => running.push((task, fut)),
                     }
                 }
                 Poll::Ready(())
@@ -948,16 +968,18 @@ pub(crate) async fn publish<'a>(
             !running.is_empty(),
             "incremental publisher: work is pending but nothing runs"
         );
-        let (rest, mut done) = drive(
+        let (rest, done) = drive(
             NextCompletions {
                 running: Some(running),
+                done: std::mem::take(&mut done_buf),
             },
             dispatcher.as_ref(),
             cancellation,
         )
         .await;
         running = rest;
-        graph.handle(&mut done);
+        done_buf = done;
+        graph.handle(&mut done_buf);
         // Drop the work of everything cancelled meanwhile (and its async
         // item streams) right away.
         if !running.is_empty() {

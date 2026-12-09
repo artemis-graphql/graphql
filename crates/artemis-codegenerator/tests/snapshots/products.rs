@@ -18,10 +18,12 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
+    input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -37,17 +39,64 @@ pub struct CaseStudy {
     pub description: Option<String>,
 }
 
+impl TypedObject for CaseStudy {
+    fn type_name(&self) -> &'static str {
+        "CaseStudy"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "caseNumber" => Some(AsFieldValue::as_field_value(&self.case_number)),
+            "description" => Some(AsFieldValue::as_field_value(&self.description)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "caseNumber" => Some(TakeFieldValue::take_field_value(&mut self.case_number)),
+            "description" => Some(TakeFieldValue::take_field_value(&mut self.description)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("caseNumber"), AsFieldValue::as_field_value(&self.case_number).into_value());
+        map.insert(String::from("description"), AsFieldValue::as_field_value(&self.description).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for CaseStudy {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("caseNumber", self.case_number.into_value()),
-            ("description", self.description.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for CaseStudy {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for CaseStudy {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "CaseStudy")?;
         Ok(Self {
             case_number: input_field(object, "CaseStudy", "caseNumber")?,
@@ -69,19 +118,70 @@ pub struct DeprecatedProduct {
     pub created_by: Option<User>,
 }
 
+impl TypedObject for DeprecatedProduct {
+    fn type_name(&self) -> &'static str {
+        "DeprecatedProduct"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "sku" => Some(AsFieldValue::as_field_value(&self.sku)),
+            "package" => Some(AsFieldValue::as_field_value(&self.package)),
+            "reason" => Some(AsFieldValue::as_field_value(&self.reason)),
+            "createdBy" => Some(AsFieldValue::as_field_value(&self.created_by)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "sku" => Some(TakeFieldValue::take_field_value(&mut self.sku)),
+            "package" => Some(TakeFieldValue::take_field_value(&mut self.package)),
+            "reason" => Some(TakeFieldValue::take_field_value(&mut self.reason)),
+            "createdBy" => Some(TakeFieldValue::take_field_value(&mut self.created_by)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(4);
+        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
+        map.insert(String::from("package"), AsFieldValue::as_field_value(&self.package).into_value());
+        map.insert(String::from("reason"), AsFieldValue::as_field_value(&self.reason).into_value());
+        map.insert(String::from("createdBy"), AsFieldValue::as_field_value(&self.created_by).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for DeprecatedProduct {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("sku", self.sku.into_value()),
-            ("package", self.package.into_value()),
-            ("reason", self.reason.into_value()),
-            ("createdBy", self.created_by.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for DeprecatedProduct {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for DeprecatedProduct {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "DeprecatedProduct")?;
         Ok(Self {
             sku: input_field(object, "DeprecatedProduct", "sku")?,
@@ -101,17 +201,64 @@ pub struct Inventory {
     pub deprecated_products: Vec<DeprecatedProduct>,
 }
 
+impl TypedObject for Inventory {
+    fn type_name(&self) -> &'static str {
+        "Inventory"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "deprecatedProducts" => Some(AsFieldValue::as_field_value(&self.deprecated_products)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "deprecatedProducts" => Some(TakeFieldValue::take_field_value(&mut self.deprecated_products)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("deprecatedProducts"), AsFieldValue::as_field_value(&self.deprecated_products).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Inventory {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("deprecatedProducts", self.deprecated_products.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Inventory {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Inventory {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Inventory")?;
         Ok(Self {
             id: input_field(object, "Inventory", "id")?,
@@ -141,23 +288,82 @@ pub struct Product {
     pub research: Vec<ProductResearch>,
 }
 
+impl TypedObject for Product {
+    fn type_name(&self) -> &'static str {
+        "Product"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "sku" => Some(AsFieldValue::as_field_value(&self.sku)),
+            "package" => Some(AsFieldValue::as_field_value(&self.package)),
+            "variation" => Some(AsFieldValue::as_field_value(&self.variation)),
+            "dimensions" => Some(AsFieldValue::as_field_value(&self.dimensions)),
+            "createdBy" => Some(AsFieldValue::as_field_value(&self.created_by)),
+            "notes" => Some(AsFieldValue::as_field_value(&self.notes)),
+            "research" => Some(AsFieldValue::as_field_value(&self.research)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "sku" => Some(TakeFieldValue::take_field_value(&mut self.sku)),
+            "package" => Some(TakeFieldValue::take_field_value(&mut self.package)),
+            "variation" => Some(TakeFieldValue::take_field_value(&mut self.variation)),
+            "dimensions" => Some(TakeFieldValue::take_field_value(&mut self.dimensions)),
+            "createdBy" => Some(TakeFieldValue::take_field_value(&mut self.created_by)),
+            "notes" => Some(TakeFieldValue::take_field_value(&mut self.notes)),
+            "research" => Some(TakeFieldValue::take_field_value(&mut self.research)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(8);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
+        map.insert(String::from("package"), AsFieldValue::as_field_value(&self.package).into_value());
+        map.insert(String::from("variation"), AsFieldValue::as_field_value(&self.variation).into_value());
+        map.insert(String::from("dimensions"), AsFieldValue::as_field_value(&self.dimensions).into_value());
+        map.insert(String::from("createdBy"), AsFieldValue::as_field_value(&self.created_by).into_value());
+        map.insert(String::from("notes"), AsFieldValue::as_field_value(&self.notes).into_value());
+        map.insert(String::from("research"), AsFieldValue::as_field_value(&self.research).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Product {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("sku", self.sku.into_value()),
-            ("package", self.package.into_value()),
-            ("variation", self.variation.into_value()),
-            ("dimensions", self.dimensions.into_value()),
-            ("createdBy", self.created_by.into_value()),
-            ("notes", self.notes.into_value()),
-            ("research", self.research.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Product {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Product {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Product")?;
         Ok(Self {
             id: input_field(object, "Product", "id")?,
@@ -183,18 +389,67 @@ pub struct ProductDimension {
     pub unit: Option<String>,
 }
 
+impl TypedObject for ProductDimension {
+    fn type_name(&self) -> &'static str {
+        "ProductDimension"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "size" => Some(AsFieldValue::as_field_value(&self.size)),
+            "weight" => Some(AsFieldValue::as_field_value(&self.weight)),
+            "unit" => Some(AsFieldValue::as_field_value(&self.unit)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "size" => Some(TakeFieldValue::take_field_value(&mut self.size)),
+            "weight" => Some(TakeFieldValue::take_field_value(&mut self.weight)),
+            "unit" => Some(TakeFieldValue::take_field_value(&mut self.unit)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(3);
+        map.insert(String::from("size"), AsFieldValue::as_field_value(&self.size).into_value());
+        map.insert(String::from("weight"), AsFieldValue::as_field_value(&self.weight).into_value());
+        map.insert(String::from("unit"), AsFieldValue::as_field_value(&self.unit).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for ProductDimension {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("size", self.size.into_value()),
-            ("weight", self.weight.into_value()),
-            ("unit", self.unit.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for ProductDimension {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for ProductDimension {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "ProductDimension")?;
         Ok(Self {
             size: input_field(object, "ProductDimension", "size")?,
@@ -213,17 +468,64 @@ pub struct ProductResearch {
     pub outcome: Option<String>,
 }
 
+impl TypedObject for ProductResearch {
+    fn type_name(&self) -> &'static str {
+        "ProductResearch"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "study" => Some(AsFieldValue::as_field_value(&self.study)),
+            "outcome" => Some(AsFieldValue::as_field_value(&self.outcome)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "study" => Some(AsFieldValue::as_field_value(&self.study).into_value()),
+            "outcome" => Some(TakeFieldValue::take_field_value(&mut self.outcome)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("study"), AsFieldValue::as_field_value(&self.study).into_value());
+        map.insert(String::from("outcome"), AsFieldValue::as_field_value(&self.outcome).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for ProductResearch {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("study", self.study.into_value()),
-            ("outcome", self.outcome.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for ProductResearch {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for ProductResearch {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "ProductResearch")?;
         Ok(Self {
             study: input_field(object, "ProductResearch", "study")?,
@@ -239,14 +541,61 @@ pub struct ProductVariation {
     pub id: String,
 }
 
+impl TypedObject for ProductVariation {
+    fn type_name(&self) -> &'static str {
+        "ProductVariation"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for ProductVariation {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for ProductVariation {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for ProductVariation {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "ProductVariation")?;
         Ok(Self {
             id: input_field(object, "ProductVariation", "id")?,
@@ -269,20 +618,73 @@ pub struct User {
     pub years_of_employment: i32,
 }
 
+impl TypedObject for User {
+    fn type_name(&self) -> &'static str {
+        "User"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "averageProductsCreatedPerYear" => Some(AsFieldValue::as_field_value(&self.average_products_created_per_year)),
+            "email" => Some(AsFieldValue::as_field_value(&self.email)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "totalProductsCreated" => Some(AsFieldValue::as_field_value(&self.total_products_created)),
+            "yearsOfEmployment" => Some(AsFieldValue::as_field_value(&self.years_of_employment)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "averageProductsCreatedPerYear" => Some(TakeFieldValue::take_field_value(&mut self.average_products_created_per_year)),
+            "email" => Some(TakeFieldValue::take_field_value(&mut self.email)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "totalProductsCreated" => Some(TakeFieldValue::take_field_value(&mut self.total_products_created)),
+            "yearsOfEmployment" => Some(TakeFieldValue::take_field_value(&mut self.years_of_employment)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(5);
+        map.insert(String::from("averageProductsCreatedPerYear"), AsFieldValue::as_field_value(&self.average_products_created_per_year).into_value());
+        map.insert(String::from("email"), AsFieldValue::as_field_value(&self.email).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map.insert(String::from("totalProductsCreated"), AsFieldValue::as_field_value(&self.total_products_created).into_value());
+        map.insert(String::from("yearsOfEmployment"), AsFieldValue::as_field_value(&self.years_of_employment).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for User {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("averageProductsCreatedPerYear", self.average_products_created_per_year.into_value()),
-            ("email", self.email.into_value()),
-            ("name", self.name.into_value()),
-            ("totalProductsCreated", self.total_products_created.into_value()),
-            ("yearsOfEmployment", self.years_of_employment.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for User {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for User {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "User")?;
         Ok(Self {
             average_products_created_per_year: input_field(object, "User", "averageProductsCreatedPerYear")?,
@@ -665,7 +1067,7 @@ pub fn register_deprecated_product_entity<R>(
 where
     R: DeprecatedProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("DeprecatedProduct", move |ctx, representation| {
+    builder.entity("DeprecatedProduct", move |ctx, representation| {
         let key = DeprecatedProductKey::from_representation(&representation)?;
         resolvers.resolve_reference(&ctx, key)
     })
@@ -676,7 +1078,7 @@ pub fn register_inventory_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -
 where
     R: InventoryEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Inventory", move |ctx, representation| {
+    builder.entity("Inventory", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
     })
 }
@@ -686,7 +1088,7 @@ pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Product", move |ctx, representation| {
+    builder.entity("Product", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
     })
 }
@@ -699,7 +1101,7 @@ pub fn register_product_research_entity<R>(
 where
     R: ProductResearchEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("ProductResearch", move |ctx, representation| {
+    builder.entity("ProductResearch", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, ProductResearchKey::from_representation(&representation)?)
     })
 }
@@ -725,7 +1127,7 @@ pub fn register_user_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: UserEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("User", move |ctx, representation| {
+    builder.entity("User", move |ctx, representation| {
         let key = UserKey::from_representation(&representation)?;
         resolvers.resolve_reference(&ctx, key, representation)
     })

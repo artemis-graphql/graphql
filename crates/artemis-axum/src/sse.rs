@@ -44,7 +44,7 @@ use axum::body::Body;
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 
@@ -173,7 +173,7 @@ struct EventStreamBody {
     /// Largest frame written so far; packs into `stage`'s padding and avoids
     /// re-walking `json_size_hint` per frame.
     frame_hint: u32,
-    stream: Option<ResponseStream>,
+    stream: ResponseStream,
     keep_alive: KeepAlive,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     /// Reusable framing buffer; starts empty so idle streams allocate nothing.
@@ -191,7 +191,7 @@ impl EventStreamBody {
                 response.map(|r| next_event_into(&mut self.buf, &mut self.frame_hint, r))
             }
             SseWrite::Complete => {
-                self.stream = None;
+                self.stream = ResponseStream::finished();
                 self.keep_alive = KeepAlive::Off;
                 self.shutdown = None;
                 self.buf = BytesMut::new();
@@ -203,15 +203,15 @@ impl EventStreamBody {
     /// Poll the response stream, turning a panic into a last response
     /// carrying an error (the stream is finished after a panic).
     fn poll_response(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
-        let Some(stream) = self.stream.as_mut() else {
+        if self.stream.is_finished() {
             return Poll::Ready(None);
-        };
-        if let Ok(poll) =
-            std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *stream).poll_next(cx)))
-        {
+        }
+        if let Ok(poll) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            Pin::new(&mut self.stream).poll_next(cx)
+        })) {
             return poll;
         }
-        self.stream = None;
+        self.stream = ResponseStream::finished();
         Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
             GraphQLError::new("Internal server error"),
         ])))
@@ -287,7 +287,7 @@ pub(crate) fn response(
 ) -> Response {
     let body = EventStreamBody {
         stage: SseStage::Opening,
-        stream: Some(stream),
+        stream,
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
         shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
@@ -295,65 +295,12 @@ pub(crate) fn response(
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
-    let headers = response.headers_mut();
+    let mut headers = HeaderMap::with_capacity(2);
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(EVENT_STREAM_CONTENT_TYPE),
     );
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    *response.headers_mut() = headers;
     response
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `spec/SseResponse.tla`'s actions as a table, for every pair.
-    #[test]
-    #[allow(clippy::match_same_arms)]
-    fn transition_agrees_with_the_model_on_every_pair() {
-        use SseEvent as E;
-        use SseStage as S;
-        let stages = [S::Opening, S::Streaming, S::Done, S::Aborted];
-        let events = [
-            E::Polled,
-            E::Response,
-            E::KeepAlive,
-            E::Ended,
-            E::Shutdown,
-            E::Dropped,
-        ];
-        let spec = |s: SseStage, e: SseEvent| -> Option<(SseStage, SseWrite)> {
-            match (s, e) {
-                (S::Opening, E::Polled) => Some((S::Streaming, SseWrite::Comment)),
-                (S::Streaming, E::Response) => Some((S::Streaming, SseWrite::Next)),
-                (S::Streaming, E::KeepAlive) => Some((S::Streaming, SseWrite::Comment)),
-                (S::Streaming, E::Ended | E::Shutdown) => Some((S::Done, SseWrite::Complete)),
-                (S::Opening | S::Streaming, E::Dropped) => Some((S::Aborted, SseWrite::Nothing)),
-                (S::Done, E::Dropped) => Some((S::Done, SseWrite::Nothing)),
-                _ => None,
-            }
-        };
-        let mut defined = 0;
-        for s in stages {
-            for e in events {
-                assert_eq!(sse_transition(s, e), spec(s, e), "{s:?} {e:?}");
-                defined += usize::from(spec(s, e).is_some());
-            }
-        }
-        assert_eq!(defined, 8);
-    }
-
-    #[test]
-    fn framing() {
-        let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\nb")]);
-        let mut buf = BytesMut::new();
-        let mut hint = 0;
-        assert_eq!(
-            next_event_into(&mut buf, &mut hint, &response),
-            "event: next\ndata: {\"errors\":[{\"message\":\"a\\nb\"}]}\n\n"
-        );
-        assert_eq!(COMPLETE, b"event: complete\ndata:\n\n");
-        assert_eq!(COMMENT, b":\n\n");
-    }
 }

@@ -7,7 +7,7 @@ are three ways to write the Rust side. Each generates the same
 | Way | Checked | Example |
 |---|---|---|
 | The runtime API (`ServerBuilder` calls) | at startup (`build`) | `examples/subgraph` |
-| `artemis-macros` (`#[resolvers]`, derives) | at compile time, when the schema path is configured, and at startup | `examples/subgraph-macros` |
+| `artemis-schema-first` (`#[resolvers]`, derives) | at compile time, when the schema path is configured, and at startup | `examples/subgraph-macros` |
 | `artemis-codegenerator` (`build.rs`) | at compile time (generated traits) and at startup | `examples/subgraph-codegen` |
 
 The three examples serve the same schema. Their tests check that all
@@ -15,14 +15,26 @@ three answer every request identically.
 
 ## The runtime API
 
-A resolver is a closure over a `Ctx`. The context gives typed arguments,
-the parent value, request and application data, and dataloaders:
+A resolver is a closure over a `Ctx`. Return domain structs deriving
+`SimpleObject` (with `#[graphql(internal)]` for Rust-only fields that child
+resolvers need without exposing them in the schema) and read the typed parent
+with `ctx.parent::<T>()` (or `ctx.parent_arc::<T>()` to carry it into an
+`async move` block). Dynamic `Value::object` and `ctx.parent_field` remain
+available as an escape hatch:
 
 ```rust
-use artemis_server::{Server, Value};
+use artemis_schema_first::SimpleObject;
+use artemis_server::Server;
 use artemis_test::Tester;
 
 struct Catalog { currency: &'static str }
+
+#[derive(SimpleObject)]
+struct Product {
+    sku: String,
+    #[graphql(internal)]
+    cents: i64,
+}
 
 let server = Server::builder()
     .sdl(r#"
@@ -33,14 +45,14 @@ let server = Server::builder()
     .app_data(Catalog { currency: "EUR" })
     .query("product", |ctx| {
         let sku: String = ctx.arg("sku")?;
-        Ok(Value::object([("sku", Value::from(sku)), ("cents", Value::from(1999))]))
+        Ok(Product { sku, cents: 1999 })
     })
-    // A field resolver reads its parent.
+    // A field resolver reads its typed parent (including internal fields).
     .resolver("Product", "price", |ctx| {
-        let cents: i64 = ctx.parent_as("cents")?;
+        let cents = ctx.parent::<Product>()?.cents;
         let with_tax: bool = ctx.arg("withTax")?;
         let cents = if with_tax { cents * 120 / 100 } else { cents };
-        let catalog = ctx.try_data::<Catalog>()?;
+        let catalog = ctx.data::<Catalog>()?;
         Ok(format!("{}.{:02} {}", cents / 100, cents % 100, catalog.currency))
     })
     .build()
@@ -51,59 +63,168 @@ Tester::new(server)
     .assert_data(r#"{"product":{"price":"19.99 EUR","taxed":"23.98 EUR"}}"#);
 ```
 
-- `query`, `mutation` and `resolver` take synchronous closures.
-  `query_async`, `resolver_async` and the other `_async` variants take
-  closures that return a future. `try_*_async` closures can fail before
-  returning the future.
-- Values convert through `IntoValue` (results) and `FromValue` /
-  `FromValueRef` (arguments and parents). These are implemented for the
-  scalars, `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the
-  macros.
+- `query`, `mutation` and `resolver` each accept a synchronous closure
+  (`|ctx| Ok(value)`), an async closure (`|ctx| async move { ... }`), a
+  fallible-setup async closure (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`),
+  or (on a list field) a `Stream` of items for `@stream` and list collection.
+  For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
+  `.await`, use `resolver_impl` (`AsyncResolver`, `DetachedAsyncResolver`, or
+  `artemis_core::FieldResolver`).
+- Output structs deriving `SimpleObject` implement `TypedObject` and
+  `IntoValue`: the executor carries the struct directly as `Value::Typed`
+  without allocating an intermediate `Value::Object` map, reads visible fields
+  directly (moving them when unshared), and downcasts the parent in O(1) for
+  `ctx.parent::<T>()` and `ctx.parent_arc::<T>()`. If a field resolver
+  is registered for a field that the struct also has, the registered resolver
+  takes precedence while still seeing the struct's original field via
+  `ctx.parent::<T>()`.
+- Other values convert through `IntoValue` (results) and `FromValue` /
+  `FromValueRef` (arguments and dynamic `ctx.parent_field` /
+  `ctx.parent_field_ref` lookups). These are implemented for the built-in
+  scalars (`bool`, `i32`, `i64`, `u32`, `u64`, `usize`, `f64`, `String`,
+  `Id` — see [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)),
+  `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the macros.
 - `Registration` groups registrations. `ServerBuilder::register` applies
   them.
 - Request data is attached per request with `Request::data` (a transport's
   context hook does this) and read with `ctx.data::<T>()`.
 
-## Macros
+## Local context
 
-Enable `artemis-server`'s `macros` feature. `#[resolvers]` on an `impl`
-block registers its marked functions with typed arguments. Arguments are
-taken by name, with `#[data]`, `#[parent]` and loader parameters:
+When a parent field computes contextual state that only applies to its own
+subtree (such as a resolved tenant, locale, currency, or authorization scope)
+without polluting sibling fields, return `WithLocal<T>` and read it in
+descendant resolvers via `ctx.local::<T>()` / `ctx.local_opt::<T>()` (or
+`#[local]` in macros):
 
 ```rust
-use artemis_server::{Server, resolvers};
+use artemis_schema_first::{SimpleObject, resolvers};
+use artemis_server::{Server, WithLocal};
 use artemis_test::Tester;
+
+#[derive(Clone)]
+struct Currency(&'static str);
+
+#[derive(SimpleObject)]
+struct Org {
+    invoice: Invoice,
+}
+
+#[derive(SimpleObject, Clone)]
+struct Invoice {
+    #[graphql(internal)]
+    cents: i64,
+}
+
+struct Billing;
+
+#[resolvers]
+impl Billing {
+    #[query]
+    fn org(id: String) -> WithLocal<Org> {
+        let cur = if id == "eu" { "EUR" } else { "USD" };
+        let org = Org {
+            invoice: Invoice { cents: 1999 },
+        };
+        WithLocal::new(org, Currency(cur))
+    }
+
+    #[resolver(Invoice)]
+    fn total(#[parent] invoice: &Invoice, #[local] cur: &Currency) -> String {
+        format!("{}.{:02} {}", invoice.cents / 100, invoice.cents % 100, cur.0)
+    }
+}
+
+let server = Server::builder()
+    .sdl(r#"
+        type Query { org(id: ID!): Org! }
+        type Org { invoice: Invoice! }
+        type Invoice { total: String! }
+    "#)
+    .register(Billing)
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ eu: org(id: "eu") { invoice { total } } us: org(id: "us") { invoice { total } } }"#)
+    .assert_data(r#"{"eu":{"invoice":{"total":"19.99 EUR"}},"us":{"invoice":{"total":"19.99 USD"}}}"#);
+```
+
+- `LocalContext` is a layered, persistent, type-keyed map: child fields can add
+  new types with `WithLocal::new` / `.with(...)` without clobbering parent
+  types, shadow a parent type for their subtree only, or explicitly replace /
+  clear inherited state with `WithLocal::replace` / `WithLocal::clear`.
+- `WithLocal<T>` works in `Option<WithLocal<T>>`, `Vec<WithLocal<T>>`
+  (per-item local context), `WithLocal<Vec<WithLocal<T>>>`, federation
+  entities, subscriptions, `@defer`, and `@stream`.
+- Seed initial local context on a request with `Request::local`.
+
+## Macros
+
+Depend on `artemis-schema-first` alongside `artemis-server`. `#[resolvers]`
+on an `impl` block registers its marked functions with typed arguments, typed
+outputs (`#[derive(SimpleObject)]`), and typed parents (`#[parent] p: &T` in
+both sync and `async` resolvers, `Arc<T>`, or owned `T` — with
+`#[parent("field")]` and `Value` still available as escape hatches):
+
+```rust
+use artemis_schema_first::{SimpleObject, resolvers};
+use artemis_server::Server;
+use artemis_test::Tester;
+
+#[derive(SimpleObject)]
+struct Book {
+    id: String,
+    title: String,
+    #[graphql(internal)]
+    author: String,
+}
 
 struct Books;
 
 #[resolvers]
 impl Books {
     #[query]
-    fn book(id: String) -> Option<String> {
-        (id == "1").then(|| "Dune".to_owned())
+    fn book(id: String) -> Option<Book> {
+        (id == "1").then(|| Book {
+            id,
+            title: "Dune".into(),
+            author: "Frank Herbert".into(),
+        })
     }
 
-    #[query]
-    fn shout(text: String, times: Option<i64>) -> String {
-        text.to_uppercase().repeat(times.unwrap_or(1) as usize)
+    #[resolver(Book)]
+    fn byline(#[parent] book: &Book) -> String {
+        format!("{} by {}", book.title, book.author)
     }
 }
 
 let server = Server::builder()
-    .sdl("type Query { book(id: ID!): String shout(text: String!, times: Int): String! }")
+    .sdl(r#"
+        type Query { book(id: ID!): Book }
+        type Book { id: ID! title: String! byline: String! }
+    "#)
     .register(Books)
     .build()
     .unwrap();
 Tester::new(server)
-    .execute_blocking(r#"{ book(id: "1") shout(text: "hi", times: 2) }"#)
-    .assert_data(r#"{"book":"Dune","shout":"HIHI"}"#);
+    .execute_blocking(r#"{ book(id: "1") { title byline } }"#)
+    .assert_data(r#"{"book":{"title":"Dune","byline":"Dune by Frank Herbert"}}"#);
 ```
 
 With `[package.metadata.artemis] schema = "path/to/schema.graphql"` in
-`Cargo.toml`, the macros also check names and argument types against the
-SDL at compile time (see the `artemis-macros` crate docs and
-`examples/subgraph-macros`). The derives `InputObject`, `Enum` and
-`Scalar` implement the value conversions.
+`Cargo.toml`, the macros also check names, `@key` fields, argument types
+(using the shared [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)),
+and `SimpleObject` structs (unknown fields, missing fields without
+`#[graphql(resolvers = "...")]`, wrong types and nullability) against the SDL
+at compile time (see the `artemis-schema-first` crate docs and
+`examples/subgraph-macros`). Federation entities can be declared directly on
+the `#[resolvers]` impl block when no function body is needed
+(`#[entity(Product, key = "sku", loader = ProductLoader)]` or
+`#[entity(Product, from_representation)]`), or on methods for custom logic
+(`#[entity(Product)]`, `#[entity(Product, batch)]`, or
+`#[entity_key(Product, loader = ProductLoader)]`). The derives `SimpleObject`,
+`InputObject`, `Enum` and `Scalar` implement the value conversions.
 
 ## Code generation
 
@@ -117,12 +238,39 @@ use artemis_codegenerator::{Config, Generator};
 
 let code = Generator::new()
     .schema_str("books.graphql", "type Query { book(id: ID!): Book } type Book { id: ID! title: String! }")
-    .config(Config::new())
+    .config(Config::new().resolve_async("Query.book"))
     .render()
     .unwrap();
 assert!(code.contains("pub trait QueryResolvers"));
 assert!(code.contains("pub struct QueryBookArgs"));
+assert!(code.contains("-> impl Future<Output = Result<Option<Book>, Error>> + Send;"));
 ```
+
+Async resolvers are configured with `Config::resolve_async`,
+`Config::entity_async`, `Config::list_stream_async`, and
+`Config::subscription_event_async`:
+
+- Every async resolver method — root fields (`Query`, `Mutation`,
+  `Subscription`), non-root object fields receiving `parent: &T`, federation
+  entities, and async list streams — returns
+  `impl Future<Output = Result<T, Error>> + Send` and is implemented as plain
+  `async fn`, borrowing `&self`, `&Ctx<'_>` (or `&EntityCtx<'_>`), and
+  `parent: &T` across `.await` with no `Box::pin` and no `use<'a>`.
+- Stream resolvers (`Config::list_stream`, `Config::list_stream_async`, and
+  `Subscription` fields) return an unboxed RPITIT stream
+  `Result<impl Stream<Item: StreamItem<T>> + Send + use<Self>, Error>` (or
+  the async `Future` equivalent), accepting both infallible `T` items and
+  fallible `Result<T, E>` items with no `Box::pin` and no `EventStream`.
+- Both generated object structs and `Config::map_type` domain structs
+  implement `TypedObject` and are carried behind `Value::Typed(Arc<dyn TypedObject>)`,
+  passing `parent: &T` via `Ctx::parent::<T>()` with zero-copy `Arc` sharing
+  across `.await`.
+
+Use `Config::map_type` to bind GraphQL object types to existing
+`#[derive(SimpleObject)]` domain structs, and `Config::scalar`,
+`Config::field_type`, or `Config::arg_type` to pick `artemis_server::Id` or
+any of the five `Int` types (`i32`, `i64`, `u32`, `u64`, `usize`; see
+[built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)).
 
 In a real crate, `build.rs` calls `generate()`, and the crate includes
 `$OUT_DIR/artemis_schema.rs`. See `examples/subgraph-codegen` (its

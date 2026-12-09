@@ -18,64 +18,154 @@
 //! Nothing here knows about HTTP: a transport turns its request into a
 //! [`crate::Request`] and puts whatever it extracted into request data.
 
-use std::any::type_name;
-use std::hash::Hash;
+use std::any::{TypeId, type_name};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, Cancellation, FieldDef, ObjectType, OrderedMap, PathSegment,
-    RequestData, ResolveContext, Schema, Value,
+    BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectField, ObjectType,
+    OrderedMap, OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
 };
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
 
 use crate::error::{Error, ErrorPolicy};
-use crate::loaders::LoaderFactory;
+use crate::loaders::{LoaderFactory, LoaderKey, ScopedLoader};
+use crate::sdl::FnvBuildHasher;
 use crate::value::{FromValue, FromValueRef};
+
+/// Small-table linear scan threshold for loader index lookup on [`Shared`].
+const LOADER_HASH_THRESHOLD: usize = 8;
 
 /// State shared by all requests of a server.
 pub(crate) struct Shared {
     pub(crate) app: RequestData,
     pub(crate) policy: ErrorPolicy,
-    pub(crate) loaders: Vec<LoaderFactory>,
+    pub(crate) loaders: Box<[LoaderFactory]>,
+    /// Precomputed `(TypeId, slot_idx)` entries for typed loaders (built once
+    /// at startup so requests never allocate a `TypeId` map or hash per lookup
+    /// when a server has <= 8 typed loaders).
+    typed_loaders: Box<[(TypeId, usize)]>,
+    typed_loader_map: Option<HashMap<TypeId, usize, FnvBuildHasher>>,
+    /// Precomputed `(name, slot_idx)` entries for named loaders (built once at
+    /// startup so requests never clone loader names or allocate a `by_name` map).
+    named_loaders: Box<[(String, usize)]>,
+    named_loader_map: Option<HashMap<String, usize, FnvBuildHasher>>,
 }
 
 impl Shared {
-    /// A fresh loader registry for one request.
-    pub(crate) fn new_loader_registry(&self, data: &RequestData) -> LoaderRegistry {
-        let mut registry = LoaderRegistry::new();
-        for factory in &self.loaders {
-            factory.install(data, &mut registry);
+    pub(crate) fn new(app: RequestData, policy: ErrorPolicy, loaders: Vec<LoaderFactory>) -> Self {
+        let mut typed = Vec::new();
+        let mut named = Vec::new();
+        for (idx, factory) in loaders.iter().enumerate() {
+            match &factory.key {
+                LoaderKey::Type(id, _) => typed.push((*id, idx)),
+                LoaderKey::Named(name) => named.push((name.clone(), idx)),
+            }
         }
-        registry
+        let typed_loader_map = (typed.len() > LOADER_HASH_THRESHOLD).then(|| {
+            let mut m = HashMap::with_capacity_and_hasher(typed.len(), FnvBuildHasher);
+            for &(id, idx) in &typed {
+                m.insert(id, idx);
+            }
+            m
+        });
+        let named_loader_map = (named.len() > LOADER_HASH_THRESHOLD).then(|| {
+            let mut m = HashMap::with_capacity_and_hasher(named.len(), FnvBuildHasher);
+            for (name, idx) in &named {
+                m.insert(name.clone(), *idx);
+            }
+            m
+        });
+        Self {
+            app,
+            policy,
+            loaders: loaders.into_boxed_slice(),
+            typed_loaders: typed.into_boxed_slice(),
+            typed_loader_map,
+            named_loaders: named.into_boxed_slice(),
+            named_loader_map,
+        }
+    }
+
+    #[inline]
+    fn typed_loader_idx<L>(&self) -> Option<usize>
+    where
+        L: BatchLoader + 'static,
+    {
+        let id = TypeId::of::<DataLoader<L>>();
+        if let Some(map) = &self.typed_loader_map {
+            return map.get(&id).copied();
+        }
+        for &(entry_id, idx) in &self.typed_loaders {
+            if entry_id == id {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn named_loader_idx(&self, name: &str) -> Option<usize> {
+        if let Some(map) = &self.named_loader_map {
+            return map.get(name).copied();
+        }
+        for (entry_name, idx) in &self.named_loaders {
+            if entry_name == name {
+                return Some(*idx);
+            }
+        }
+        None
+    }
+
+    /// Fresh per-request loader instances in registration order.
+    pub(crate) fn new_scoped_loaders(&self, data: &RequestData) -> Box<[Box<dyn ScopedLoader>]> {
+        let mut out = Vec::with_capacity(self.loaders.len());
+        for factory in &self.loaders {
+            out.push(factory.create(data));
+        }
+        out.into_boxed_slice()
     }
 }
 
 /// Lightweight per-request extensions storage inserted into [`RequestData`]
-/// when the server has no dataloaders (avoids allocating `OnceLock<LoaderRegistry>`
+/// when the server has no dataloaders (avoids allocating `OnceLock<...>`
 /// inside [`RequestScope`]).
 pub(crate) struct RequestExtensions(pub(crate) OrderedMap<String, Value>);
 
 /// Per-request state the server injects into [`RequestData`] when the server
 /// has dataloaders.
 ///
-/// The [`LoaderRegistry`] is instantiated lazily on the first [`Ctx::loader`]
+/// The loader instances are instantiated lazily on the first [`Ctx::loader`]
 /// or [`EntityCtx::loader`] call so requests and subscription events that touch
-/// no dataloader pay zero registry or loader allocations, and idle
-/// subscriptions whose subscribe resolver uses no loader retain none.
+/// no dataloader pay zero loader allocations, and idle subscriptions whose
+/// subscribe resolver uses no loader retain none.
 ///
 /// It is also the request's [`BatchDispatcher`]: `artemis-core`'s executor
 /// calls it whenever the frontier of resolvers has yielded with loads
 /// queued, so each level of the query becomes one batch per loader.
 pub(crate) struct RequestScope {
-    loaders: OnceLock<LoaderRegistry>,
-    pub(crate) extensions: OrderedMap<String, Value>,
+    loaders: OnceLock<Box<[Box<dyn ScopedLoader>]>>,
+    pub(crate) extensions: Option<Arc<OrderedMap<String, Value>>>,
 }
 
 impl RequestScope {
     #[inline]
-    pub(crate) const fn new(extensions: OrderedMap<String, Value>) -> Self {
+    pub(crate) fn new(extensions: OrderedMap<String, Value>) -> Self {
+        Self {
+            loaders: OnceLock::new(),
+            extensions: (!extensions.is_empty()).then(|| Arc::new(extensions)),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn with_shared_extensions(
+        extensions: Option<Arc<OrderedMap<String, Value>>>,
+    ) -> Self {
         Self {
             loaders: OnceLock::new(),
             extensions,
@@ -83,24 +173,81 @@ impl RequestScope {
     }
 
     #[inline]
-    fn loaders(&self, shared: &Shared, data: &RequestData) -> &LoaderRegistry {
-        self.loaders
-            .get_or_init(|| shared.new_loader_registry(data))
+    fn loaders(&self, shared: &Shared, data: &RequestData) -> &[Box<dyn ScopedLoader>] {
+        self.loaders.get_or_init(|| shared.new_scoped_loaders(data))
     }
 }
 
 static EMPTY_EXTENSIONS: OrderedMap<String, Value> = OrderedMap::new();
 
+/// Polls multiple concurrent loader dispatch futures to completion and sums
+/// their dispatched key counts.
+struct JoinAllSum<'a> {
+    futs: Vec<Option<BoxFuture<'a, usize>>>,
+    total: usize,
+}
+
+impl Future for JoinAllSum<'_> {
+    type Output = usize;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut pending = false;
+        for slot in &mut this.futs {
+            if let Some(fut) = slot {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(n) => {
+                        this.total += n;
+                        *slot = None;
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(this.total)
+        }
+    }
+}
+
 impl BatchDispatcher for RequestScope {
     #[inline]
     fn has_pending(&self) -> bool {
-        self.loaders.get().is_some_and(LoaderRegistry::has_pending)
+        self.loaders
+            .get()
+            .is_some_and(|loaders| loaders.iter().any(|l| l.has_pending()))
     }
 
     fn dispatch(&self) -> BoxFuture<'_, usize> {
-        match self.loaders.get() {
-            Some(loaders) => Box::pin(loaders.dispatch_all()),
-            None => Box::pin(std::future::ready(0)),
+        let Some(loaders) = self.loaders.get() else {
+            return Box::pin(std::future::ready(0));
+        };
+        let mut first: Option<&dyn ScopedLoader> = None;
+        let mut futs: Option<Vec<Option<BoxFuture<'_, usize>>>> = None;
+        for loader in loaders {
+            if loader.has_pending() {
+                if let Some(vec) = &mut futs {
+                    vec.push(Some(loader.dispatch_boxed()));
+                } else if let Some(prev) = first.take() {
+                    let mut vec = Vec::with_capacity(loaders.len());
+                    vec.push(Some(prev.dispatch_boxed()));
+                    vec.push(Some(loader.dispatch_boxed()));
+                    futs = Some(vec);
+                } else {
+                    first = Some(loader.as_ref());
+                }
+            }
+        }
+        if let Some(futs) = futs {
+            Box::pin(JoinAllSum { futs, total: 0 })
+        } else if let Some(loader) = first {
+            // Single pending loader (the common case per GraphQL level): return
+            // its dispatch future directly without an extra outer `Box::pin`.
+            loader.dispatch_boxed()
+        } else {
+            Box::pin(std::future::ready(0))
         }
     }
 
@@ -140,6 +287,16 @@ fn missing_data<T>() -> Error {
 
 #[cold]
 #[inline(never)]
+fn missing_local<T>() -> Error {
+    Error::internal_message(format!(
+        "no local context value of type `{}` was provided by an ancestor field or request \
+         (attach it with WithLocal::new or Request::local)",
+        type_name::<T>()
+    ))
+}
+
+#[cold]
+#[inline(never)]
 fn missing_loader<L>() -> Error {
     Error::internal_message(format!(
         "no dataloader `{}` is registered (register it with ServerBuilder::loader)",
@@ -166,6 +323,21 @@ fn missing_parent_field(parent_type: &str, field: &str, name: &str) -> Error {
 
 #[cold]
 #[inline(never)]
+fn wrong_parent_type<T>(parent_type: &str, field: &str, actual: &Value) -> Error {
+    let got = match actual {
+        Value::Typed(obj) => format!("typed object `{}`", obj.type_name()),
+        Value::Object(_) => "raw GraphQL object `Value::Object`".to_owned(),
+        Value::Null => "null".to_owned(),
+        _ => "non-object value".to_owned(),
+    };
+    Error::internal_message(format!(
+        "parent of {parent_type}.{field} is not `{}` (got {got})",
+        type_name::<T>()
+    ))
+}
+
+#[cold]
+#[inline(never)]
 fn bad_arg_value(name: &str, e: &Error) -> Error {
     Error::new(format!("argument \"{name}\": {e}")).with_code(crate::error::codes::BAD_USER_INPUT)
 }
@@ -178,31 +350,126 @@ fn missing_arg(name: &str) -> Error {
 }
 
 #[inline]
-fn loader_of<K, L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<K, L>, Error>
+fn loader_of<L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<L>, Error>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
-    scope(data)
-        .and_then(|s| s.loaders(shared, data).get::<K, L>())
+    let idx = shared
+        .typed_loader_idx::<L>()
+        .ok_or_else(missing_loader::<L>)?;
+    let s = scope(data).ok_or_else(missing_loader::<L>)?;
+    s.loaders(shared, data)[idx]
+        .as_any()
+        .downcast_ref::<DataLoader<L>>()
         .cloned()
         .ok_or_else(missing_loader::<L>)
 }
 
 #[inline]
-fn named_loader_of<K, L>(
+fn named_loader_of<L>(
     data: &RequestData,
     shared: &Shared,
     name: &str,
-) -> Result<DataLoader<K, L>, Error>
+) -> Result<DataLoader<L>, Error>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
+    L: BatchLoader + 'static,
 {
-    scope(data)
-        .and_then(|s| s.loaders(shared, data).get_named::<K, L>(name))
+    let idx = shared
+        .named_loader_idx(name)
+        .ok_or_else(|| missing_named_loader::<L>(name))?;
+    let s = scope(data).ok_or_else(|| missing_named_loader::<L>(name))?;
+    s.loaders(shared, data)[idx]
+        .as_any()
+        .downcast_ref::<DataLoader<L>>()
         .cloned()
         .ok_or_else(|| missing_named_loader::<L>(name))
+}
+
+enum CtxInner<'a> {
+    Borrowed(ResolveContext<'a>),
+    Owned(&'a OwnedResolveContext<'a>),
+}
+
+impl<'a> CtxInner<'a> {
+    #[inline]
+    const fn parent(&self) -> &'a Value {
+        match self {
+            Self::Borrowed(c) => c.parent,
+            Self::Owned(c) => c.parent(),
+        }
+    }
+
+    #[inline]
+    const fn parent_type(&self) -> &'a ObjectType {
+        match self {
+            Self::Borrowed(c) => c.parent_type,
+            Self::Owned(c) => c.parent_type(),
+        }
+    }
+
+    #[inline]
+    const fn field_def(&self) -> &'a FieldDef {
+        match self {
+            Self::Borrowed(c) => c.field_def,
+            Self::Owned(c) => c.field_def(),
+        }
+    }
+
+    #[inline]
+    const fn schema(&self) -> &'a Schema {
+        match self {
+            Self::Borrowed(c) => c.schema,
+            Self::Owned(c) => c.schema(),
+        }
+    }
+
+    #[inline]
+    const fn arguments(&self) -> &'a OrderedMap<String, Value> {
+        match self {
+            Self::Borrowed(c) => c.arguments,
+            Self::Owned(c) => c.arguments(),
+        }
+    }
+
+    #[inline]
+    fn arg(&self, name: &str) -> Option<&'a Value> {
+        match self {
+            Self::Borrowed(c) => c.arg(name),
+            Self::Owned(c) => c.arg(name),
+        }
+    }
+
+    #[inline]
+    const fn data(&self) -> &'a RequestData {
+        match self {
+            Self::Borrowed(c) => c.data,
+            Self::Owned(c) => c.data(),
+        }
+    }
+
+    #[inline]
+    const fn local_context(&self) -> &'a LocalContext {
+        match self {
+            Self::Borrowed(c) => c.local_context,
+            Self::Owned(c) => c.local_context(),
+        }
+    }
+
+    #[inline]
+    fn path(&self) -> &'a [PathSegment] {
+        match self {
+            Self::Borrowed(c) => c.path,
+            Self::Owned(c) => c.path(),
+        }
+    }
+
+    #[inline]
+    fn add_error_at(&self, relative_path: &[PathSegment], error: artemis_core::FieldError) {
+        match self {
+            Self::Borrowed(c) => c.add_error_at(relative_path, error),
+            Self::Owned(c) => c.add_error_at(relative_path, error),
+        }
+    }
 }
 
 /// The context a resolver registered on [`crate::ServerBuilder`] receives.
@@ -210,37 +477,86 @@ where
 /// It wraps `artemis-core`'s [`ResolveContext`] (reachable with
 /// [`Ctx::resolve_context`]) and adds typed argument extraction, dependency
 /// injection, and per-request dataloaders.
+///
+/// # Accessor naming
+///
+/// Every lookup on `Ctx` and [`EntityCtx`] follows one rule:
+///
+/// - **Bare name** (`arg`, `parent`, `parent_field`, `data`, `local`, `loader`):
+///   typed lookup returning `Result<_, Error>`, ready for `?`.
+/// - **`_ref`** (`arg_ref`, `parent_field_ref`): borrows via [`FromValueRef`]
+///   without allocating, returning `Result<_, Error>`.
+/// - **`_value`** (`arg_value`, `parent_field_value`, `parent_value`): raw
+///   [`Value`] without typed conversion (`Option<&Value>` for a named lookup,
+///   `&Value` for the whole parent).
+/// - **`_arc`** (`data_arc`, `local_arc`, `parent_arc`): cloned `Arc<T>` (for
+///   moving into an `async move` block), returning `Result<Arc<T>, Error>`.
+/// - **`_opt`** (`data_opt`, `local_opt`): returns `Option` instead of failing
+///   when absent.
+/// - **`_named`** (`loader_named`): looks up a loader registered under a string
+///   name.
 pub struct Ctx<'a> {
-    inner: ResolveContext<'a>,
+    inner: CtxInner<'a>,
     shared: &'a Shared,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) const fn new(inner: ResolveContext<'a>, shared: &'a Shared) -> Self {
-        Self { inner, shared }
+        Self {
+            inner: CtxInner::Borrowed(inner),
+            shared,
+        }
     }
 
-    /// The parent object's value (`Value::Null` for root fields).
-    #[inline]
-    pub fn parent(&self) -> &'a Value {
-        self.inner.parent
+    pub(crate) const fn from_owned(inner: &'a OwnedResolveContext<'a>, shared: &'a Shared) -> Self {
+        Self {
+            inner: CtxInner::Owned(inner),
+            shared,
+        }
     }
 
-    /// A field of the parent object value.
+    /// The parent object's raw [`Value`] (`Value::Null` for root fields).
     #[inline]
-    pub fn parent_field(&self, name: &str) -> Option<&'a Value> {
-        self.inner.parent.as_object().and_then(|o| o.get(name))
+    pub const fn parent_value(&self) -> &'a Value {
+        self.inner.parent()
     }
 
-    /// A field of the parent object value converted to `T`.
+    /// A field of the parent object value as a raw [`Value`].
     #[inline]
-    pub fn parent_as<T: FromValue>(&self, name: &str) -> Result<T, Error> {
-        match self.parent_field(name) {
-            Some(v) => T::from_value(v),
-            None => T::absent().ok_or_else(|| {
+    pub fn parent_field_value(&self, name: &str) -> Option<&'a Value> {
+        self.inner.parent().as_object().and_then(|o| o.get(name))
+    }
+
+    /// A field of the parent object value converted to `T`. Works on both raw
+    /// `Value::Object` parents and typed [`artemis_core::TypedObject`] parents.
+    #[inline]
+    pub fn parent_field<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+        match self.inner.parent() {
+            Value::Object(o) => match o.get(name) {
+                Some(v) => T::from_value(v),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
+                        name,
+                    )
+                }),
+            },
+            Value::Typed(obj) => match obj.field(name) {
+                Some(ObjectField::Value(v)) => T::from_value(v),
+                Some(other) => T::from_value(&other.into_value()),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
+                        name,
+                    )
+                }),
+            },
+            _ => T::absent().ok_or_else(|| {
                 missing_parent_field(
-                    &self.inner.parent_type.name,
-                    &self.inner.field_def.name,
+                    &self.inner.parent_type().name,
+                    &self.inner.field_def().name,
                     name,
                 )
             }),
@@ -248,18 +564,69 @@ impl<'a> Ctx<'a> {
     }
 
     /// A field of the parent object value borrowed as `T` without allocating.
+    /// Works on both raw `Value::Object` parents and typed
+    /// [`artemis_core::TypedObject`] parents.
     #[inline]
-    pub fn parent_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
-        match self.parent_field(name) {
-            Some(v) => T::from_value_ref(v),
-            None => T::absent().ok_or_else(|| {
+    pub fn parent_field_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
+        match self.inner.parent() {
+            Value::Object(o) => match o.get(name) {
+                Some(v) => T::from_value_ref(v),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
+                        name,
+                    )
+                }),
+            },
+            Value::Typed(obj) => match obj.field(name) {
+                Some(field) => T::from_object_field(field),
+                None => T::absent().ok_or_else(|| {
+                    missing_parent_field(
+                        &self.inner.parent_type().name,
+                        &self.inner.field_def().name,
+                        name,
+                    )
+                }),
+            },
+            _ => T::absent().ok_or_else(|| {
                 missing_parent_field(
-                    &self.inner.parent_type.name,
-                    &self.inner.field_def.name,
+                    &self.inner.parent_type().name,
+                    &self.inner.field_def().name,
                     name,
                 )
             }),
         }
+    }
+
+    /// Borrow the typed parent object of concrete Rust type `T` in O(1)
+    /// without allocating or deserializing.
+    ///
+    /// Succeeds when the parent resolver returned `T` (or `Arc<T>`) for a type
+    /// implementing [`artemis_core::TypedObject`] (such as
+    /// `#[derive(SimpleObject)]`), and returns an internal error otherwise.
+    #[inline]
+    pub fn parent<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.inner.parent().downcast_ref::<T>().ok_or_else(|| {
+            wrong_parent_type::<T>(
+                &self.inner.parent_type().name,
+                &self.inner.field_def().name,
+                self.inner.parent(),
+            )
+        })
+    }
+
+    /// Clone the shared `Arc<T>` handle to the typed parent object in O(1)
+    /// without cloning `T` (for moving into an `async move` block).
+    #[inline]
+    pub fn parent_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.inner.parent().downcast_arc::<T>().ok_or_else(|| {
+            wrong_parent_type::<T>(
+                &self.inner.parent_type().name,
+                &self.inner.field_def().name,
+                self.inner.parent(),
+            )
+        })
     }
 
     /// A coerced argument (defaults applied) as a raw [`Value`].
@@ -289,28 +656,58 @@ impl<'a> Ctx<'a> {
 
     /// All coerced arguments.
     #[inline]
-    pub fn args(&self) -> &'a OrderedMap<String, Value> {
-        self.inner.arguments
+    pub const fn args(&self) -> &'a OrderedMap<String, Value> {
+        self.inner.arguments()
     }
 
     /// An injected value of type `T`: request data first, then application
-    /// data.
+    /// data, failing with an internal error when absent.
     #[inline]
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data, &self.shared.app)
+    pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.data_opt::<T>().ok_or_else(missing_data::<T>)
     }
 
-    /// Like [`Ctx::data`], failing with an internal error when absent.
+    /// Like [`Ctx::data`], returning `None` when absent.
     #[inline]
-    pub fn try_data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.data::<T>().ok_or_else(missing_data::<T>)
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        lookup::<T>(self.inner.data(), &self.shared.app)
     }
 
     /// An injected value as a shared `Arc<T>` (for moving into an async
     /// block).
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
+        lookup_arc::<T>(self.inner.data(), &self.shared.app).ok_or_else(missing_data::<T>)
+    }
+
+    /// A subtree-scoped local context value of type `T`, inherited from an
+    /// ancestor field returning [`crate::WithLocal`] (or from
+    /// [`crate::Request::local`]), failing with an internal error when absent.
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.local_opt::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// Like [`Ctx::local`], returning `None` when absent.
+    #[inline]
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.inner.local_context().get::<T>()
+    }
+
+    /// A subtree-scoped local context value as a shared `Arc<T>` (for moving
+    /// into an async block).
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.inner
+            .local_context()
+            .get_arc::<T>()
+            .ok_or_else(missing_local::<T>)
+    }
+
+    /// The full subtree-scoped [`LocalContext`] inherited by this field.
+    #[inline]
+    pub const fn local_context(&self) -> &'a LocalContext {
+        self.inner.local_context()
     }
 
     /// This request's dataloader for `L` (a cheap handle that can move into
@@ -323,55 +720,58 @@ impl<'a> Ctx<'a> {
     /// after this request finished) is not, and its loads wait until
     /// something calls its `dispatch()` (see `spec/RequestScope.tla`).
     #[inline]
-    pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
+    pub fn loader<L>(&self) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
-        loader_of(self.inner.data, self.shared)
+        loader_of(self.inner.data(), self.shared)
     }
 
     /// This request's dataloader registered under `name`.
     #[inline]
-    pub fn loader_named<K, L>(&self, name: &str) -> Result<DataLoader<K, L>, Error>
+    pub fn loader_named<L>(&self, name: &str) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
-        named_loader_of(self.inner.data, self.shared, name)
+        named_loader_of(self.inner.data(), self.shared, name)
     }
 
     /// The request's `extensions` map (from the GraphQL-over-HTTP body).
     #[inline]
     pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
-        if let Some(ext) = self.inner.data.get::<RequestExtensions>() {
+        let data = self.inner.data();
+        if let Some(ext) = data.get::<RequestExtensions>() {
             return Some(&ext.0);
         }
-        Some(scope(self.inner.data).map_or(&EMPTY_EXTENSIONS, |s| &s.extensions))
+        Some(
+            scope(data)
+                .and_then(|s| s.extensions.as_deref())
+                .unwrap_or(&EMPTY_EXTENSIONS),
+        )
     }
 
     /// The field being resolved.
     #[inline]
-    pub fn field(&self) -> &'a FieldDef {
-        self.inner.field_def
+    pub const fn field(&self) -> &'a FieldDef {
+        self.inner.field_def()
     }
 
     /// The object type the field belongs to.
     #[inline]
-    pub fn parent_type(&self) -> &'a ObjectType {
-        self.inner.parent_type
+    pub const fn parent_type(&self) -> &'a ObjectType {
+        self.inner.parent_type()
     }
 
     /// The executable schema.
     #[inline]
-    pub fn schema(&self) -> &'a Schema {
-        self.inner.schema
+    pub const fn schema(&self) -> &'a Schema {
+        self.inner.schema()
     }
 
     /// The response path of this field.
     #[inline]
     pub fn path(&self) -> &'a [PathSegment] {
-        self.inner.path
+        self.inner.path()
     }
 
     /// Report an additional error below this field (e.g. for one item of a
@@ -383,21 +783,39 @@ impl<'a> Ctx<'a> {
 
     /// The underlying `artemis-core` context.
     #[inline]
-    pub const fn resolve_context(&self) -> &ResolveContext<'a> {
-        &self.inner
+    pub fn resolve_context(&self) -> ResolveContext<'_> {
+        match &self.inner {
+            CtxInner::Borrowed(c) => ResolveContext {
+                schema: c.schema,
+                parent: c.parent,
+                parent_type: c.parent_type,
+                field_def: c.field_def,
+                field_node: c.field_node,
+                field_nodes: c.field_nodes,
+                arguments: c.arguments,
+                variables: c.variables,
+                path: c.path,
+                data: c.data,
+                local_context: c.local_context,
+                operation: c.operation,
+                fragments: c.fragments,
+                errors: c.errors,
+            },
+            CtxInner::Owned(c) => c.as_resolve_context(),
+        }
     }
 
     /// Cooperative cancellation and deadline handle for this request, if a
     /// timeout or deadline is active.
     #[inline]
     pub fn cancellation(&self) -> Option<&'a Cancellation> {
-        self.inner.cancellation()
+        self.inner.data().get::<Cancellation>()
     }
 
     /// Absolute deadline for this request, if a timeout is configured.
     #[inline]
     pub fn deadline(&self) -> Option<Instant> {
-        self.inner.deadline()
+        self.cancellation().and_then(Cancellation::deadline)
     }
 
     /// Remaining time until this request's deadline (`Some(Duration::ZERO)`
@@ -407,14 +825,14 @@ impl<'a> Ctx<'a> {
     /// downstream services abort work on the same budget.
     #[inline]
     pub fn remaining_timeout(&self) -> Option<Duration> {
-        self.inner.remaining_timeout()
+        self.cancellation().and_then(Cancellation::remaining)
     }
 
     /// Return `true` if this request has been cancelled or its deadline has
     /// elapsed.
     #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.inner.is_cancelled()
+        self.cancellation().is_some_and(Cancellation::is_cancelled)
     }
 }
 
@@ -438,16 +856,17 @@ impl<'a> EntityCtx<'a> {
         self.inner.type_name
     }
 
-    /// An injected value of type `T` (request data, then application data).
+    /// An injected value of type `T` (request data, then application data),
+    /// failing with an internal error when absent.
     #[inline]
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        lookup::<T>(self.inner.data, &self.shared.app)
+    pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.data_opt::<T>().ok_or_else(missing_data::<T>)
     }
 
-    /// Like [`EntityCtx::data`], failing with an internal error when absent.
+    /// Like [`EntityCtx::data`], returning `None` when absent.
     #[inline]
-    pub fn try_data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.data::<T>().ok_or_else(missing_data::<T>)
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        lookup::<T>(self.inner.data, &self.shared.app)
     }
 
     /// An injected value as a shared `Arc<T>`.
@@ -456,22 +875,45 @@ impl<'a> EntityCtx<'a> {
         lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
     }
 
+    /// A subtree-scoped local context value of type `T`, failing with an
+    /// internal error when absent.
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
+        self.local_opt::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// Like [`EntityCtx::local`], returning `None` when absent.
+    #[inline]
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.inner.local::<T>()
+    }
+
+    /// A subtree-scoped local context value as a shared `Arc<T>`.
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.inner.local_arc::<T>().ok_or_else(missing_local::<T>)
+    }
+
+    /// The full subtree-scoped [`LocalContext`] inherited by `_entities`.
+    #[inline]
+    pub const fn local_context(&self) -> &'a LocalContext {
+        self.inner.local_context
+    }
+
     /// This request's dataloader for `L`.
     #[inline]
-    pub fn loader<K, L>(&self) -> Result<DataLoader<K, L>, Error>
+    pub fn loader<L>(&self) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         loader_of(self.inner.data, self.shared)
     }
 
     /// This request's dataloader registered under `name`.
     #[inline]
-    pub fn loader_named<K, L>(&self, name: &str) -> Result<DataLoader<K, L>, Error>
+    pub fn loader_named<L>(&self, name: &str) -> Result<DataLoader<L>, Error>
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
+        L: BatchLoader + 'static,
     {
         named_loader_of(self.inner.data, self.shared, name)
     }

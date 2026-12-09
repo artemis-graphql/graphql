@@ -155,7 +155,7 @@ async fn apq_full_exchange_skips_parse_and_validate_on_hit() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_builder()
         .automatic_persisted_queries(ApqConfig::default())
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .expect("valid server");
 
@@ -245,7 +245,7 @@ async fn apq_hash_mismatch_and_bad_version_are_rejected_and_not_registered() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_builder()
         .automatic_persisted_queries(ApqConfig::default())
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .unwrap();
 
@@ -307,7 +307,7 @@ async fn apq_registers_only_after_validation_and_depth_guards_succeed() {
         .automatic_persisted_queries(ApqConfig::default())
         .instrumentation(MaxDepthInstrumentation::new(4))
         .instrumentation(MaxComplexityInstrumentation::new(20))
-        .instrumentation_arc(auth_guard)
+        .instrumentation(auth_guard)
         .build()
         .unwrap();
 
@@ -541,7 +541,7 @@ async fn apq_shared_cache_shares_bounds_with_document_cache() {
         DocumentCacheConfig::new().max_entries(16),
     ));
     let server = base_builder()
-        .document_cache_arc(Arc::clone(&shared))
+        .shared_document_cache(Arc::clone(&shared))
         .automatic_persisted_queries(ApqConfig::new().with_shared_cache(Arc::clone(&shared)))
         .build()
         .unwrap();
@@ -628,7 +628,7 @@ async fn trusted_store_allow_list_mode_security_and_anti_probing() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_builder()
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .unwrap();
 
@@ -754,7 +754,7 @@ async fn permissive_trusted_store_never_evicted_by_apq_or_freeform_floods() {
         .document_cache(Some(DocumentCacheConfig::new().max_entries(4)))
         .trusted_operations(TrustedOperationsConfig::permissive(manifest))
         .automatic_persisted_queries(ApqConfig::new().max_entries(4))
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .unwrap();
 
@@ -859,7 +859,7 @@ async fn custom_operation_store_trait_supports_source_and_validated() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_builder()
         .trusted_operations(TrustedOperationsConfig::allow_list_store(store))
-        .instrumentation_arc(counter.clone())
+        .instrumentation(counter.clone())
         .build()
         .unwrap();
 
@@ -894,7 +894,7 @@ async fn per_request_validation_and_max_depth_still_reject_on_apq_and_trusted_hi
     let guard_apq = Arc::new(RequireAdminForIntrospection::default());
     let apq_server = base_builder()
         .automatic_persisted_queries(ApqConfig::default())
-        .instrumentation_arc(guard_apq.clone())
+        .instrumentation(guard_apq.clone())
         .build()
         .unwrap();
 
@@ -924,7 +924,7 @@ async fn per_request_validation_and_max_depth_still_reject_on_apq_and_trusted_hi
     let trusted_server = base_builder()
         .max_depth(Some(3))
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
-        .instrumentation_arc(guard_trusted.clone())
+        .instrumentation(guard_trusted.clone())
         .build()
         .unwrap();
 

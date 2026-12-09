@@ -16,7 +16,8 @@ use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderRegistry};
 #[derive(Clone, Copy, Default)]
 struct IdentityLoader;
 
-impl BatchLoader<u64> for IdentityLoader {
+impl BatchLoader for IdentityLoader {
+    type Key = u64;
     type Value = u64;
     type Error = ();
 
@@ -32,7 +33,8 @@ impl BatchLoader<u64> for IdentityLoader {
 #[derive(Clone, Copy, Default)]
 struct ModLoader(u64);
 
-impl BatchLoader<u64> for ModLoader {
+impl BatchLoader for ModLoader {
+    type Key = u64;
     type Value = u64;
     type Error = ();
 
@@ -96,20 +98,20 @@ async fn run_concurrent_nested_levels(
             let reg = Arc::clone(&registry);
             handles.push(tokio::spawn(async move {
                 let author_id = reg
-                    .get_named::<u64, ModLoader>("posts")
+                    .get_named::<ModLoader>("posts")
                     .unwrap()
                     .load(post_id)
                     .await
                     .unwrap()
                     .unwrap();
                 let org_id = reg
-                    .get_named::<u64, ModLoader>("authors")
+                    .get_named::<ModLoader>("authors")
                     .unwrap()
                     .load(author_id)
                     .await
                     .unwrap()
                     .unwrap();
-                reg.get_named::<u64, IdentityLoader>("orgs")
+                reg.get_named::<IdentityLoader>("orgs")
                     .unwrap()
                     .load(org_id)
                     .await

@@ -18,13 +18,14 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, EventStream, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    ServerBuilder, Value, codes, enum_value, input_field, input_field_or_else, input_field_ref,
-    input_object, unknown_enum_value,
+    AsFieldValue, AsyncResolver, AsyncStreamResolver, Ctx, Error, FromValue, IntoEvent, IntoValue,
+    ObjectField, OrderedMap, Registration, ServerBuilder, StreamItem, TakeFieldValue, TypedObject,
+    Value, codes, enum_value, input_field, input_field_or_else, input_object, stream::Stream,
+    unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -74,6 +75,18 @@ impl FromValue for Kind {
 impl IntoValue for Kind {
     fn into_value(self) -> Value {
         Value::Enum(self.graphql_name().to_owned())
+    }
+}
+
+impl AsFieldValue for Kind {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Enum(self.graphql_name())
+    }
+}
+
+impl TakeFieldValue for Kind {
+    fn take_field_value(&mut self) -> Value {
+        (*self).into_value()
     }
 }
 
@@ -204,20 +217,73 @@ pub struct EchoOutput {
     pub nested: Option<Box<EchoOutput>>,
 }
 
+impl TypedObject for EchoOutput {
+    fn type_name(&self) -> &'static str {
+        "Echo"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "count" => Some(AsFieldValue::as_field_value(&self.count)),
+            "ratio" => Some(AsFieldValue::as_field_value(&self.ratio)),
+            "tags" => Some(AsFieldValue::as_field_value(&self.tags)),
+            "kind" => Some(AsFieldValue::as_field_value(&self.kind)),
+            "nested" => Some(AsFieldValue::as_field_value(&self.nested)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "count" => Some(TakeFieldValue::take_field_value(&mut self.count)),
+            "ratio" => Some(TakeFieldValue::take_field_value(&mut self.ratio)),
+            "tags" => Some(TakeFieldValue::take_field_value(&mut self.tags)),
+            "kind" => Some(TakeFieldValue::take_field_value(&mut self.kind)),
+            "nested" => Some(TakeFieldValue::take_field_value(&mut self.nested)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(5);
+        map.insert(String::from("count"), AsFieldValue::as_field_value(&self.count).into_value());
+        map.insert(String::from("ratio"), AsFieldValue::as_field_value(&self.ratio).into_value());
+        map.insert(String::from("tags"), AsFieldValue::as_field_value(&self.tags).into_value());
+        map.insert(String::from("kind"), AsFieldValue::as_field_value(&self.kind).into_value());
+        map.insert(String::from("nested"), AsFieldValue::as_field_value(&self.nested).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for EchoOutput {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("count", self.count.into_value()),
-            ("ratio", self.ratio.into_value()),
-            ("tags", self.tags.into_value()),
-            ("kind", self.kind.into_value()),
-            ("nested", self.nested.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for EchoOutput {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for EchoOutput {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Echo")?;
         Ok(Self {
             count: input_field(object, "Echo", "count")?,
@@ -252,62 +318,68 @@ pub struct Person {
     pub greeting: String,
 }
 
+impl TypedObject for Person {
+    fn type_name(&self) -> &'static str {
+        "Person"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "greeting" => Some(AsFieldValue::as_field_value(&self.greeting)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "greeting" => Some(TakeFieldValue::take_field_value(&mut self.greeting)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(3);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map.insert(String::from("greeting"), AsFieldValue::as_field_value(&self.greeting).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Person {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("name", self.name.into_value()),
-            ("greeting", self.greeting.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Person {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Person {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(PersonRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Person`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct PersonRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl<'a> PersonRef<'a> {
-    /// Read the field `id`.
-    pub fn id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Person", "id")
-    }
-
-    /// Read the field `name`.
-    pub fn name(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Person", "name")
-    }
-
-    /// Read the field `greeting`.
-    pub fn greeting(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Person", "greeting")
-    }
-}
-
-impl<'a> FromValueRef<'a> for PersonRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Person")? })
-    }
-}
-
-impl<'a> From<PersonRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: PersonRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<PersonRef<'_>> for Person {
-    type Error = Error;
-
-    fn try_from(value: PersonRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Person")?;
         Ok(Self {
             id: input_field(object, "Person", "id")?,
             name: input_field(object, "Person", "name")?,
@@ -325,14 +397,64 @@ pub struct Robot {
     pub model: String,
 }
 
+impl TypedObject for Robot {
+    fn type_name(&self) -> &'static str {
+        "Robot"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "model" => Some(AsFieldValue::as_field_value(&self.model)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "model" => Some(TakeFieldValue::take_field_value(&mut self.model)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("model"), AsFieldValue::as_field_value(&self.model).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Robot {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value()), ("model", self.model.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Robot {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Robot {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Robot")?;
         Ok(Self {
             id: input_field(object, "Robot", "id")?,
@@ -352,18 +474,67 @@ pub struct Tree {
     pub parent: Option<Box<Tree>>,
 }
 
+impl TypedObject for Tree {
+    fn type_name(&self) -> &'static str {
+        "Tree"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "depth" => Some(AsFieldValue::as_field_value(&self.depth)),
+            "children" => Some(AsFieldValue::as_field_value(&self.children)),
+            "parent" => Some(AsFieldValue::as_field_value(&self.parent)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "depth" => Some(TakeFieldValue::take_field_value(&mut self.depth)),
+            "children" => Some(TakeFieldValue::take_field_value(&mut self.children)),
+            "parent" => Some(TakeFieldValue::take_field_value(&mut self.parent)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(3);
+        map.insert(String::from("depth"), AsFieldValue::as_field_value(&self.depth).into_value());
+        map.insert(String::from("children"), AsFieldValue::as_field_value(&self.children).into_value());
+        map.insert(String::from("parent"), AsFieldValue::as_field_value(&self.parent).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Tree {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("depth", self.depth.into_value()),
-            ("children", self.children.into_value()),
-            ("parent", self.parent.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Tree {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Tree {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Tree")?;
         Ok(Self {
             depth: input_field(object, "Tree", "depth")?,
@@ -421,10 +592,20 @@ impl IntoValue for Named {
     }
 }
 
+impl AsFieldValue for Named {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for Named {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Named")?;
-        match object.get("__typename").and_then(Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "Named")?.get("__typename").and_then(Value::as_str)
+        };
+        match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             other => Err(unknown_abstract_type("Named", other)),
         }
@@ -473,10 +654,20 @@ impl IntoValue for Node {
     }
 }
 
+impl AsFieldValue for Node {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for Node {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Node")?;
-        match object.get("__typename").and_then(Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "Node")?.get("__typename").and_then(Value::as_str)
+        };
+        match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
             other => Err(unknown_abstract_type("Node", other)),
@@ -526,10 +717,20 @@ impl IntoValue for SearchResult {
     }
 }
 
+impl AsFieldValue for SearchResult {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for SearchResult {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "SearchResult")?;
-        match object.get("__typename").and_then(Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "SearchResult")?.get("__typename").and_then(Value::as_str)
+        };
+        match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
             other => Err(unknown_abstract_type("SearchResult", other)),
@@ -772,9 +973,6 @@ impl SubscriptionGreetingsArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
-
 /// Resolvers of `Mutation`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait MutationResolvers {
     /// Resolves `Mutation.rename: Person`.
@@ -784,7 +982,7 @@ pub trait MutationResolvers {
 /// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait PersonResolvers {
     /// Resolves `Person.friend: Person`.
-    fn friend(&self, ctx: &Ctx<'_>, parent: PersonRef<'_>) -> Result<Option<Person>, Error>;
+    fn friend(&self, ctx: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error>;
 
     /// An async list with a parent and arguments, nullable items.
     ///
@@ -792,9 +990,9 @@ pub trait PersonResolvers {
     fn posts(
         &self,
         ctx: &Ctx<'_>,
-        parent: PersonRef<'_>,
+        parent: &Person,
         args: PersonPostsArgs,
-    ) -> ResolverFuture<EventStream<Option<String>>>;
+    ) -> impl Future<Output = Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<Self>, Error>> + Send;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -803,7 +1001,7 @@ pub trait QueryResolvers {
     fn search(&self, ctx: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error>;
 
     /// Resolves `Query.nodes: [Node!]!`.
-    fn nodes(&self, ctx: &Ctx<'_>) -> ResolverFuture<Vec<Node>>;
+    fn nodes(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Vec<Node>, Error>> + Send;
 
     /// Resolves `Query.named: Named`.
     fn named(&self, ctx: &Ctx<'_>) -> Result<Option<Named>, Error>;
@@ -832,12 +1030,19 @@ pub trait QueryResolvers {
     /// An async list (`Config::list_stream`): a sync method returning the stream of its items.
     ///
     /// Resolves `Query.numbers: [Int!]!` as an async list: returns the stream of its items (`Int!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
-    fn numbers(&self, ctx: &Ctx<'_>, args: QueryNumbersArgs) -> Result<EventStream<i32>, Error>;
+    fn numbers(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryNumbersArgs,
+    ) -> Result<impl Stream<Item: StreamItem<i32>> + Send + use<Self>, Error>;
 
     /// An async list set up by an async method, without arguments.
     ///
     /// Resolves `Query.people: [Person!]!` as an async list: returns the stream of its items (`Person!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
-    fn people(&self, ctx: &Ctx<'_>) -> ResolverFuture<EventStream<Person>>;
+    fn people(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> impl Future<Output = Result<impl Stream<Item: StreamItem<Person>> + Send + use<Self>, Error>> + Send;
 }
 
 /// Resolvers of `Subscription`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -847,7 +1052,7 @@ pub trait SubscriptionResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionPersonArgs,
-    ) -> Result<EventStream<Option<Person>>, Error>;
+    ) -> Result<impl Stream<Item: StreamItem<Option<Person>>> + Send + use<Self>, Error>;
 
     /// Configured with a per-event step: the stream carries `Person` events, each mapped to a greeting.
     ///
@@ -856,7 +1061,7 @@ pub trait SubscriptionResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionGreetingsArgs,
-    ) -> Result<EventStream<Person>, Error>;
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<Self>, Error>;
 
     /// Maps one event of [`greetings`](Self::greetings) to the value of `greetings`, with the field's arguments and this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).
     fn greetings_event(
@@ -869,10 +1074,17 @@ pub trait SubscriptionResolvers {
     /// An async per-event step without arguments.
     ///
     /// Subscribes to `Subscription.names: String!`: returns the stream of its source events (`Person`), each mapped to the field's value by [`names_event`](Self::names_event) and executed against the subscription's selection set (an `Err` item ends the subscription with that error).
-    fn names(&self, ctx: &Ctx<'_>) -> Result<EventStream<Person>, Error>;
+    fn names(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<Self>, Error>;
 
     /// Maps one event of [`names`](Self::names) to the value of `names`, with this event's dataloaders (an `Err` is a field error of this event's response; the subscription goes on).
-    fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String>;
+    fn names_event(
+        &self,
+        ctx: &Ctx<'_>,
+        event: Person,
+    ) -> impl Future<Output = Result<String, Error>> + Send;
 }
 
 /// Every resolver trait of the schema: [`register`] takes one value implementing all of them. A missing trait implementation is a compile error at the `register` call naming the trait.
@@ -1015,13 +1227,21 @@ where
     builder
         .resolver("Person", "friend", {
             let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.friend(&ctx, PersonRef::from_value_ref(ctx.parent())?)
+            move |ctx| resolvers.friend(&ctx, ctx.parent::<Person>()?)
         })
-        .list_stream_async("Person", "posts", move |ctx| {
-            let args = PersonPostsArgs::from_ctx(&ctx);
-            let call = PersonRef::from_value_ref(ctx.parent())
-                .and_then(|parent| Ok(resolvers.posts(&ctx, parent, args?)));
-            async move { call?.await }
+        .list_stream_impl("Person", "posts", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                async fn resolve(
+                    &self,
+                    ctx: &Ctx<'_>,
+                ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
+                    let parent = ctx.parent::<Person>()?;
+                    let args = PersonPostsArgs::from_ctx(ctx)?;
+                    self.0.posts(ctx, parent, args).await
+                }
+            }
+            __Handler(resolvers)
         })
 }
 
@@ -1035,9 +1255,15 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
         })
-        .resolver_async("Query", "nodes", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.nodes(&ctx)
+        .resolver_impl("Query", "nodes", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+                type Output = Vec<Node>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
+                    self.0.nodes(ctx).await
+                }
+            }
+            __Handler(Arc::clone(&resolvers))
         })
         .resolver("Query", "named", {
             let resolvers = Arc::clone(&resolvers);
@@ -1071,11 +1297,22 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
         })
-        .list_stream("Query", "numbers", {
+        .resolver("Query", "numbers", {
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
         })
-        .list_stream_async("Query", "people", move |ctx| resolvers.people(&ctx))
+        .list_stream_impl("Query", "people", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                async fn resolve(
+                    &self,
+                    ctx: &Ctx<'_>,
+                ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
+                    self.0.people(ctx).await
+                }
+            }
+            __Handler(resolvers)
+        })
 }
 
 /// Register the resolvers of [`SubscriptionResolvers`] with `builder`.
@@ -1095,7 +1332,7 @@ where
         .subscription_event("greetings", {
             let resolvers = Arc::clone(&resolvers);
             move |ctx| {
-                let event = <Person as FromValue>::from_value(ctx.parent())?;
+                let event = <Person as FromValue>::from_value(ctx.parent_value())?;
                 let args = SubscriptionGreetingsArgs::from_ctx(&ctx)?;
                 resolvers.greetings_event(&ctx, event, args)
             }
@@ -1104,10 +1341,16 @@ where
             let resolvers = Arc::clone(&resolvers);
             move |ctx| resolvers.names(&ctx)
         })
-        .subscription_event_async("names", move |ctx| {
-            let event = <Person as FromValue>::from_value(ctx.parent());
-            let call = event.map(|event| resolvers.names_event(&ctx, event));
-            async move { call?.await }
+        .subscription_event_impl("names", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+                type Output = String;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
+                    let event = <Person as FromValue>::from_value(ctx.parent_value())?;
+                    self.0.names_event(ctx, event).await
+                }
+            }
+            __Handler(resolvers)
         })
 }
 

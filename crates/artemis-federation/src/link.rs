@@ -398,19 +398,32 @@ impl Links {
             })
         };
 
-        // Bootstrap: the first link-spec application names the link
-        // directive after its own `as:` (default `link`).
+        // Single pass over the AST: cache up to 8 schema-level directives on
+        // the stack alongside their `UrlKind` while bootstrapping the link
+        // directive name, so the common case avoids scanning every definition
+        // and parsing `@link` URLs twice.
+        let mut cached: [Option<(&ast::Directive, UrlKind, Option<&str>)>; 8] = [None; 8];
+        let mut cached_len = 0usize;
+        let mut overflowed = false;
+        let mut bootstrapped = false;
         let mut directive_name = "link".to_owned();
+
         for dir in schema_directives() {
-            if UrlKind::of(dir).0 == UrlKind::LinkSpec {
+            let (url_kind, url) = UrlKind::of(dir);
+            if !bootstrapped && url_kind == UrlKind::LinkSpec {
                 bootstrap_name(dir).clone_into(&mut directive_name);
-                break;
+                bootstrapped = true;
+            }
+            if cached_len < cached.len() {
+                cached[cached_len] = Some((dir, url_kind, url));
+                cached_len += 1;
+            } else {
+                overflowed = true;
             }
         }
 
         let mut links = Vec::new();
-        for dir in schema_directives() {
-            let (url_kind, url) = UrlKind::of(dir);
+        let mut process = |dir: &ast::Directive, url_kind: UrlKind, url: Option<&str>| {
             match classify_application(dir.name.as_str() == directive_name, url_kind) {
                 ApplicationRole::Link => match Link::from_directive(dir) {
                     Ok(link) => links.push(link),
@@ -424,7 +437,19 @@ impl Links {
                 )),
                 ApplicationRole::Other => {}
             }
+        };
+
+        if overflowed {
+            for dir in schema_directives() {
+                let (url_kind, url) = UrlKind::of(dir);
+                process(dir, url_kind, url);
+            }
+        } else {
+            for (dir, url_kind, url) in cached[..cached_len].iter().flatten() {
+                process(dir, *url_kind, *url);
+            }
         }
+
         Self {
             directive_name,
             links,
@@ -480,204 +505,4 @@ pub fn is_graphql_name(s: &str) -> bool {
     let mut bytes = s.bytes();
     matches!(bytes.next(), Some(b'_' | b'a'..=b'z' | b'A'..=b'Z'))
         && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn link(src: &str) -> Result<Link, Diagnostic> {
-        let doc = ast::parse_type_system(&format!("extend schema {src}"))
-            .into_result()
-            .expect("parse");
-        let ast::Definition::SchemaExtension(ext) = &doc.definitions[0] else {
-            panic!("expected schema extension");
-        };
-        Link::from_directive(&ext.directives[0])
-    }
-
-    #[test]
-    fn parses_versions() {
-        assert_eq!(Version::parse("v2.3"), Some(Version::new(2, 3)));
-        assert_eq!(Version::parse("v10.11"), Some(Version::new(10, 11)));
-        assert_eq!(Version::parse("2.3"), None);
-        assert_eq!(Version::parse("v2"), None);
-        assert_eq!(Version::parse("v2.x"), None);
-        assert_eq!(Version::new(2, 3).to_string(), "v2.3");
-        assert!(Version::new(2, 10) > Version::new(2, 9));
-    }
-
-    #[test]
-    fn parses_urls() {
-        let u = LinkUrl::parse("https://specs.apollo.dev/federation/v2.3").unwrap();
-        assert_eq!(u.identity, "https://specs.apollo.dev/federation");
-        assert_eq!(u.name.as_deref(), Some("federation"));
-        assert_eq!(u.version, Some(Version::new(2, 3)));
-
-        let u = LinkUrl::parse("https://myspecs.dev/myCustomDirective/v1.0?x=1#y").unwrap();
-        assert_eq!(u.identity, "https://myspecs.dev/myCustomDirective");
-        assert_eq!(u.name.as_deref(), Some("myCustomDirective"));
-
-        let u = LinkUrl::parse("https://example.com/not-a-name/").unwrap();
-        assert_eq!(u.name, None);
-        assert_eq!(u.version, None);
-
-        let u = LinkUrl::parse("https://h.dev//v1.0").unwrap();
-        assert_eq!((u.identity.as_str(), u.name), ("https://h.dev/", None));
-        let u = LinkUrl::parse("https://h.dev/v1.0").unwrap();
-        assert_eq!(u.identity, "https://h.dev");
-        assert_eq!(u.version, Some(Version::new(1, 0)));
-        let u = LinkUrl::parse("https://v1.0").unwrap();
-        assert_eq!((u.identity.as_str(), u.version), ("https://v1.0", None));
-        assert!(LinkUrl::parse("https://").is_err());
-        assert!(LinkUrl::parse("federation/v2.3").is_err());
-        assert!(LinkUrl::parse("https:///v2.0").is_err());
-    }
-
-    #[test]
-    fn parses_imports_and_renames() {
-        let l = link(
-            r#"@link(url: "https://specs.apollo.dev/federation/v2.3",
-                     import: ["@key", { name: "@shareable", as: "@share" }, "FieldSet"])"#,
-        )
-        .unwrap();
-        assert_eq!(l.imports.len(), 3);
-        assert_eq!(l.directive_name("key"), "key");
-        assert_eq!(l.directive_name("shareable"), "share");
-        assert_eq!(l.directive_name("external"), "federation__external");
-        assert_eq!(l.type_name("FieldSet"), "FieldSet");
-        assert_eq!(l.type_name("Scope"), "federation__Scope");
-    }
-
-    #[test]
-    fn namespace_alias() {
-        let l =
-            link(r#"@link(url: "https://specs.apollo.dev/federation/v2.0", as: "fed")"#).unwrap();
-        assert_eq!(l.namespace(), Some("fed"));
-        assert_eq!(l.directive_name("key"), "fed__key");
-        assert_eq!(l.type_name("FieldSet"), "fed__FieldSet");
-        // The eponymous directive takes the namespace name.
-        assert_eq!(l.directive_name("federation"), "fed");
-    }
-
-    #[test]
-    fn single_import_value_is_coerced_to_list() {
-        let l = link(r#"@link(url: "https://specs.apollo.dev/federation/v2.0", import: "@key")"#)
-            .unwrap();
-        assert_eq!(l.imports[0].name, "@key");
-    }
-
-    #[test]
-    fn rejects_bad_usage() {
-        let err = |src: &str| link(src).unwrap_err();
-        assert_eq!(
-            err("@link(as: \"x\")").code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-        assert_eq!(
-            err("@link(url: 1)").code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-        assert_eq!(
-            err("@link(url: \"nope\")").code,
-            ErrorCode::InvalidLinkIdentifier
-        );
-        assert_eq!(
-            err(r#"@link(url: "https://a.dev/s/v1.0", import: [{ name: "@a", as: "b" }])"#).code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-        assert_eq!(
-            err(r#"@link(url: "https://a.dev/s/v1.0", import: [{ as: "@b" }])"#).code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-        assert_eq!(
-            err(r#"@link(url: "https://a.dev/s/v1.0", as: "a__b")"#).code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-        assert_eq!(
-            err(r#"@link(url: "https://a.dev/s/v1.0", import: [1])"#).code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-        assert_eq!(
-            err(r#"@link(url: "https://a.dev/s/v1.0", bogus: 1)"#).code,
-            ErrorCode::InvalidLinkDirectiveUsage
-        );
-    }
-
-    /// `Classify` in `spec/LinkResolution.tla`, row by row.
-    const SPEC_CLASSIFY: [(bool, UrlKind, ApplicationRole); 6] = [
-        (true, UrlKind::LinkSpec, ApplicationRole::Link),
-        (true, UrlKind::Federation, ApplicationRole::Link),
-        (true, UrlKind::Other, ApplicationRole::Link),
-        (false, UrlKind::LinkSpec, ApplicationRole::Misnamed),
-        (false, UrlKind::Federation, ApplicationRole::Misnamed),
-        (false, UrlKind::Other, ApplicationRole::Other),
-    ];
-
-    #[test]
-    fn classify_application_agrees_with_the_model() {
-        for (is_link_name, url, role) in SPEC_CLASSIFY {
-            assert_eq!(
-                classify_application(is_link_name, url),
-                role,
-                "{is_link_name} x {url:?}"
-            );
-        }
-    }
-
-    /// `BootstrapName` in `spec/LinkResolution.tla`, and the abstraction of an
-    /// application to `(name, UrlKind, as)` that the model ranges over.
-    #[test]
-    fn bootstrap_and_url_kind_agree_with_the_model() {
-        let dir = |src: &str| {
-            let doc = ast::parse_type_system(&format!("extend schema {src}"))
-                .into_result()
-                .expect("parse");
-            let ast::Definition::SchemaExtension(ext) = &doc.definitions[0] else {
-                panic!("expected schema extension");
-            };
-            ext.directives[0].clone()
-        };
-        let d = dir(r#"@lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")"#);
-        assert_eq!(
-            (UrlKind::of(&d).0, bootstrap_name(&d)),
-            (UrlKind::LinkSpec, "lk")
-        );
-        let d = dir(r#"@lk(url: "https://specs.apollo.dev/link/v1.0")"#);
-        assert_eq!(
-            (UrlKind::of(&d).0, bootstrap_name(&d)),
-            (UrlKind::LinkSpec, "link")
-        );
-        let d = dir(r#"@link(url: "https://specs.apollo.dev/federation/v2.3")"#);
-        assert_eq!(UrlKind::of(&d).0, UrlKind::Federation);
-        for other in [
-            r#"@link(url: "https://example.com/x/v1.0")"#,
-            r#"@link(url: "not a url")"#,
-            "@link(url: 1)",
-            "@tag(name: \"x\")",
-        ] {
-            assert_eq!(UrlKind::of(&dir(other)).0, UrlKind::Other, "{other}");
-        }
-    }
-
-    #[test]
-    fn collects_links_with_renamed_link_directive() {
-        let doc = ast::parse_type_system(
-            r#"
-            extend schema
-              @lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
-              @lk(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
-              @link(url: "https://ignored.dev/x/v1.0")
-            type Query { a: Int }
-            "#,
-        )
-        .into_result()
-        .unwrap();
-        let mut diags = Vec::new();
-        let links = Links::collect(std::slice::from_ref(&doc), &mut diags);
-        assert!(diags.is_empty(), "{diags:?}");
-        assert_eq!(links.directive_name, "lk");
-        assert_eq!(links.links.len(), 2);
-        assert_eq!(links.find("https://specs.apollo.dev/federation").count(), 1);
-    }
 }

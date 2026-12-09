@@ -36,7 +36,7 @@ pub fn server() -> Server {
             let name: String = ctx.arg("name")?;
             Ok(format!("Hello, {name}!"))
         })
-        .query("me", |ctx| Ok(ctx.data::<User>().map(|u| u.0.clone())))
+        .query("me", |ctx| Ok(ctx.data_opt::<User>().map(|u| u.0.clone())))
         .query("fail", |_| {
             Err::<String, _>(Error::new("boom").with_code("BOOM"))
         })

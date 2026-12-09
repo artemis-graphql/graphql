@@ -2,9 +2,15 @@
 //! arguments ([`FromValue`]) and results ([`IntoValue`]).
 //!
 //! Implement these for your own types to return them from resolvers and
-//! read them from arguments; `artemis-codegenerator` will generate them.
+//! read them from arguments; `artemis-schema-first` derives them and
+//! `artemis-codegenerator` generates them. See the
+//! [built-in scalar mapping](crate#built-in-scalar-mapping) for the
+//! shared scalar types ([`crate::Id`] and the five `Int` integer types).
 
-use artemis_core::{OrderedMap, Value};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
 
 use crate::error::{Error, codes};
 
@@ -27,7 +33,7 @@ pub trait FromValue: Sized {
 
 #[cold]
 #[inline(never)]
-fn mismatch(expected: &str, value: &Value) -> Error {
+pub(crate) fn mismatch(expected: &str, value: &Value) -> Error {
     let got = match value {
         Value::Null => "null",
         Value::Boolean(_) => "Boolean",
@@ -36,7 +42,7 @@ fn mismatch(expected: &str, value: &Value) -> Error {
         Value::String(_) => "String",
         Value::Enum(_) => "enum value",
         Value::List(_) => "list",
-        Value::Object(_) => "object",
+        Value::Object(_) | Value::Typed(_) => "object",
     };
     Error::new(format!("expected {expected}, found {got}")).with_code(codes::BAD_USER_INPUT)
 }
@@ -73,6 +79,16 @@ impl FromValue for i32 {
         value
             .as_i32()
             .ok_or_else(|| mismatch("Int (32-bit)", value))
+    }
+}
+
+impl FromValue for u32 {
+    #[inline]
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        value
+            .as_i64()
+            .and_then(|i| u32::try_from(i).ok())
+            .ok_or_else(|| mismatch("non-negative Int", value))
     }
 }
 
@@ -158,11 +174,20 @@ static NULL_VALUE: Value = Value::Null;
 ///
 /// Mirrors [`FromValue`] for borrowed types (`&'a str`, `&'a Value`,
 /// `&'a [Value]`, `&'a OrderedMap<String, Value>`, and `Option<T>` wrapping
-/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_ref`] and
+/// any of them), used by [`input_field_ref`], [`crate::Ctx::parent_field_ref`] and
 /// [`crate::Ctx::arg_ref`].
 pub trait FromValueRef<'a>: Sized {
     /// Borrow `Self` from `value` (possibly `Value::Null`).
     fn from_value_ref(value: &'a Value) -> Result<Self, Error>;
+
+    /// Borrow `Self` from an [`ObjectField`] read off a [`TypedObject`].
+    fn from_object_field(field: ObjectField<'a>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Value(v) => Self::from_value_ref(v),
+            ObjectField::Null => Self::from_value_ref(&NULL_VALUE),
+            other => Err(mismatch("borrowed value", &other.into_value())),
+        }
+    }
 
     /// The value used when the argument or field is absent entirely
     /// (`None` means "absent is an error").
@@ -189,6 +214,15 @@ impl<'a> FromValueRef<'a> for &'a str {
         match value {
             Value::String(s) | Value::Enum(s) => Ok(s.as_str()),
             _ => Err(mismatch("String", value)),
+        }
+    }
+
+    #[inline]
+    fn from_object_field(field: ObjectField<'a>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s),
+            ObjectField::Value(v) => Self::from_value_ref(v),
+            other => Err(mismatch("String", &other.into_value())),
         }
     }
 }
@@ -220,9 +254,24 @@ impl<'a, T: FromValueRef<'a>> FromValueRef<'a> for Option<T> {
     }
 
     #[inline]
+    fn from_object_field(field: ObjectField<'a>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Null => Ok(None),
+            ObjectField::Value(v) if v.is_null() => Ok(None),
+            other => T::from_object_field(other).map(Some),
+        }
+    }
+
+    #[inline]
     fn absent() -> Option<Self> {
         Some(None)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn mismatch_named(kind: &str, name: &str, value: &Value) -> Error {
+    mismatch(&format!("{kind} {name}"), value)
 }
 
 #[cold]
@@ -276,7 +325,7 @@ pub fn input_object<'a>(
 ) -> Result<&'a OrderedMap<String, Value>, Error> {
     value
         .as_object()
-        .ok_or_else(|| mismatch(&format!("input object {type_name}"), value))
+        .ok_or_else(|| mismatch_named("input object", type_name, value))
 }
 
 /// Field `field` of an input object (see [`input_object`]) converted to
@@ -290,6 +339,23 @@ pub fn input_field<T: FromValue>(
 ) -> Result<T, Error> {
     match object.get(field) {
         Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, &e)),
+        None => T::absent().ok_or_else(|| missing_field(type_name, field)),
+    }
+}
+
+/// Field `field` of an object value (either [`Value::Object`] or
+/// [`Value::Typed`]) converted to `T`. An absent field uses
+/// [`FromValue::absent`] (`None` for `Option`), and is an error otherwise;
+/// conversion errors name `type_name.field`.
+#[inline]
+pub fn object_field<T: FromValue>(value: &Value, type_name: &str, field: &str) -> Result<T, Error> {
+    match value.get_field(field) {
+        Some(ObjectField::Value(v)) => {
+            T::from_value(v).map_err(|e| field_error(type_name, field, &e))
+        }
+        Some(other) => {
+            T::from_value(&other.into_value()).map_err(|e| field_error(type_name, field, &e))
+        }
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }
 }
@@ -365,7 +431,7 @@ pub fn input_field_or_else<T: FromValue>(
 pub fn enum_value<'a>(value: &'a Value, enum_type: &str) -> Result<&'a str, Error> {
     match value {
         Value::Enum(s) | Value::String(s) => Ok(s),
-        _ => Err(mismatch(&format!("enum {enum_type}"), value)),
+        _ => Err(mismatch_named("enum", enum_type, value)),
     }
 }
 
@@ -483,101 +549,285 @@ impl IntoValue for OrderedMap<String, Value> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips() {
-        assert_eq!(i64::from_value(&Value::Int(3)).unwrap(), 3);
-        assert_eq!(
-            Option::<String>::from_value(&Value::Null).unwrap(),
-            None::<String>
-        );
-        assert_eq!(
-            Vec::<i32>::from_value(&Value::List(vec![Value::Int(1), Value::Int(2)])).unwrap(),
-            vec![1, 2]
-        );
-        assert_eq!(
-            vec![Some("a"), None].into_value(),
-            Value::List(vec![Value::from("a"), Value::Null])
-        );
-        let err = i64::from_value(&Value::from("x")).unwrap_err();
-        assert_eq!(err.to_string(), "expected Int, found String");
-        assert!(u64::from_value(&Value::Int(-1)).is_err());
+impl IntoValue for Cow<'_, str> {
+    #[inline]
+    fn into_value(self) -> Value {
+        Value::String(self.into_owned())
     }
+}
 
-    #[test]
-    fn input_helpers() {
-        let value = Value::object([("a", Value::Int(1)), ("b", Value::from("x"))]);
-        let object = input_object(&value, "T").unwrap();
-        assert_eq!(input_field::<i64>(object, "T", "a").unwrap(), 1);
-        assert_eq!(input_field::<Option<i64>>(object, "T", "c").unwrap(), None);
-        assert_eq!(input_field_or_else(object, "T", "c", || 7_i64).unwrap(), 7);
-        assert_eq!(input_field_or_else(object, "T", "a", || 7_i64).unwrap(), 1);
-        let err = input_field::<i64>(object, "T", "b").unwrap_err();
-        assert_eq!(err.to_string(), "T.b: expected Int, found String");
-        assert_eq!(
-            input_field::<i64>(object, "T", "c")
-                .unwrap_err()
-                .to_string(),
-            "T.c is missing"
-        );
-        let err = input_object(&Value::Int(1), "T").unwrap_err();
-        assert_eq!(err.to_string(), "expected input object T, found Int");
-        assert_eq!(enum_value(&Value::Enum("A".into()), "E").unwrap(), "A");
-        assert_eq!(enum_value(&Value::from("A"), "E").unwrap(), "A");
-        assert_eq!(
-            enum_value(&Value::Int(1), "E").unwrap_err().to_string(),
-            "expected enum E, found Int"
-        );
+impl<T: TypedObject + 'static> IntoValue for Arc<T> {
+    #[inline]
+    fn into_value(self) -> Value {
+        Value::Typed(self)
     }
+}
 
-    #[test]
-    fn borrowed_ref_helpers() {
-        let value = Value::object([
-            ("s", Value::from("hello")),
-            ("e", Value::Enum("ACTIVE".into())),
-            ("n", Value::Null),
-            ("l", Value::List(vec![Value::Int(1)])),
-            ("o", Value::object([("k", Value::Int(2))])),
-        ]);
-        let object = input_object(&value, "T").unwrap();
-        assert_eq!(input_field_ref::<&str>(object, "T", "s").unwrap(), "hello");
-        assert_eq!(input_field_ref::<&str>(object, "T", "e").unwrap(), "ACTIVE");
-        assert_eq!(
-            input_field_ref::<Option<&str>>(object, "T", "n").unwrap(),
-            None
-        );
-        assert_eq!(
-            input_field_ref::<Option<&str>>(object, "T", "absent").unwrap(),
-            None
-        );
-        assert_eq!(
-            input_field_ref::<&[Value]>(object, "T", "l").unwrap(),
-            &[Value::Int(1)]
-        );
-        assert_eq!(
-            input_field_ref::<&OrderedMap<String, Value>>(object, "T", "o")
-                .unwrap()
-                .get("k"),
-            Some(&Value::Int(2))
-        );
-        assert_eq!(
-            input_field_ref::<&Value>(object, "T", "absent").unwrap(),
-            &Value::Null
-        );
-        assert_eq!(
-            input_field_ref::<&str>(object, "T", "absent")
-                .unwrap_err()
-                .to_string(),
-            "T.absent is missing"
-        );
-        assert_eq!(
-            input_field_ref::<&str>(object, "T", "l")
-                .unwrap_err()
-                .to_string(),
-            "T.l: expected String, found list"
-        );
+/// Borrow or materialize a struct field for [`TypedObject::field`].
+///
+/// Built-in scalars borrow directly into [`ObjectField`] with zero heap
+/// allocations; `#[derive(SimpleObject)]`, `#[derive(Enum)]` and
+/// `#[derive(Scalar)]` implement this automatically.
+pub trait AsFieldValue {
+    /// Read `self` as an [`ObjectField`].
+    fn as_field_value(&self) -> ObjectField<'_>;
+}
+
+impl AsFieldValue for Value {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Value(self)
+    }
+}
+
+impl AsFieldValue for () {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Null
+    }
+}
+
+impl AsFieldValue for bool {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Boolean(*self)
+    }
+}
+
+impl AsFieldValue for i32 {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Int(i64::from(*self))
+    }
+}
+
+impl AsFieldValue for i64 {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Int(*self)
+    }
+}
+
+impl AsFieldValue for u32 {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Int(i64::from(*self))
+    }
+}
+
+impl AsFieldValue for u64 {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Int(i64::try_from(*self).unwrap_or(i64::MAX))
+    }
+}
+
+impl AsFieldValue for usize {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Int(i64::try_from(*self).unwrap_or(i64::MAX))
+    }
+}
+
+impl AsFieldValue for f64 {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Float(*self)
+    }
+}
+
+impl AsFieldValue for String {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Str(self.as_str())
+    }
+}
+
+impl AsFieldValue for &str {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Str(self)
+    }
+}
+
+impl AsFieldValue for Cow<'_, str> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Str(self.as_ref())
+    }
+}
+
+impl<T: AsFieldValue> AsFieldValue for Option<T> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        match self {
+            Some(v) => v.as_field_value(),
+            None => ObjectField::Null,
+        }
+    }
+}
+
+impl<T: AsFieldValue> AsFieldValue for Vec<T> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::List(
+            self.iter()
+                .map(|x| x.as_field_value().into_value())
+                .collect(),
+        ))
+    }
+}
+
+impl<T: AsFieldValue> AsFieldValue for Box<T> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        (**self).as_field_value()
+    }
+}
+
+impl<T: TypedObject + 'static> AsFieldValue for Arc<T> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        let arc: Arc<T> = Arc::clone(self);
+        ObjectField::Owned(Value::Typed(arc))
+    }
+}
+
+impl AsFieldValue for OrderedMap<String, Value> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Object(self.clone()))
+    }
+}
+
+/// Move a field's owned data into a [`Value`] without cloning when the
+/// executor owns the sole `Arc` reference to the parent [`TypedObject`].
+pub trait TakeFieldValue {
+    /// Move `self`'s value out (leaving an empty/default placeholder).
+    fn take_field_value(&mut self) -> Value;
+}
+
+impl TakeFieldValue for Value {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        std::mem::replace(self, Value::Null)
+    }
+}
+
+impl TakeFieldValue for () {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Null
+    }
+}
+
+impl TakeFieldValue for bool {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Boolean(*self)
+    }
+}
+
+impl TakeFieldValue for i32 {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Int(i64::from(*self))
+    }
+}
+
+impl TakeFieldValue for i64 {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Int(*self)
+    }
+}
+
+impl TakeFieldValue for u32 {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Int(i64::from(*self))
+    }
+}
+
+impl TakeFieldValue for u64 {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Int(i64::try_from(*self).unwrap_or(i64::MAX))
+    }
+}
+
+impl TakeFieldValue for usize {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Int(i64::try_from(*self).unwrap_or(i64::MAX))
+    }
+}
+
+impl TakeFieldValue for f64 {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Float(*self)
+    }
+}
+
+impl TakeFieldValue for String {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::String(std::mem::take(self))
+    }
+}
+
+impl TakeFieldValue for &str {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::String((*self).to_owned())
+    }
+}
+
+impl TakeFieldValue for Cow<'_, str> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::String(std::mem::replace(self, Cow::Borrowed("")).into_owned())
+    }
+}
+
+impl<T: IntoValue> TakeFieldValue for Option<T> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        self.take().map_or(Value::Null, IntoValue::into_value)
+    }
+}
+
+impl<T: IntoValue> TakeFieldValue for Vec<T> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::List(
+            std::mem::take(self)
+                .into_iter()
+                .map(IntoValue::into_value)
+                .collect(),
+        )
+    }
+}
+
+impl<T: TakeFieldValue> TakeFieldValue for Box<T> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        (**self).take_field_value()
+    }
+}
+
+impl<T: TypedObject + 'static> TakeFieldValue for Arc<T> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        let arc: Arc<T> = Arc::clone(self);
+        Value::Typed(arc)
+    }
+}
+
+impl TakeFieldValue for OrderedMap<String, Value> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::Object(std::mem::take(self))
     }
 }

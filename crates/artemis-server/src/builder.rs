@@ -5,50 +5,53 @@ use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::fmt::Write as _;
 use std::future::Future;
-use std::hash::Hash;
 use std::marker::PhantomData;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
-    FnTypeResolver, Instrumentation, InstrumentationPhases, PersistedOperations, RequestData,
-    ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
-    SubscriptionResolver, Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value,
-    is_builtin_scalar, is_introspection_type,
+    FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
+    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, SubscriptionResolver,
+    Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
+    is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
     EntityResolver, FederatedTracingInstrumentation, FederatedTracingOptions, FederationDirective,
-    FederationError, Representation, RepresentationEntityResolver, SubgraphBuilder,
-    SubgraphMetadata, TransformedSubgraph, transform,
+    FederationError, FieldSetSelection, Representation, RepresentationEntityResolver,
+    SubgraphBuilder, SubgraphMetadata, TransformedSubgraph, transform,
 };
 use artemis_parser::{self as ast, OperationType};
 
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
-use crate::entity::{EntityAsyncFn, EntityBatchFn, EntityFn, EntityTryAsyncFn, LoaderEntity};
+use crate::entity::{EntityBatchFn, EntityKey, FieldKey, LoaderEntity};
 use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
+};
+use crate::handler::{
+    EntityOutput, FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
+    IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
 };
 use crate::lifecycle::{
     BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
-use crate::pipeline::{PersistedDecision, TrustedSetting, UserHooks, assemble, decide_persisted};
-use crate::registration::Registration;
-use crate::resolver::{AsyncFn, PropertyResolver, SyncFn, TryAsyncFn};
-use crate::scalar::FnScalar;
-use crate::sdl::{Kind, SchemaIndex, SdlSource, read_path};
-use crate::server::{FederationInfo, INST_STRIPES, Server, ServerInner};
-use crate::subscription::{
-    IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn,
+use crate::local::IntoResolveOutput;
+use crate::pipeline::{
+    PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
 };
-use crate::value::IntoValue;
+use crate::registration::Registration;
+use crate::resolver::PropertyResolver;
+use crate::scalar::FnScalar;
+use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex, SdlSource, read_path};
+use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
+use crate::value::FromValue;
 
 /// Whether the server builds a federation subgraph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,28 +148,38 @@ impl Target {
     }
 }
 
+type FastHashMap<K, V> = HashMap<K, V, FnvBuildHasher>;
+type FastHashSet<K> = HashSet<K, FnvBuildHasher>;
+
 type MakeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn FieldResolver>>;
 type MakeListStream = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn ListStreamResolver>>;
 
 /// How a field registration's resolver is made.
-enum Make {
+pub(crate) enum Make {
     Field(MakeResolver),
+    FieldReady(Arc<dyn FieldResolver>),
     ListStream(MakeListStream),
+    ListStreamReady(Arc<dyn ListStreamResolver>),
 }
 type MakeSubscriber = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
+pub(crate) enum SubscriberMake {
+    Factory(MakeSubscriber),
+    Ready(Arc<dyn SubscriptionResolver>),
+}
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
 /// What a field registration is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FieldKind {
+pub(crate) enum FieldKind {
     /// A field resolver (not allowed on root subscription fields).
     Resolver,
     /// The per-event step of a root subscription field
     /// ([`ServerBuilder::subscription_event`]).
     SubscriptionEvent,
-    /// An async-list resolver ([`ServerBuilder::list_stream`]): on a list
-    /// field that is not a root subscription field.
+    /// An async-list resolver (a field returning a `Stream` or registered with
+    /// [`ServerBuilder::list_stream_impl`]): on a list field that is not a
+    /// root subscription field.
     ListStream,
 }
 
@@ -181,25 +194,57 @@ struct FieldRegistration {
 struct SubscriberRegistration {
     target: Target,
     field: String,
-    make: MakeSubscriber,
+    make: SubscriberMake,
+}
+
+pub(crate) enum EntityMake {
+    Ready(Arc<dyn EntityResolver>),
+    Factory(Box<dyn EntityFactory>),
+}
+
+impl EntityMake {
+    fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Factory(f) => f.loader(),
+        }
+    }
+
+    fn key_field(&self) -> Option<&str> {
+        match self {
+            Self::Ready(_) => None,
+            Self::Factory(f) => f.key_field(),
+        }
+    }
+
+    fn make(self, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
+        match self {
+            Self::Ready(r) => r,
+            Self::Factory(f) => f.make(shared),
+        }
+    }
 }
 
 struct EntityRegistration {
     type_name: String,
-    make: Box<dyn EntityFactory>,
+    make: EntityMake,
 }
 
 /// Creates an entity resolver once the error policy is known, and says
 /// which dataloader it uses (a trait object, so the loader check costs no
 /// field on registrations that use none).
-trait EntityFactory {
+pub(crate) trait EntityFactory {
     /// The dataloader the resolver looks up, and its type.
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)>;
+    /// The named `@key` field extracted by a by-name entity loader, if any.
+    fn key_field(&self) -> Option<&str> {
+        None
+    }
     fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver>;
 }
 
 /// An entity resolver that uses no dataloader.
-struct PlainEntity<F>(F);
+pub(crate) struct PlainEntity<F>(pub(crate) F);
 
 impl<F> EntityFactory for PlainEntity<F>
 where
@@ -215,22 +260,21 @@ where
 }
 
 /// A dataloader-backed entity resolver ([`LoaderEntity`]).
-struct LoaderEntityFactory<K, L, KF> {
-    key: KF,
+struct LoaderEntityFactory<L, K> {
+    key: K,
     name: Option<String>,
-    _types: PhantomData<fn() -> (K, L)>,
+    _types: PhantomData<fn() -> L>,
 }
 
-impl<K, L, KF> EntityFactory for LoaderEntityFactory<K, L, KF>
+impl<L, K> EntityFactory for LoaderEntityFactory<L, K>
 where
-    K: Eq + Hash + Clone + Send + Sync + 'static,
-    L: BatchLoader<K> + 'static,
-    L::Value: IntoValue,
+    L: BatchLoader + 'static,
+    L::Value: IntoResolveOutput,
     L::Error: Into<Error>,
-    KF: Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+    K: EntityKey<L::Key> + 'static,
 {
     fn loader(&self) -> Option<(LoaderLookup<'_>, LoaderType)> {
-        let loader_type = LoaderType::of::<K, L>();
+        let loader_type = LoaderType::of::<L>();
         let lookup = match &self.name {
             None => LoaderLookup::Type(loader_type),
             Some(name) => LoaderLookup::Named(name),
@@ -238,9 +282,13 @@ where
         Some((lookup, loader_type))
     }
 
+    fn key_field(&self) -> Option<&str> {
+        self.key.key_field()
+    }
+
     fn make(self: Box<Self>, shared: &Arc<Shared>) -> Arc<dyn EntityResolver> {
         let Self { key, name, .. } = *self;
-        Arc::new(LoaderEntity::<K, L, _> {
+        Arc::new(LoaderEntity::<L, _> {
             key,
             name,
             shared: Arc::clone(shared),
@@ -273,18 +321,52 @@ enum DocumentCacheSetting {
     Shared(Arc<DocumentCache>),
 }
 
+/// A schema source added to [`ServerBuilder`]: raw SDL text or an already
+/// constructed [`ast::Document`] (for example from `artemis-code-first`).
+enum SchemaInput {
+    Sdl(SdlSource),
+    Ast(ast::Document),
+}
+
 /// Builds a [`Server`]: load SDL, register resolvers and everything else
 /// against type and field names, then [`build`](ServerBuilder::build),
 /// which verifies every registration against the schema and fails with all
 /// problems at once.
 ///
 /// Registration calls are plain, explicit method calls taking type and
-/// field names; `artemis-macros` and `artemis-codegenerator` generate the
-/// same calls.
+/// field names; `artemis-schema-first`, `artemis-code-first`, and
+/// `artemis-codegenerator` generate the same calls.
+///
+/// # Method naming
+///
+/// Registration methods follow one rule across families:
+///
+/// - **Bare name** (`resolver`, `query`, `mutation`, `subscription`,
+///   `subscription_event`, `entity`, `type_resolver`, `scalar`): closure form;
+///   for non-closure registrations (`loader`, `app_data`, `instrumentation`,
+///   `document_cache`, `directive`), the primary owned or config form.
+/// - **`_impl`** (`resolver_impl`, `list_stream_impl`, `subscription_impl`,
+///   `subscription_event_impl`, `entity_impl`, `type_resolver_impl`,
+///   `scalar_impl`): takes a trait implementation instead of a closure.
+/// - **`_arc`** (`app_data_arc`): takes an already `Arc`-wrapped typed data
+///   value (keyed by `TypeId::of::<T>()`, where `T` vs `Arc<T>` cannot be
+///   disambiguated without annotations). Trait-object setters such as
+///   [`instrumentation`](ServerBuilder::instrumentation) accept owned values,
+///   `Arc<T>`, and `Arc<dyn Trait>` directly without a separate `_arc` method.
+/// - **`_factory`** (`loader_factory`, `loader_factory_named`,
+///   `loader_factory_with_context`): takes a per-request factory closure
+///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
+/// - **`_named`** (`sdl_named`, `loader_factory_named`,
+///   `entity_loader_named`, `entity_loader_named_with_key`): registers under a
+///   string name.
+/// - **`_with_*`** (`loader_with_config`, `loader_factory_with_context`,
+///   `entity_loader_with_key`, `entity_loader_named_with_key`): takes an extra
+///   configuration or closure (such as a custom key projection for compound
+///   keys).
 #[derive(Default)]
 #[must_use]
 pub struct ServerBuilder {
-    sources: Vec<SdlSource>,
+    sources: Vec<SchemaInput>,
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
     requirements: ResolverRequirements,
@@ -326,20 +408,28 @@ impl ServerBuilder {
     /// Add an SDL document. Call it several times for multi-file schemas;
     /// all documents are merged (types may be extended across documents).
     pub fn sdl(mut self, sdl: impl Into<String>) -> Self {
-        let name = format!("sdl #{}", self.sources.len() + 1);
-        self.sources.push(SdlSource {
-            name,
+        self.sources.push(SchemaInput::Sdl(SdlSource {
+            name: None,
             text: sdl.into(),
-        });
+        }));
         self
     }
 
     /// Add an SDL document with a name used in diagnostics.
     pub fn sdl_named(mut self, name: impl Into<String>, sdl: impl Into<String>) -> Self {
-        self.sources.push(SdlSource {
-            name: name.into(),
+        self.sources.push(SchemaInput::Sdl(SdlSource {
+            name: Some(name.into()),
             text: sdl.into(),
-        });
+        }));
+        self
+    }
+
+    /// Add an already-constructed type-system [`ast::Document`] (for example
+    /// from `artemis-code-first`). Documents added this way are merged with
+    /// any SDL strings or files in registration order without printing and
+    /// re-parsing.
+    pub fn sdl_ast(mut self, doc: ast::Document) -> Self {
+        self.sources.push(SchemaInput::Ast(doc));
         self
     }
 
@@ -347,20 +437,26 @@ impl ServerBuilder {
     /// under a directory (recursively, in path order). Read errors are
     /// reported by [`ServerBuilder::build`].
     pub fn sdl_file(mut self, path: impl AsRef<Path>) -> Self {
-        read_path(path.as_ref(), &mut self.sources, &mut self.read_errors);
+        let mut loaded = Vec::new();
+        read_path(path.as_ref(), &mut loaded, &mut self.read_errors);
+        self.sources
+            .extend(loaded.into_iter().map(SchemaInput::Sdl));
         self
     }
 
     /// Add several SDL files or directories.
     pub fn sdl_files<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+        let mut loaded = Vec::new();
         for p in paths {
-            read_path(p.as_ref(), &mut self.sources, &mut self.read_errors);
+            read_path(p.as_ref(), &mut loaded, &mut self.read_errors);
         }
+        self.sources
+            .extend(loaded.into_iter().map(SchemaInput::Sdl));
         self
     }
 
     /// Apply a [`Registration`]: a function, a tuple of registrations, or a
-    /// type generated by `artemis-macros`' `#[resolvers]` — everything a
+    /// type generated by `artemis-schema-first`'s `#[resolvers]` — everything a
     /// module defines, in one call.
     ///
     /// ```
@@ -397,22 +493,17 @@ impl ServerBuilder {
     // Field resolvers
     // ------------------------------------------------------------------
 
-    fn push_field(self, target: Target, field: impl Into<String>, make: MakeResolver) -> Self {
-        self.push_field_kind(target, field, FieldKind::Resolver, make)
-    }
-
-    fn push_field_kind(
+    fn push_built_field(
         mut self,
         target: Target,
         field: impl Into<String>,
-        kind: FieldKind,
-        make: MakeResolver,
+        built: marker::BuiltField,
     ) -> Self {
         self.fields.push(FieldRegistration {
             target,
             field: field.into(),
-            kind,
-            make: Make::Field(make),
+            kind: built.kind,
+            make: built.make,
         });
         self
     }
@@ -461,118 +552,20 @@ impl ServerBuilder {
         self
     }
 
-    fn push_list_stream(
-        mut self,
-        target: Target,
-        field: impl Into<String>,
-        make: MakeListStream,
-    ) -> Self {
-        self.fields.push(FieldRegistration {
-            target,
-            field: field.into(),
-            kind: FieldKind::ListStream,
-            make: Make::ListStream(make),
-        });
-        self
-    }
-
-    /// Register an async-list resolver for the list field
-    /// `type_name.field_name`: it returns a stream of the list's items
-    /// instead of the whole list (the graphql-js async iterable).
+    /// Register a resolver for `type_name.field_name`: synchronous, async,
+    /// fallible-setup async (`Result<Fut, Error>`), or (for list fields) a
+    /// [`Stream`](crate::stream::Stream) of items for `@stream` and list
+    /// collection.
     ///
-    /// With an active `@stream` on the field, the first `initialCount`
-    /// items go in the initial result and every later item in its own
-    /// payload as the stream produces it; the stream is dropped as soon as
-    /// the client goes away or the list's place in the response disappears.
-    /// Everywhere else the stream is collected into the list.
-    ///
-    /// Items are values ([`IntoValue`]) or `Result<T, E>` with
-    /// `E: Into<Error>`; an `Err` item ends the list with a field error at
-    /// the list field, mapped and masked by the error policy. The stream is
-    /// `'static`: take what it needs (a dataloader, application data) from
-    /// the [`Ctx`] first. Counts as the field's resolver for
-    /// [`ResolverRequirements`] and duplicate checks.
-    ///
-    /// ```
-    /// use artemis_server::{Server, stream};
-    ///
-    /// let server = Server::builder()
-    ///     .sdl("type Query { numbers(to: Int!): [Int!]! }")
-    ///     .list_stream("Query", "numbers", |ctx| {
-    ///         let to: i64 = ctx.arg("to")?;
-    ///         Ok(stream::iter(1..=to))
-    ///     })
-    ///     .build()
-    ///     .unwrap();
-    /// ```
-    pub fn list_stream<F, S>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-    {
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(ListStreamFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register an async-list resolver whose setup awaits (see
-    /// [`list_stream`](Self::list_stream)).
-    pub fn list_stream_async<F, Fut, S>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<S, Error>> + Send + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-    {
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(ListStreamAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register any `artemis-core` [`ListStreamResolver`] for the list
-    /// field `type_name.field_name` (the escape hatch).
-    pub fn list_stream_resolver(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: impl ListStreamResolver + 'static,
-    ) -> Self {
-        let resolver: Arc<dyn ListStreamResolver> = Arc::new(resolver);
-        self.push_list_stream(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |_| resolver),
-        )
-    }
-
-    /// Register a synchronous resolver for `type_name.field_name`.
+    /// - **Synchronous** (`|ctx| Ok(value)`): runs with zero future boxing.
+    /// - **Async** (`|ctx| async move { Ok(value) }`): runs on the executor's
+    ///   zero-clone detached fast path.
+    /// - **Fallible-setup async** (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`):
+    ///   `?` works at the lookup site, setup errors short-circuit without
+    ///   boxing, and valid calls stay on the detached fast path.
+    /// - **Async list** (`|ctx| Ok(stream::iter(...))` or async setup
+    ///   returning a stream): with `@stream` items are sent as the stream
+    ///   produces them; everywhere else the stream is collected into the list.
     ///
     /// ```
     /// # use artemis_server::{Server, Value};
@@ -585,238 +578,110 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn resolver<F, T>(
+    pub fn resolver<F, Out, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         f: F,
     ) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: FieldOutput<M>,
     {
-        self.push_field(
+        self.push_built_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(SyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    /// Register an async resolver for `type_name.field_name`. Take what the
-    /// future needs from the [`Ctx`] (arguments, [`Ctx::data_arc`],
-    /// [`Ctx::loader`]) before the `async move` block.
-    pub fn resolver_async<F, Fut, T>(
+    /// Register a trait-based field resolver for `type_name.field_name`: any
+    /// `artemis-core` [`FieldResolver`], [`crate::AsyncResolver`] (whose
+    /// future may borrow `&self` and `&Ctx<'_>` across `.await`), or
+    /// [`crate::DetachedAsyncResolver`] (zero-clone detached fast path).
+    pub fn resolver_impl<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
-        f: F,
+        resolver: R,
     ) -> Self
     where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        M: marker::Sealed,
+        R: IntoFieldResolver<M>,
     {
-        self.push_field(
+        self.push_built_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(AsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            resolver.into_built(false, marker::Token(())),
         )
     }
 
-    /// Register an async resolver for `type_name.field_name` whose synchronous
-    /// setup (reading arguments, data and loaders from [`Ctx`]) may fail
-    /// before creating the future.
-    ///
-    /// Compared to [`resolver_async`](Self::resolver_async), `?` works
-    /// directly in the setup closure so setup errors short-circuit without
-    /// boxing a future and the returned future can be an `async fn` directly
-    /// without an outer `async move` wrapper.
-    pub fn try_resolver_async<F, Fut, T, E>(
+    /// Register a trait-based async-list resolver for the list field
+    /// `type_name.field_name`: any `artemis-core` [`ListStreamResolver`] or
+    /// [`crate::AsyncStreamResolver`].
+    pub fn list_stream_impl<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
-        f: F,
+        resolver: R,
     ) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
-        E: Into<Error> + 'static,
+        M: marker::Sealed,
+        R: IntoListStreamResolver<M>,
     {
-        self.push_field(
+        self.push_built_field(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(TryAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            resolver.into_built(marker::Token(())),
         )
     }
 
-    /// Register any `artemis-core` [`FieldResolver`] for
-    /// `type_name.field_name` (the escape hatch for resolvers that borrow
-    /// from the context across an await).
-    pub fn field_resolver(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: impl FieldResolver + 'static,
-    ) -> Self {
-        let resolver: Arc<dyn FieldResolver> = Arc::new(resolver);
-        self.push_field(
-            Target::Type(type_name.into()),
-            field_name,
-            Box::new(move |_| resolver),
-        )
-    }
-
-    /// Register a synchronous resolver on the query root type (whatever it
-    /// is named).
-    pub fn query<F, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
-    {
-        self.root_sync(OperationType::Query, field_name, f)
-    }
-
-    /// Register an async resolver on the query root type.
-    pub fn query_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
-    {
-        self.root_async(OperationType::Query, field_name, f)
-    }
-
-    /// Register an async resolver on the query root type whose synchronous
-    /// setup may fail before creating the future (see
-    /// [`try_resolver_async`](Self::try_resolver_async)).
+    /// Register a resolver on the query root type (whatever it is named):
+    /// synchronous, async, fallible-setup async, or a stream for a list field
+    /// (see [`resolver`](Self::resolver)).
     ///
     /// ```
-    /// # use artemis_server::{Error, Server};
+    /// # use artemis_server::{Error, Server, stream};
     /// async fn double(n: i32) -> Result<i32, Error> {
     ///     Ok(n * 2)
     /// }
     ///
     /// let server = Server::builder()
-    ///     .sdl("type Query { double(n: Int!): Int! }")
-    ///     .try_query_async("double", |ctx| Ok(double(ctx.arg::<i32>("n")?)))
+    ///     .sdl("type Query { ok: Boolean! double(n: Int!): Int! numbers(to: Int!): [Int!]! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .query("double", |ctx| Ok(double(ctx.arg::<i32>("n")?)))
+    ///     .query("numbers", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("to")?)))
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn try_query_async<F, Fut, T, E>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
-        E: Into<Error> + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: FieldOutput<M>,
     {
-        self.root_try_async(OperationType::Query, field_name, f)
-    }
-
-    /// Register a synchronous resolver on the mutation root type. Mutation
-    /// root fields run one after another, in document order.
-    pub fn mutation<F, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
-    {
-        self.root_sync(OperationType::Mutation, field_name, f)
-    }
-
-    /// Register an async resolver on the mutation root type.
-    pub fn mutation_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
-    {
-        self.root_async(OperationType::Mutation, field_name, f)
-    }
-
-    /// Register an async resolver on the mutation root type whose synchronous
-    /// setup may fail before creating the future (see
-    /// [`try_resolver_async`](Self::try_resolver_async)).
-    pub fn try_mutation_async<F, Fut, T, E>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
-        E: Into<Error> + 'static,
-    {
-        self.root_try_async(OperationType::Mutation, field_name, f)
-    }
-
-    fn root_sync<F, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
-    {
-        self.push_field(
-            Target::Root(op),
+        self.push_built_field(
+            Target::Root(OperationType::Query),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(SyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    fn root_async<F, Fut, T>(self, op: OperationType, field_name: impl Into<String>, f: F) -> Self
+    /// Register a resolver on the mutation root type: synchronous, async,
+    /// fallible-setup async, or a stream for a list field (see
+    /// [`resolver`](Self::resolver)). Mutation root fields run one after
+    /// another, in document order.
+    pub fn mutation<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: FieldOutput<M>,
     {
-        self.push_field(
-            Target::Root(op),
+        self.push_built_field(
+            Target::Root(OperationType::Mutation),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(AsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
-        )
-    }
-
-    fn root_try_async<F, Fut, T, E>(
-        self,
-        op: OperationType,
-        field_name: impl Into<String>,
-        f: F,
-    ) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + 'static,
-        E: Into<Error> + 'static,
-    {
-        self.push_field(
-            Target::Root(op),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(TryAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
@@ -824,29 +689,30 @@ impl ServerBuilder {
     // Subscriptions
     // ------------------------------------------------------------------
 
-    fn push_subscriber(
+    fn push_built_subscriber(
         mut self,
         target: Target,
         field: impl Into<String>,
-        make: MakeSubscriber,
+        built: marker::BuiltSubscriber,
     ) -> Self {
         self.subscribers.push(SubscriberRegistration {
             target,
             field: field.into(),
-            make,
+            make: built.make,
         });
         self
     }
 
     /// Register the subscribe resolver of root subscription field
-    /// `field_name`: it creates the field's source stream for each
-    /// subscription (the graphql-java `DataFetcher` returning a
-    /// `Publisher`). Every item the stream yields is one event: by default
-    /// the event is the field's value, executed with the operation's
-    /// selection set like a query result (register
+    /// `field_name` (synchronous, async, or fallible-setup async): it creates
+    /// the field's source stream for each subscription (the graphql-java
+    /// `DataFetcher` returning a `Publisher`). Every item the stream yields is
+    /// one event: by default the event is the field's value, executed with the
+    /// operation's selection set like a query result (register
     /// [`subscription_event`](Self::subscription_event) to map it first).
     ///
-    /// The stream is any `Stream` whose items are values ([`IntoValue`]) or
+    /// The stream is any `Stream` whose items are values ([`IntoResolveOutput`],
+    /// including any [`crate::IntoValue`] or [`crate::WithLocal`]) or
     /// `Result<T, E>` with `E: Into<Error>`: an `Err` item ends the
     /// subscription with one response carrying the (mapped) error. An `Err`
     /// from the closure is a request error: the subscription does not start.
@@ -883,93 +749,45 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn subscription<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn subscription<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<S, Error> + Send + Sync + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: StreamOutput<M>,
     {
-        self.push_subscriber(
+        self.push_built_subscriber(
             Target::Root(OperationType::Subscription),
             field_name,
-            Box::new(move |shared| {
-                Arc::new(SubscribeFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    /// Register an async subscribe resolver for root subscription field
-    /// `field_name` (a setup that awaits, such as connecting to a message
-    /// broker). Take what the future needs from the [`Ctx`] before the
-    /// `async move` block. See [`subscription`](Self::subscription).
-    pub fn subscription_async<F, Fut, S>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<S, Error>> + Send + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-    {
-        self.push_subscriber(
-            Target::Root(OperationType::Subscription),
-            field_name,
-            Box::new(move |shared| {
-                Arc::new(SubscribeAsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                    _stream: PhantomData,
-                })
-            }),
-        )
-    }
-
-    /// Register an async subscribe resolver whose synchronous setup (reading
-    /// arguments, data and loaders from [`Ctx`]) may fail before creating
-    /// the future (see [`try_resolver_async`](Self::try_resolver_async)).
-    pub fn try_subscription_async<F, Fut, S, E>(self, field_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<S, E>> + Send + 'static,
-        S: Stream + Send + 'static,
-        S::Item: IntoEvent,
-        E: Into<Error> + 'static,
-    {
-        self.subscription_async(field_name, move |ctx| {
-            let fut = f(ctx);
-            async move {
-                match fut {
-                    Ok(fut) => fut.await.map_err(Into::into),
-                    Err(e) => Err(e),
-                }
-            }
-        })
-    }
-
-    /// Register any `artemis-core` [`SubscriptionResolver`] for
-    /// `type_name.field_name`, which must be a root subscription field (the
-    /// escape hatch, like [`field_resolver`](Self::field_resolver)).
-    pub fn subscription_resolver(
+    /// Register a trait-based subscribe resolver for `type_name.field_name`,
+    /// which must be a root subscription field: any `artemis-core`
+    /// [`SubscriptionResolver`] or [`crate::AsyncStreamResolver`].
+    pub fn subscription_impl<R, M>(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
-        resolver: impl SubscriptionResolver + 'static,
-    ) -> Self {
-        let resolver: Arc<dyn SubscriptionResolver> = Arc::new(resolver);
-        self.push_subscriber(
+        resolver: R,
+    ) -> Self
+    where
+        M: marker::Sealed,
+        R: IntoSubscriptionResolver<M>,
+    {
+        self.push_built_subscriber(
             Target::Type(type_name.into()),
             field_name,
-            Box::new(move |_| resolver),
+            resolver.into_built(marker::Token(())),
         )
     }
 
     /// Register the optional per-event step of root subscription field
-    /// `field_name`: it maps each source event (its [`Ctx::parent`]) to the
-    /// field's value, with the field's arguments and the event's
-    /// dataloaders. Errors are field errors of that event's response (the
-    /// subscription goes on). Requires a subscribe resolver for the field
+    /// `field_name` (synchronous, async, or fallible-setup async): it maps
+    /// each source event (its [`Ctx::parent_value`]) to the field's value, with the
+    /// field's arguments and the event's dataloaders. Errors are field errors
+    /// of that event's response (the subscription goes on). Requires a
+    /// subscribe resolver for the field
     /// ([`subscription`](Self::subscription)).
     ///
     /// ```
@@ -980,48 +798,37 @@ impl ServerBuilder {
     ///     .query("ok", |_| Ok(true))
     ///     .subscription("greetings", |_| Ok(stream::iter(["Ada", "Grace"])))
     ///     .subscription_event("greetings", |ctx| {
-    ///         let name = ctx.parent().as_str().unwrap_or_default();
+    ///         let name = ctx.parent_value().as_str().unwrap_or_default();
     ///         Ok(format!("Hello, {name}!"))
     ///     })
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn subscription_event<F, T>(self, field_name: impl Into<String>, f: F) -> Self
+    pub fn subscription_event<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: ResolveOutput<M>,
     {
-        self.push_field_kind(
+        self.push_built_field(
             Target::Root(OperationType::Subscription),
             field_name,
-            FieldKind::SubscriptionEvent,
-            Box::new(move |shared| {
-                Arc::new(SyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            Out::into_built(f, marker::Token(())),
         )
     }
 
-    /// Register an async per-event step for root subscription field
-    /// `field_name` (see [`subscription_event`](Self::subscription_event)).
-    pub fn subscription_event_async<F, Fut, T>(self, field_name: impl Into<String>, f: F) -> Self
+    /// Register a trait-based per-event step for root subscription field
+    /// `field_name`: any `artemis-core` [`FieldResolver`],
+    /// [`crate::AsyncResolver`], or [`crate::DetachedAsyncResolver`].
+    pub fn subscription_event_impl<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
     where
-        F: Fn(Ctx<'_>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        M: marker::Sealed,
+        R: IntoFieldResolver<M>,
     {
-        self.push_field_kind(
+        self.push_built_field(
             Target::Root(OperationType::Subscription),
             field_name,
-            FieldKind::SubscriptionEvent,
-            Box::new(move |shared| {
-                Arc::new(AsyncFn {
-                    f,
-                    shared: Arc::clone(shared),
-                })
-            }),
+            resolver.into_built(true, marker::Token(())),
         )
     }
 
@@ -1037,9 +844,21 @@ impl ServerBuilder {
         self
     }
 
-    /// Register a [`TypeResolver`] for an interface or union. Without one,
-    /// the concrete type is read from the value's `__typename` field.
-    pub fn type_resolver(
+    /// Register a closure `(value, abstract_type, request_data) ->
+    /// Option<concrete type name>` as a type resolver for an interface or
+    /// union. Without one, the concrete type is read from the value's
+    /// `__typename` field.
+    pub fn type_resolver<F>(self, abstract_type: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
+    {
+        self.type_resolver_impl(abstract_type, FnTypeResolver(f))
+    }
+
+    /// Register a [`TypeResolver`] implementation for an interface or union.
+    /// Without one, the concrete type is read from the value's `__typename`
+    /// field.
+    pub fn type_resolver_impl(
         mut self,
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
@@ -1055,39 +874,15 @@ impl ServerBuilder {
         self
     }
 
-    /// Register a closure `(value, abstract_type, request_data) ->
-    /// Option<concrete type name>` as a type resolver.
-    pub fn type_resolver_fn<F>(self, abstract_type: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
-    {
-        self.type_resolver(abstract_type, FnTypeResolver(f))
-    }
-
     // ------------------------------------------------------------------
     // Scalars and directives
     // ------------------------------------------------------------------
-
-    /// Register the implementation of custom scalar `name`.
-    pub fn scalar(
-        mut self,
-        name: impl Into<String>,
-        coercer: impl ScalarCoercer + 'static,
-    ) -> Self {
-        let name = name.into();
-        let registered = name.clone();
-        self.scalars.push((
-            name,
-            Box::new(move |_, builder: SchemaBuilder| builder.scalar_coercer(registered, coercer)),
-        ));
-        self
-    }
 
     /// Register custom scalar `name` from two closures: `serialize` turns
     /// a resolver's value into the wire value; `parse` validates and
     /// converts client input. Return [`Error::new`] for invalid input — the
     /// message reaches the client.
-    pub fn scalar_fn<S, P>(mut self, name: impl Into<String>, serialize: S, parse: P) -> Self
+    pub fn scalar<S, P>(mut self, name: impl Into<String>, serialize: S, parse: P) -> Self
     where
         S: Fn(&Value) -> Result<Value, Error> + Send + Sync + 'static,
         P: Fn(&Value) -> Result<Value, Error> + Send + Sync + 'static,
@@ -1110,6 +905,21 @@ impl ServerBuilder {
         self
     }
 
+    /// Register a [`ScalarCoercer`] implementation for custom scalar `name`.
+    pub fn scalar_impl(
+        mut self,
+        name: impl Into<String>,
+        coercer: impl ScalarCoercer + 'static,
+    ) -> Self {
+        let name = name.into();
+        let registered = name.clone();
+        self.scalars.push((
+            name,
+            Box::new(move |_, builder: SchemaBuilder| builder.scalar_coercer(registered, coercer)),
+        ));
+        self
+    }
+
     /// Register a [`DirectiveWiring`] for schema directive `@name` (without
     /// the `@`). The directive must be declared in the SDL.
     pub fn directive(mut self, name: impl Into<String>, wiring: impl DirectiveWiring) -> Self {
@@ -1124,7 +934,7 @@ impl ServerBuilder {
     fn push_entity(mut self, type_name: impl Into<String>, make: Box<dyn EntityFactory>) -> Self {
         self.entities.push(EntityRegistration {
             type_name: type_name.into(),
-            make,
+            make: EntityMake::Factory(make),
         });
         self
     }
@@ -1137,37 +947,26 @@ impl ServerBuilder {
         self.push_entity(type_name, Box::new(PlainEntity(make)))
     }
 
-    /// Register any `artemis-federation` [`EntityResolver`] for entity
-    /// type `type_name`; it receives every representation of the type in a
-    /// request as one batch.
-    pub fn entity(
-        self,
+    fn push_built_entity(
+        mut self,
         type_name: impl Into<String>,
-        resolver: impl EntityResolver + 'static,
+        built: marker::BuiltEntity,
     ) -> Self {
-        let resolver: Arc<dyn EntityResolver> = Arc::new(resolver);
-        self.push_plain_entity(type_name, move |_| resolver)
+        self.entities.push(EntityRegistration {
+            type_name: type_name.into(),
+            make: built.make,
+        });
+        self
     }
 
-    /// Register a synchronous per-representation entity resolver. Return
-    /// `Ok(Value::Null)` (or `Ok(None)`) for an entity that does not exist.
-    pub fn entity_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
-    where
-        F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync + 'static,
-        T: IntoValue + 'static,
-    {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(EntityFn {
-                f,
-                shared: Arc::clone(shared),
-            })
-        })
-    }
-
-    /// Register an async per-representation entity resolver. The futures of
-    /// one batch run concurrently, so dataloader loads they make are
-    /// dispatched together. Take what the future needs from the
-    /// [`EntityCtx`] before the `async move` block.
+    /// Register a per-representation entity resolver for entity type
+    /// `type_name`: synchronous, async, or fallible-setup async
+    /// (`Result<Fut, Error>`). Return `Ok(Value::Null)` (or `Ok(None)`) for an
+    /// entity that does not exist.
+    ///
+    /// For async resolvers, the futures of one batch run concurrently so
+    /// dataloader loads they make are dispatched together, and fallible-setup
+    /// errors short-circuit without boxing a future.
     ///
     /// ```
     /// # use artemis_server::{Server, Value};
@@ -1178,7 +977,7 @@ impl ServerBuilder {
     ///         type User @key(fields: "id") { id: ID! name: String! }
     ///     "#)
     ///     .query("ping", |_ctx| Ok(true))
-    ///     .entity_fn_async("User", |_ctx, rep| {
+    ///     .entity("User", |_ctx, rep| {
     ///         let id = rep.get("id").and_then(Value::as_str).map(str::to_owned);
     ///         async move {
     ///             Ok(id.map(|id| Value::object([("id", Value::from(id.as_str())), ("name", Value::from("Ada"))])))
@@ -1187,38 +986,25 @@ impl ServerBuilder {
     ///     .build()
     ///     .unwrap();
     /// ```
-    pub fn entity_fn_async<F, Fut, T>(self, type_name: impl Into<String>, f: F) -> Self
+    pub fn entity<F, Out, M>(self, type_name: impl Into<String>, f: F) -> Self
     where
-        F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-        T: IntoValue + Send + 'static,
+        F: Fn(EntityCtx<'_>, Representation) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: EntityOutput<M>,
     {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(EntityAsyncFn {
-                f,
-                shared: Arc::clone(shared),
-            })
-        })
+        self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
     }
 
-    /// Register an async per-representation entity resolver whose synchronous
-    /// setup (reading key fields, data and loaders from [`EntityCtx`] /
-    /// [`Representation`]) may fail before creating the future. Setup errors
-    /// resolve immediately without boxing a future, while valid
-    /// representations still run concurrently in one batch wave.
-    pub fn try_entity_fn_async<F, Fut, T, E>(self, type_name: impl Into<String>, f: F) -> Self
+    /// Register a trait-based entity resolver for entity type `type_name`: any
+    /// `artemis-federation` [`EntityResolver`] (receiving every representation
+    /// of the type in a request as one batch) or [`crate::AsyncEntityResolver`]
+    /// (per-representation `async fn` borrowing `&self` and `&EntityCtx<'_>`).
+    pub fn entity_impl<R, M>(self, type_name: impl Into<String>, resolver: R) -> Self
     where
-        F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, E>> + Send + 'static,
-        T: IntoValue + Send + 'static,
-        E: Into<Error> + 'static,
+        M: marker::Sealed,
+        R: IntoEntityResolver<M>,
     {
-        self.push_plain_entity(type_name, move |shared| {
-            Arc::new(EntityTryAsyncFn {
-                f,
-                shared: Arc::clone(shared),
-            })
-        })
+        self.push_built_entity(type_name, resolver.into_built(marker::Token(())))
     }
 
     /// Register an async batch entity resolver: one call per request with
@@ -1228,7 +1014,7 @@ impl ServerBuilder {
     where
         F: Fn(EntityCtx<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
-        T: IntoValue + 'static,
+        T: IntoResolveOutput + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityBatchFn {
@@ -1238,32 +1024,98 @@ impl ServerBuilder {
         })
     }
 
-    /// Back entity type `type_name` with this request's `DataLoader<K, L>`
-    /// (which must be registered with [`ServerBuilder::loader`]): `key`
-    /// projects a representation to a loader key, the batch goes through
-    /// one `load_many`, and keys the loader does not return resolve to
-    /// `null`. A representation `key` returns `None` for fails with
-    /// `BAD_USER_INPUT`.
+    /// Back entity type `type_name` with this request's `DataLoader<L>`
+    /// (which must be registered with [`ServerBuilder::loader`]), extracting
+    /// `key_field` from each representation via [`FromValue`].
     ///
-    /// ```ignore
-    /// builder.entity_loader::<String, ProductLoader>("Product", |rep| {
-    ///     rep.get("id").and_then(Value::as_str).map(str::to_owned)
-    /// })
+    /// `key_field` must be part of a resolvable `@key` of `type_name` in the
+    /// SDL (checked at [`ServerBuilder::build`]). The batch goes through one
+    /// `load_many`, and keys the loader does not return resolve to `null`. A
+    /// representation missing `key_field` or carrying a value of the wrong
+    /// type fails with a per-item `BAD_USER_INPUT` error.
+    ///
+    /// For compound keys or custom conversions, use
+    /// [`ServerBuilder::entity_loader_with_key`].
+    ///
     /// ```
-    pub fn entity_loader<K, L>(
+    /// # use std::collections::HashMap;
+    /// # use std::future::Future;
+    /// # use artemis_dataloader::BatchLoader;
+    /// # use artemis_server::{Server, Value};
+    /// # #[derive(Clone)]
+    /// # struct ProductLoader;
+    /// # impl BatchLoader for ProductLoader {
+    /// #     type Key = String;
+    /// #     type Value = Value;
+    /// #     type Error = std::convert::Infallible;
+    /// #     fn load(&self, keys: &[String]) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
+    /// #         std::future::ready(Ok(keys.iter().map(|k| (k.clone(), Value::object([("sku", Value::from(k.as_str()))]))).collect()))
+    /// #     }
+    /// # }
+    /// let server = Server::builder()
+    ///     .sdl(r#"
+    ///         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+    ///         type Query { ping: Boolean }
+    ///         type Product @key(fields: "sku") { sku: ID! }
+    ///     "#)
+    ///     .loader(ProductLoader)
+    ///     .query("ping", |_ctx| Ok(true))
+    ///     .entity_loader::<ProductLoader>("Product", "sku")
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn entity_loader<L>(
         self,
         type_name: impl Into<String>,
-        key: impl Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+        key_field: impl Into<String>,
     ) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        L::Value: IntoValue,
+        L: BatchLoader + 'static,
+        L::Key: FromValue,
+        L::Value: IntoResolveOutput,
         L::Error: Into<Error>,
     {
         self.push_entity(
             type_name,
-            Box::new(LoaderEntityFactory::<K, L, _> {
+            Box::new(LoaderEntityFactory::<L, FieldKey> {
+                key: FieldKey {
+                    field: key_field.into(),
+                },
+                name: None,
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Back entity type `type_name` with this request's `DataLoader<L>`,
+    /// projecting each representation to a loader key with `key`.
+    ///
+    /// Use this for compound keys, multi-`@key` entities, or custom key
+    /// conversions; for a single key field convertible via [`FromValue`],
+    /// prefer [`ServerBuilder::entity_loader`]. The batch goes through one
+    /// `load_many`, keys the loader does not return resolve to `null`, and a
+    /// representation `key` returns `None` for fails with `BAD_USER_INPUT`.
+    ///
+    /// ```ignore
+    /// builder.entity_loader_with_key::<ProductLoader>("Product", |rep| {
+    ///     let sku = rep.get("sku")?.as_str()?.to_owned();
+    ///     let package = rep.get("package")?.as_str()?.to_owned();
+    ///     Some((sku, package))
+    /// })
+    /// ```
+    pub fn entity_loader_with_key<L>(
+        self,
+        type_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Value: IntoResolveOutput,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, _> {
                 key,
                 name: None,
                 _types: PhantomData,
@@ -1273,21 +1125,46 @@ impl ServerBuilder {
 
     /// Like [`ServerBuilder::entity_loader`], with the loader registered
     /// under `loader_name`.
-    pub fn entity_loader_named<K, L>(
+    pub fn entity_loader_named<L>(
         self,
         type_name: impl Into<String>,
         loader_name: impl Into<String>,
-        key: impl Fn(&Representation) -> Option<K> + Send + Sync + 'static,
+        key_field: impl Into<String>,
     ) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        L::Value: IntoValue,
+        L: BatchLoader + 'static,
+        L::Key: FromValue,
+        L::Value: IntoResolveOutput,
         L::Error: Into<Error>,
     {
         self.push_entity(
             type_name,
-            Box::new(LoaderEntityFactory::<K, L, _> {
+            Box::new(LoaderEntityFactory::<L, FieldKey> {
+                key: FieldKey {
+                    field: key_field.into(),
+                },
+                name: Some(loader_name.into()),
+                _types: PhantomData,
+            }),
+        )
+    }
+
+    /// Like [`ServerBuilder::entity_loader_with_key`], with the loader
+    /// registered under `loader_name`.
+    pub fn entity_loader_named_with_key<L>(
+        self,
+        type_name: impl Into<String>,
+        loader_name: impl Into<String>,
+        key: impl Fn(&Representation) -> Option<L::Key> + Send + Sync + 'static,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        L::Value: IntoResolveOutput,
+        L::Error: Into<Error>,
+    {
+        self.push_entity(
+            type_name,
+            Box::new(LoaderEntityFactory::<L, _> {
                 key,
                 name: Some(loader_name.into()),
                 _types: PhantomData,
@@ -1298,34 +1175,57 @@ impl ServerBuilder {
     /// Resolve entity type `type_name` to its representation itself: for
     /// entities whose fields all come from the representation or from field
     /// resolvers on the type (which receive the representation as parent).
-    pub fn entity_from_representation(self, type_name: impl Into<String>) -> Self {
-        self.entity(type_name, RepresentationEntityResolver)
+    pub fn entity_from_representation(mut self, type_name: impl Into<String>) -> Self {
+        static REP_RESOLVER: OnceLock<Arc<dyn EntityResolver>> = OnceLock::new();
+        let resolver = REP_RESOLVER.get_or_init(|| Arc::new(RepresentationEntityResolver));
+        self.entities.push(EntityRegistration {
+            type_name: type_name.into(),
+            make: EntityMake::Ready(Arc::clone(resolver)),
+        });
+        self
     }
 
     // ------------------------------------------------------------------
     // Dataloaders
     // ------------------------------------------------------------------
 
-    /// Register a dataloader: `factory` runs once per request and its
-    /// loader is reached with [`Ctx::loader::<K, L>`](Ctx::loader). Batches
-    /// are dispatched by the executor whenever the current level of
-    /// resolvers has yielded, never by a timer.
-    pub fn loader<K, L, F>(self, factory: F) -> Self
+    /// Register a cloneable [`BatchLoader`] with the default
+    /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`,
+    /// reached with [`Ctx::loader::<L>`](Ctx::loader). Batches are dispatched
+    /// by the executor whenever the current level of resolvers has yielded,
+    /// never by a timer.
+    pub fn loader<L>(self, loader: L) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn() -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + Clone + 'static,
     {
-        self.loader_with_context(move |_| factory())
+        self.loader_factory(move || DataLoader::new(loader.clone()))
+    }
+
+    /// Register a cloneable [`BatchLoader`] with `config`.
+    pub fn loader_with_config<L>(self, loader: L, config: LoaderConfig) -> Self
+    where
+        L: BatchLoader + Clone + 'static,
+    {
+        self.loader_factory(move || DataLoader::with_config(loader.clone(), config.clone()))
+    }
+
+    /// Register a dataloader from a per-request factory closure: `factory`
+    /// runs once per request and its loader is reached with
+    /// [`Ctx::loader::<L>`](Ctx::loader).
+    pub fn loader_factory<L, F>(self, factory: F) -> Self
+    where
+        L: BatchLoader + 'static,
+        F: Fn() -> DataLoader<L> + Send + Sync + 'static,
+    {
+        self.loader_factory_with_context(move |_| factory())
     }
 
     /// Register a dataloader whose factory sees the request's data (for
     /// loaders scoped to the caller, e.g. per tenant or per user).
-    pub fn loader_with_context<K, L, F>(mut self, factory: F) -> Self
+    pub fn loader_factory_with_context<L, F>(mut self, factory: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn(&RequestData) -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
     {
         self.loaders.push(LoaderFactory::typed(factory));
         self
@@ -1333,36 +1233,16 @@ impl ServerBuilder {
 
     /// Register a dataloader under `name` (for several loaders of the same
     /// type), reached with [`Ctx::loader_named`].
-    pub fn loader_named<K, L, F>(mut self, name: impl Into<String>, factory: F) -> Self
+    pub fn loader_factory_named<L, F>(mut self, name: impl Into<String>, factory: F) -> Self
     where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + 'static,
-        F: Fn() -> DataLoader<K, L> + Send + Sync + 'static,
+        L: BatchLoader + 'static,
+        F: Fn() -> DataLoader<L> + Send + Sync + 'static,
     {
         self.loaders
             .push(LoaderFactory::named(name.into(), move |_: &RequestData| {
                 factory()
             }));
         self
-    }
-
-    /// Register a cloneable [`BatchLoader`] with the default
-    /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`.
-    pub fn batch_loader<K, L>(self, loader: L) -> Self
-    where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + Clone + 'static,
-    {
-        self.loader(move || DataLoader::new(loader.clone()))
-    }
-
-    /// Register a cloneable [`BatchLoader`] with `config`.
-    pub fn batch_loader_with_config<K, L>(self, loader: L, config: LoaderConfig) -> Self
-    where
-        K: Eq + Hash + Clone + Send + Sync + 'static,
-        L: BatchLoader<K> + Clone + 'static,
-    {
-        self.loader(move || DataLoader::with_config(loader.clone(), config.clone()))
     }
 
     // ------------------------------------------------------------------
@@ -1415,9 +1295,10 @@ impl ServerBuilder {
         self
     }
 
-    /// Add an `artemis-core` [`Instrumentation`] to every request.
+    /// Add an `artemis-core` [`Instrumentation`] (owned, `Arc<I>`, or
+    /// `Arc<dyn Instrumentation>`) to every request.
     pub fn instrumentation(mut self, instrumentation: impl Instrumentation + 'static) -> Self {
-        self.instrumentations.push(Arc::new(instrumentation));
+        self.instrumentations.push(instrumentation.into_shared());
         self
     }
 
@@ -1465,26 +1346,15 @@ impl ServerBuilder {
         self
     }
 
-    /// Supply a custom [`Timer`] implementation to drive async timeouts (for
-    /// example `artemis_axum::TokioTimer`).
+    /// Supply a custom [`Timer`] implementation (owned, `Arc<T>`, or
+    /// `Arc<dyn Timer>`) to drive async timeouts (for example
+    /// `artemis_axum::TokioTimer`).
     ///
     /// `artemis-axum` automatically installs its tokio timer when none is
     /// configured here; when calling `Server::execute` directly without one,
     /// Artemis uses its built-in lazily-started `std` timer thread.
     pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
-        self.timer = Some(Arc::new(timer));
-        self
-    }
-
-    /// Supply a shared [`Timer`] implementation (see [`ServerBuilder::timer`]).
-    pub fn timer_arc(mut self, timer: Arc<dyn Timer>) -> Self {
-        self.timer = Some(timer);
-        self
-    }
-
-    /// Add a shared `artemis-core` [`Instrumentation`] to every request.
-    pub fn instrumentation_arc(mut self, instrumentation: Arc<dyn Instrumentation>) -> Self {
-        self.instrumentations.push(instrumentation);
+        self.timer = Some(timer.into_shared());
         self
     }
 
@@ -1519,7 +1389,7 @@ impl ServerBuilder {
     /// [`DocumentCache::insert_by_sha256`]) or inspecting
     /// [`DocumentCache::stats`]. Do not share one `DocumentCache` across
     /// servers with different schemas.
-    pub fn document_cache_arc(mut self, cache: Arc<DocumentCache>) -> Self {
+    pub fn shared_document_cache(mut self, cache: Arc<DocumentCache>) -> Self {
         self.document_cache = DocumentCacheSetting::Shared(cache);
         self
     }
@@ -1604,27 +1474,31 @@ impl ServerBuilder {
             ));
         }
 
-        // 1. Parse every source; report every syntax error.
+        // 1. Parse every SDL source (AST sources pass through directly); report every syntax error.
         let mut docs = Vec::with_capacity(self.sources.len());
         let mut syntax_ok = true;
-        for src in &self.sources {
-            match ast::parse_type_system(&src.text).into_result() {
-                Ok(doc) => docs.push(doc),
-                Err(errors) => {
-                    syntax_ok = false;
-                    for e in errors {
-                        diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::SdlSyntax,
-                                format!(
-                                    "{} ({}:{})",
-                                    e.message, e.location.line, e.location.column
-                                ),
-                            )
-                            .at(src.name.clone()),
-                        );
+        for (idx, src) in self.sources.into_iter().enumerate() {
+            match src {
+                SchemaInput::Ast(doc) => docs.push(doc),
+                SchemaInput::Sdl(src) => match ast::parse_type_system(&src.text).into_result() {
+                    Ok(doc) => docs.push(doc),
+                    Err(errors) => {
+                        syntax_ok = false;
+                        let name = src.name.unwrap_or_else(|| format!("sdl #{}", idx + 1));
+                        for e in errors {
+                            diags.push(
+                                Diagnostic::new(
+                                    DiagnosticCode::SdlSyntax,
+                                    format!(
+                                        "{} ({}:{})",
+                                        e.message, e.location.line, e.location.column
+                                    ),
+                                )
+                                .at(name.clone()),
+                            );
+                        }
                     }
-                }
+                },
             }
         }
         // The build's state is one `Stage` (see `lifecycle.rs` and
@@ -1687,28 +1561,34 @@ impl ServerBuilder {
         // verifying them allocates nothing unless a diagnostic is reported;
         // the ones that pass are moved out below.
         let mut keep = Vec::with_capacity(self.fields.len());
-        let mut seen: HashMap<(&str, &str), usize> = HashMap::with_capacity(self.fields.len());
+        let mut seen: FastHashMap<(&str, &str), bool> =
+            FastHashMap::with_capacity_and_hasher(self.fields.len(), FnvBuildHasher);
         for reg in &self.fields {
             let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
                 keep.push(false);
                 continue;
             };
-            let count = {
-                let count = seen.entry((type_name, reg.field.as_str())).or_insert(0);
-                *count += 1;
-                *count
+            let first = match seen.entry((type_name, reg.field.as_str())) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(false);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if !*e.get() {
+                        *e.get_mut() = true;
+                        v.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::DuplicateResolver,
+                                "more than one resolver is registered for this field; register exactly one",
+                            )
+                            .at(format!("{type_name}.{}", reg.field)),
+                        );
+                    }
+                    false
+                }
             };
-            if count == 2 {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateResolver,
-                        "more than one resolver is registered for this field; register exactly one",
-                    )
-                    .at(format!("{type_name}.{}", reg.field)),
-                );
-            }
             keep.push(
-                count == 1
+                first
                     && v.check_field(type_name, &reg.field)
                     && v.check_field_kind(type_name, &reg.field, reg.kind)
                     && (reg.kind != FieldKind::ListStream || v.check_list(type_name, &reg.field)),
@@ -1717,31 +1597,35 @@ impl ServerBuilder {
 
         // Subscribe resolvers: on root subscription fields only, one each.
         let mut keep_subscribers = Vec::with_capacity(self.subscribers.len());
-        let mut subscribed: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut subscribed: FastHashMap<(&str, &str), bool> =
+            FastHashMap::with_capacity_and_hasher(self.subscribers.len(), FnvBuildHasher);
         for reg in &self.subscribers {
             let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
                 keep_subscribers.push(false);
                 continue;
             };
-            let count = {
-                let count = subscribed
-                    .entry((type_name, reg.field.as_str()))
-                    .or_insert(0);
-                *count += 1;
-                *count
+            let first = match subscribed.entry((type_name, reg.field.as_str())) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(false);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if !*e.get() {
+                        *e.get_mut() = true;
+                        v.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::DuplicateResolver,
+                                "more than one subscribe resolver is registered for this field; register \
+                                 exactly one",
+                            )
+                            .at(format!("{type_name}.{}", reg.field)),
+                        );
+                    }
+                    false
+                }
             };
-            if count == 2 {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateResolver,
-                        "more than one subscribe resolver is registered for this field; register \
-                         exactly one",
-                    )
-                    .at(format!("{type_name}.{}", reg.field)),
-                );
-            }
             keep_subscribers.push(
-                count == 1
+                first
                     && v.check_field(type_name, &reg.field)
                     && v.check_subscription_root(type_name, &reg.field),
             );
@@ -1769,7 +1653,8 @@ impl ServerBuilder {
             }
         }
 
-        let mut defaulted: HashSet<(&str, &str)> = HashSet::new();
+        let mut defaulted: FastHashSet<(&str, &str)> =
+            FastHashSet::with_capacity_and_hasher(self.defaults.len(), FnvBuildHasher);
         for (target, field) in &self.defaults {
             let Some(type_name) = v.resolve_target(target, field) else {
                 continue;
@@ -1804,90 +1689,64 @@ impl ServerBuilder {
         drop(defaulted);
         drop(seen);
         drop(subscribed);
-        let resolved_subscribers: Vec<_> = self
-            .subscribers
-            .into_iter()
-            .zip(keep_subscribers)
-            .filter(|(_, keep)| *keep)
-            .map(|(reg, _)| {
-                let type_name = match reg.target {
-                    Target::Type(t) => t,
-                    Target::Root(op) => index
-                        .root(op)
-                        .expect("a kept registration's root type exists")
-                        .to_owned(),
-                };
-                (type_name, reg.field, reg.make)
-            })
-            .collect();
-        let resolved_fields: Vec<_> = self
-            .fields
-            .into_iter()
-            .zip(keep)
-            .filter(|(_, keep)| *keep)
-            .map(|(reg, _)| {
-                let type_name = match reg.target {
-                    Target::Type(t) => t,
-                    Target::Root(op) => index
-                        .root(op)
-                        .expect("a kept registration's root type exists")
-                        .to_owned(),
-                };
-                (type_name, reg.field, reg.make)
-            })
-            .collect();
 
-        let mut seen_type_resolvers = HashSet::new();
-        let mut type_resolvers = Vec::new();
-        for (name, install) in self.type_resolvers {
-            if !seen_type_resolvers.insert(name.clone()) {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateTypeResolver,
-                        "more than one type resolver is registered for this type",
-                    )
-                    .at(name),
-                );
-                continue;
-            }
-            if v.check_abstract(&name) {
-                type_resolvers.push(install);
+        let mut keep_type_resolvers = Vec::with_capacity(self.type_resolvers.len());
+        if !self.type_resolvers.is_empty() {
+            let mut seen_type_resolvers: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.type_resolvers.len(), FnvBuildHasher);
+            for (name, _) in &self.type_resolvers {
+                if !seen_type_resolvers.insert(name.as_str()) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateTypeResolver,
+                            "more than one type resolver is registered for this type",
+                        )
+                        .at(name.clone()),
+                    );
+                    keep_type_resolvers.push(false);
+                    continue;
+                }
+                keep_type_resolvers.push(v.check_abstract(name));
             }
         }
 
-        let mut seen_scalars = HashSet::new();
-        let mut scalars = Vec::new();
-        for (name, install) in self.scalars {
-            if !seen_scalars.insert(name.clone()) {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateScalar,
-                        "more than one implementation is registered for this scalar",
-                    )
-                    .at(name),
-                );
-                continue;
+        let mut keep_scalars = Vec::with_capacity(self.scalars.len());
+        {
+            let mut seen_scalars: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.scalars.len(), FnvBuildHasher);
+            for (name, _) in &self.scalars {
+                if !seen_scalars.insert(name.as_str()) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateScalar,
+                            "more than one implementation is registered for this scalar",
+                        )
+                        .at(name.clone()),
+                    );
+                    keep_scalars.push(false);
+                    continue;
+                }
+                keep_scalars.push(v.check_scalar(name));
             }
-            if v.check_scalar(&name) {
-                scalars.push(install);
-            }
-        }
-        if schema_known && self.requirements.scalar_coercers {
-            v.check_scalars_implemented(&seen_scalars);
-        }
-
-        let mut seen_loaders: HashSet<&LoaderKey> = HashSet::new();
-        for factory in &self.loaders {
-            if !seen_loaders.insert(&factory.key) {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateLoader,
-                    format!("dataloader {} is registered more than once", factory.key),
-                ));
+            if schema_known && self.requirements.scalar_coercers {
+                v.check_scalars_implemented(&seen_scalars);
             }
         }
 
-        let mut entities = Vec::new();
-        let mut seen_entities = HashSet::new();
+        if !self.loaders.is_empty() {
+            let mut seen_loaders: FastHashSet<&LoaderKey> =
+                FastHashSet::with_capacity_and_hasher(self.loaders.len(), FnvBuildHasher);
+            for factory in &self.loaders {
+                if !seen_loaders.insert(&factory.key) {
+                    v.diags.push(Diagnostic::new(
+                        DiagnosticCode::DuplicateLoader,
+                        format!("dataloader {} is registered more than once", factory.key),
+                    ));
+                }
+            }
+        }
+
+        let mut keep_entities = Vec::with_capacity(self.entities.len());
         // Entity registrations without federation fail whatever the schema
         // contains; with `Federation::Unknown` (an incomplete schema in
         // `Auto` mode) only their schema-independent checks run.
@@ -1902,15 +1761,18 @@ impl ServerBuilder {
                 ),
             ));
         } else {
-            for reg in self.entities {
-                if !seen_entities.insert(reg.type_name.clone()) {
+            let mut seen_entities: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.entities.len(), FnvBuildHasher);
+            for reg in &self.entities {
+                if !seen_entities.insert(reg.type_name.as_str()) {
                     v.diags.push(
                         Diagnostic::new(
                             DiagnosticCode::DuplicateEntityResolver,
                             "more than one entity resolver is registered for this type",
                         )
-                        .at(reg.type_name),
+                        .at(reg.type_name.clone()),
                     );
+                    keep_entities.push(false);
                     continue;
                 }
                 if let Some((lookup, needed)) = reg.make.loader() {
@@ -1936,102 +1798,159 @@ impl ServerBuilder {
                         );
                     }
                 }
-                if v.check_entity(&reg.type_name) {
-                    entities.push((reg.type_name, reg.make));
-                }
+                let valid_entity = v.check_entity(&reg.type_name);
+                let valid_key = !valid_entity
+                    || reg
+                        .make
+                        .key_field()
+                        .is_none_or(|field| v.check_entity_key(&reg.type_name, field));
+                keep_entities.push(valid_entity && valid_key);
             }
             if self.requirements.entity_resolvers {
                 v.check_entities_resolved(&seen_entities);
             }
         }
 
-        let mut seen_wirings = HashSet::new();
-        let mut wirings: Vec<(String, Arc<dyn DirectiveWiring>)> = Vec::new();
-        for (name, wiring) in self.directives {
-            if seen_wirings.insert(name.clone()) {
-                wirings.push((name, wiring));
-            } else {
-                v.diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::DuplicateDirectiveWiring,
-                        "more than one wiring is registered for this directive",
-                    )
-                    .at(format!("@{name}")),
-                );
+        let mut keep_wirings = Vec::with_capacity(self.directives.len());
+        if !self.directives.is_empty() {
+            let mut seen_wirings: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(self.directives.len(), FnvBuildHasher);
+            for (name, _) in &self.directives {
+                if seen_wirings.insert(name.as_str()) {
+                    keep_wirings.push(true);
+                } else {
+                    keep_wirings.push(false);
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateDirectiveWiring,
+                            "more than one wiring is registered for this directive",
+                        )
+                        .at(format!("@{name}")),
+                    );
+                }
             }
         }
 
-        let mut seen_app = HashSet::new();
-        for (id, name) in &self.app_types {
-            if !seen_app.insert(*id) {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateAppData,
-                    format!("application data of type `{name}` is registered more than once"),
-                ));
+        if !self.app_types.is_empty() {
+            let mut seen_app: FastHashSet<TypeId> =
+                FastHashSet::with_capacity_and_hasher(self.app_types.len(), FnvBuildHasher);
+            for (id, name) in &self.app_types {
+                if !seen_app.insert(*id) {
+                    v.diags.push(Diagnostic::new(
+                        DiagnosticCode::DuplicateAppData,
+                        format!("application data of type `{name}` is registered more than once"),
+                    ));
+                }
             }
         }
-        let mut seen_mappers = HashSet::new();
         let mut mappers = Vec::with_capacity(self.mappers.len());
-        for (name, mapper) in self.mappers {
-            if seen_mappers.insert(mapper.type_id) {
-                mappers.push(mapper);
-            } else {
-                v.diags.push(Diagnostic::new(
-                    DiagnosticCode::DuplicateErrorMapper,
-                    format!("more than one error mapper is registered for `{name}`"),
-                ));
+        if !self.mappers.is_empty() {
+            let mut seen_mappers: FastHashSet<TypeId> =
+                FastHashSet::with_capacity_and_hasher(self.mappers.len(), FnvBuildHasher);
+            for (name, mapper) in self.mappers {
+                if seen_mappers.insert(mapper.type_id) {
+                    mappers.push(mapper);
+                } else {
+                    v.diags.push(Diagnostic::new(
+                        DiagnosticCode::DuplicateErrorMapper,
+                        format!("more than one error mapper is registered for `{name}`"),
+                    ));
+                }
             }
         }
 
         // 4. Build the executable schema with the valid registrations, so
         // schema errors are reported alongside registration errors.
-        let shared = Arc::new(Shared {
-            app: self.app,
-            policy: ErrorPolicy::new(mappers, self.expose_internal, self.internal_hook),
-            loaders: self.loaders,
-        });
+        let shared = Arc::new(Shared::new(
+            self.app,
+            ErrorPolicy::new(mappers, self.expose_internal, self.internal_hook),
+            self.loaders,
+        ));
         let mut registry = ResolverRegistry::new();
-        for (t, f, make) in resolved_fields {
-            match make {
+        for (reg, kept) in self.fields.into_iter().zip(keep) {
+            if !kept {
+                continue;
+            }
+            let type_name = match reg.target {
+                Target::Type(t) => t,
+                Target::Root(op) => index
+                    .root(op)
+                    .expect("a kept registration's root type exists")
+                    .to_owned(),
+            };
+            match reg.make {
                 Make::Field(make) => {
-                    registry.register_field_arc(t, f, make(&shared));
+                    registry.register_field(type_name, reg.field, make(&shared));
+                }
+                Make::FieldReady(r) => {
+                    registry.register_field(type_name, reg.field, r);
                 }
                 Make::ListStream(make) => {
-                    registry.register_list_stream_arc(t, f, make(&shared));
+                    registry.register_list_stream(type_name, reg.field, make(&shared));
+                }
+                Make::ListStreamReady(r) => {
+                    registry.register_list_stream(type_name, reg.field, r);
                 }
             }
         }
-        for (t, f, make) in resolved_subscribers {
-            registry.register_subscription_arc(t, f, make(&shared));
+        for (reg, kept) in self.subscribers.into_iter().zip(keep_subscribers) {
+            if !kept {
+                continue;
+            }
+            let type_name = match reg.target {
+                Target::Type(t) => t,
+                Target::Root(op) => index
+                    .root(op)
+                    .expect("a kept registration's root type exists")
+                    .to_owned(),
+            };
+            let resolver = match reg.make {
+                SubscriberMake::Factory(make) => make(&shared),
+                SubscriberMake::Ready(r) => r,
+            };
+            registry.register_subscription(type_name, reg.field, resolver);
         }
-        for install in type_resolvers {
-            install(&mut registry);
+        for ((_, install), kept) in self.type_resolvers.into_iter().zip(keep_type_resolvers) {
+            if kept {
+                install(&mut registry);
+            }
         }
 
-        let mut built: Option<(Schema, Option<FederationInfo>)> = None;
+        // Release `SchemaIndex` before Step 4 allocates the executable `Schema`,
+        // keeping startup peak live heap lower. Only retain declared directive
+        // names when directive wirings actually need to check against them.
+        let declared_directives: Vec<String> = if self.directives.is_empty() {
+            Vec::new()
+        } else {
+            index.directive_definitions().map(str::to_owned).collect()
+        };
+        drop(index);
+
+        let mut built: Option<BuiltSchema> = None;
         if stage.builds_schema() {
             if stage == Stage::Linked {
                 let mut sb = SubgraphBuilder::new()
                     .add_transformed(transformed.expect("a linked subgraph has its transform"));
                 let scalar_shared = Arc::clone(&shared);
                 let incremental = self.incremental_delivery;
+                let scalars = self.scalars;
                 sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
                     b = b.incremental_delivery(incremental);
-                    for install in scalars {
-                        b = install(&scalar_shared, b);
+                    for ((_, install), kept) in scalars.into_iter().zip(keep_scalars) {
+                        if kept {
+                            b = install(&scalar_shared, b);
+                        }
                     }
                     b
                 });
-                for (t, make) in entities {
-                    sb = sb.entity_resolver_arc(t, make.make(&shared));
+                for (reg, kept) in self.entities.into_iter().zip(keep_entities) {
+                    if kept {
+                        sb = sb.entity_resolver(reg.type_name, reg.make.make(&shared));
+                    }
                 }
                 match sb.build() {
                     Ok(subgraph) => {
-                        let info = FederationInfo {
-                            sdl: subgraph.sdl().to_owned(),
-                            metadata: subgraph.metadata().clone(),
-                        };
-                        built = Some((subgraph.into_schema(), Some(info)));
+                        built = Some(BuiltSchema::Federated(subgraph));
                     }
                     Err(e) => push_federation_diags(&mut diags, e),
                 }
@@ -2040,15 +1959,17 @@ impl ServerBuilder {
                 for doc in docs {
                     sb = sb.add_ast_owned(doc);
                 }
-                for install in scalars {
-                    sb = install(&shared, sb);
+                for ((_, install), kept) in self.scalars.into_iter().zip(keep_scalars) {
+                    if kept {
+                        sb = install(&shared, sb);
+                    }
                 }
                 match sb
                     .resolvers(registry)
                     .incremental_delivery(self.incremental_delivery)
                     .build()
                 {
-                    Ok(schema) => built = Some((schema, None)),
+                    Ok(schema) => built = Some(BuiltSchema::Plain(schema)),
                     Err(e) => diags.extend(
                         e.errors
                             .into_iter()
@@ -2066,41 +1987,72 @@ impl ServerBuilder {
 
         // 5. Directive wiring: a name is only reported unknown when the
         // stage knows every directive the schema declares.
-        let knowledge = stage.directives();
-        let mut known_directives: HashSet<&str> = index
-            .directive_definitions
-            .iter()
-            .map(String::as_str)
-            .collect();
-        match (knowledge, &built) {
-            (DirectiveKnowledge::Schema, Some((schema, _))) => {
-                known_directives.extend(schema.directives().keys().map(String::as_str));
+        if !self.directives.is_empty() {
+            let knowledge = stage.directives();
+            let mut known_directives: FastHashSet<&str> = FastHashSet::with_hasher(FnvBuildHasher);
+            if knowledge != DirectiveKnowledge::Unknown {
+                known_directives.extend(declared_directives.iter().map(String::as_str));
+                match (knowledge, &built) {
+                    (DirectiveKnowledge::Schema, Some(built_schema)) => {
+                        known_directives.extend(
+                            built_schema
+                                .schema()
+                                .directives()
+                                .keys()
+                                .map(String::as_str),
+                        );
+                    }
+                    (DirectiveKnowledge::Declared, _) => {
+                        known_directives.extend(BUILTIN_DIRECTIVES);
+                    }
+                    _ => {}
+                }
             }
-            (DirectiveKnowledge::Declared, _) => known_directives.extend(BUILTIN_DIRECTIVES),
-            _ => {}
-        }
-        let mut valid_wirings = Vec::new();
-        for (name, wiring) in wirings {
-            if knowledge != DirectiveKnowledge::Unknown && !known_directives.contains(name.as_str())
+            let mut valid_wirings = Vec::new();
+            for ((name, wiring), kept) in self.directives.into_iter().zip(keep_wirings) {
+                if !kept {
+                    continue;
+                }
+                if knowledge != DirectiveKnowledge::Unknown
+                    && !known_directives.contains(name.as_str())
+                {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::UnknownDirective,
+                            format!(
+                                "the schema does not declare this directive.{}",
+                                hint(&name, known_directives.iter().copied())
+                            ),
+                        )
+                        .at(format!("@{name}")),
+                    );
+                } else {
+                    valid_wirings.push((name, wiring));
+                }
+            }
+            if !valid_wirings.is_empty()
+                && let Some(built_schema) = built.take()
             {
-                diags.push(
-                    Diagnostic::new(
-                        DiagnosticCode::UnknownDirective,
-                        format!(
-                            "the schema does not declare this directive.{}",
-                            hint(&name, known_directives.iter().copied())
-                        ),
-                    )
-                    .at(format!("@{name}")),
-                );
-            } else {
-                valid_wirings.push((name, wiring));
+                let mut built_schema = match built_schema {
+                    BuiltSchema::Federated(subgraph) => {
+                        let info = FederationInfo {
+                            sdl: subgraph.sdl().to_owned(),
+                            metadata: subgraph.metadata().clone(),
+                        };
+                        BuiltSchema::FederatedWired {
+                            schema: subgraph.into_schema(),
+                            info: Box::new(info),
+                        }
+                    }
+                    other => other,
+                };
+                let schema_mut = match &mut built_schema {
+                    BuiltSchema::Plain(s) | BuiltSchema::FederatedWired { schema: s, .. } => s,
+                    BuiltSchema::Federated(_) => unreachable!(),
+                };
+                apply_wirings(schema_mut, federated, &valid_wirings, &mut diags);
+                built = Some(built_schema);
             }
-        }
-        if let Some((schema, _)) = &mut built
-            && !valid_wirings.is_empty()
-        {
-            apply_wirings(schema, federated, &valid_wirings, &mut diags);
         }
 
         // 6. Persisted operations configuration (`decide_persisted`,
@@ -2160,60 +2112,102 @@ impl ServerBuilder {
         if !diags.is_empty() {
             return Err(BuildError { diagnostics: diags });
         }
-        let (schema, federation) = built.expect("schema built when there are no diagnostics");
+        let built = built.expect("schema built when there are no diagnostics");
         let document_cache = match self.document_cache {
             DocumentCacheSetting::Default => Some(Arc::new(DocumentCache::new())),
             DocumentCacheSetting::Disabled => None,
             DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
-        let user_hooks = if self.instrumentations.is_empty() {
-            UserHooks::None
-        } else if self
-            .instrumentations
-            .iter()
-            .any(|inst| inst.phases().contains(InstrumentationPhases::REQUEST))
-        {
-            UserHooks::Request
-        } else {
-            UserHooks::Observing
-        };
         let pipeline = assemble(
             self.federated_tracing.is_some(),
-            persisted_operations.is_some(),
+            PersistedHooks::of(persisted_operations.as_deref()),
             document_cache.is_some(),
-            user_hooks,
+            UserHooks::of(&self.instrumentations),
         );
-        // The list `pipeline` describes, outermost first.
-        let extra = usize::from(self.federated_tracing.is_some())
-            + usize::from(persisted_operations.is_some())
-            + usize::from(document_cache.is_some());
-        let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
-        if let Some(opts) = self.federated_tracing {
-            // Place federated tracing outermost so its duration covers the
-            // full request and its `on_request_end` runs after inner hooks.
-            // It does not observe PARSE or VALIDATE, so persisted operations
-            // and `document_cache` remain the outermost parse/validation
-            // instrumentations.
-            insts.push(
-                Arc::new(FederatedTracingInstrumentation::with_options(opts))
-                    as Arc<dyn Instrumentation>,
-            );
-        }
-        if let Some(persisted) = &persisted_operations {
-            insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
-        }
-        if let Some(cache) = &document_cache {
-            insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
-        }
-        insts.extend(self.instrumentations);
-        let instrumentations = (!insts.is_empty()).then(|| Arc::from(insts));
+        // The list `pipeline` describes, outermost first. Avoid an
+        // intermediate `Vec` + copy in the common built-ins-only configurations.
+        let instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>> =
+            if self.instrumentations.is_empty() {
+                match (
+                    self.federated_tracing,
+                    &persisted_operations,
+                    &document_cache,
+                ) {
+                    (None, None, None) => None,
+                    (None, None, Some(cache)) => {
+                        Some(Arc::new([Arc::clone(cache) as Arc<dyn Instrumentation>]))
+                    }
+                    (None, Some(persisted), None) => {
+                        Some(Arc::new(
+                            [Arc::clone(persisted) as Arc<dyn Instrumentation>],
+                        ))
+                    }
+                    (None, Some(persisted), Some(cache)) => Some(Arc::new([
+                        Arc::clone(persisted) as Arc<dyn Instrumentation>,
+                        Arc::clone(cache) as Arc<dyn Instrumentation>,
+                    ])),
+                    (Some(opts), None, None) => {
+                        Some(Arc::new([
+                            Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                                as Arc<dyn Instrumentation>,
+                        ]))
+                    }
+                    (Some(opts), None, Some(cache)) => Some(Arc::new([
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                        Arc::clone(cache) as Arc<dyn Instrumentation>,
+                    ])),
+                    (Some(opts), Some(persisted), None) => Some(Arc::new([
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                        Arc::clone(persisted) as Arc<dyn Instrumentation>,
+                    ])),
+                    (Some(opts), Some(persisted), Some(cache)) => Some(Arc::new([
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                        Arc::clone(persisted) as Arc<dyn Instrumentation>,
+                        Arc::clone(cache) as Arc<dyn Instrumentation>,
+                    ])),
+                }
+            } else {
+                let extra = usize::from(self.federated_tracing.is_some())
+                    + usize::from(persisted_operations.is_some())
+                    + usize::from(document_cache.is_some());
+                let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
+                if let Some(opts) = self.federated_tracing {
+                    // Place federated tracing outermost so its duration covers the
+                    // full request and its `on_request_end` runs after inner hooks.
+                    // It does not observe PARSE or VALIDATE, so persisted operations
+                    // and `document_cache` remain the outermost parse/validation
+                    // instrumentations.
+                    insts.push(
+                        Arc::new(FederatedTracingInstrumentation::with_options(opts))
+                            as Arc<dyn Instrumentation>,
+                    );
+                }
+                if let Some(persisted) = &persisted_operations {
+                    insts.push(Arc::clone(persisted) as Arc<dyn Instrumentation>);
+                }
+                if let Some(cache) = &document_cache {
+                    insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
+                }
+                insts.extend(self.instrumentations);
+                Some(Arc::from(insts))
+            };
+        let cache_only_inst = if pipeline.execute_route() == crate::pipeline::Route::Resolve {
+            document_cache
+                .as_ref()
+                .map(|c| Arc::new([Arc::clone(c) as Arc<dyn Instrumentation>]) as _)
+        } else {
+            None
+        };
         Ok(Server::from_inner(ServerInner {
-            schema,
+            built,
             shared,
-            federation,
             instrumentations,
             inst_stripes: [const { std::sync::OnceLock::new() }; INST_STRIPES],
+            cache_only_inst,
             document_cache,
             persisted_operations,
             pipeline,
@@ -2321,7 +2315,7 @@ fn apply_wirings(
     }
     let registry = schema.resolvers_mut();
     for (t, f, r) in updates {
-        registry.register_field_arc(t, f, r);
+        registry.register_field(t, f, r);
     }
 }
 
@@ -2331,8 +2325,14 @@ fn apply_wirings(
 struct EventValue;
 
 impl FieldResolver for EventValue {
+    #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Ready(Ok(ctx.parent.clone()))
+        ResolveFuture::ready_value(Ok(ctx.parent.clone()))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::ready_value(Ok(ctx.parent.clone())))
     }
 }
 
@@ -2421,13 +2421,16 @@ impl<'a> Verifier<'a> {
                 .push(Diagnostic::new(DiagnosticCode::NotAnObjectType, message).at(coordinate()));
             return false;
         }
-        if t.field(field).is_none() {
+        if self.index.field(t, field).is_none() {
             self.diags.push(
                 Diagnostic::new(
                     DiagnosticCode::UnknownField,
                     format!(
                         "type \"{type_name}\" has no field \"{field}\".{}",
-                        hint(field, t.fields.iter().map(|f| f.name.as_str()))
+                        hint(
+                            field,
+                            self.index.type_fields(t).map(|f| self.index.field_name(f))
+                        )
                     ),
                 )
                 .at(coordinate()),
@@ -2471,7 +2474,7 @@ impl<'a> Verifier<'a> {
         let is_list = self
             .index
             .get(type_name)
-            .and_then(|t| t.field(field))
+            .and_then(|t| self.index.field(t, field))
             .is_some_and(|f| f.is_list);
         if !is_list {
             self.diags.push(
@@ -2508,11 +2511,11 @@ impl<'a> Verifier<'a> {
         false
     }
 
-    fn is_external(&self, directives: &[String]) -> bool {
+    fn is_external(&self, f: &crate::sdl::IndexedField) -> bool {
         if !self.federated {
             return false;
         }
-        directives.iter().any(|d| match self.metadata {
+        self.index.field_directives(f).any(|d| match self.metadata {
             Some(m) => m.spec.directive_for_local_name(d) == Some(FederationDirective::External),
             None => d == "external",
         })
@@ -2523,7 +2526,7 @@ impl<'a> Verifier<'a> {
         req: ResolverRequirements,
         has_resolver: &dyn Fn(&str, &str) -> bool,
         has_subscriber: &dyn Fn(&str, &str) -> bool,
-        defaulted: &HashSet<(&str, &str)>,
+        defaulted: &FastHashSet<(&str, &str)>,
     ) {
         let subscription_root = self.index.root(OperationType::Subscription);
         for (type_name, t) in self.index.types() {
@@ -2537,8 +2540,9 @@ impl<'a> Verifier<'a> {
                 if !req.root_fields {
                     continue;
                 }
-                for f in &t.fields {
-                    if !has_subscriber(type_name, &f.name) {
+                for f in self.index.type_fields(t) {
+                    let fname = self.index.field_name(f);
+                    if !has_subscriber(type_name, fname) {
                         self.diags.push(
                             Diagnostic::new(
                                 DiagnosticCode::MissingSubscribeResolver,
@@ -2546,14 +2550,14 @@ impl<'a> Verifier<'a> {
                                  events come from a source stream (register one with \
                                  ServerBuilder::subscription)",
                             )
-                            .at(format!("{type_name}.{}", f.name)),
+                            .at(format!("{type_name}.{fname}")),
                         );
                     }
                 }
                 continue;
             }
             let is_root = self.index.is_root(type_name);
-            for f in &t.fields {
+            for f in self.index.type_fields(t) {
                 // Most fields can never be required: decide that before
                 // looking the field up.
                 let reason = if is_root && req.root_fields {
@@ -2563,9 +2567,10 @@ impl<'a> Verifier<'a> {
                 } else {
                     continue;
                 };
-                if has_resolver(type_name, &f.name)
-                    || defaulted.contains(&(type_name, f.name.as_str()))
-                    || self.is_external(&f.directives)
+                let fname = self.index.field_name(f);
+                if has_resolver(type_name, fname)
+                    || defaulted.contains(&(type_name, fname))
+                    || self.is_external(f)
                 {
                     continue;
                 }
@@ -2577,7 +2582,7 @@ impl<'a> Verifier<'a> {
                              field with ServerBuilder::default_resolver)"
                         ),
                     )
-                    .at(format!("{type_name}.{}", f.name)),
+                    .at(format!("{type_name}.{fname}")),
                 );
             }
         }
@@ -2651,7 +2656,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_scalars_implemented(&mut self, implemented: &HashSet<String>) {
+    fn check_scalars_implemented(&mut self, implemented: &FastHashSet<&str>) {
         for (name, t) in self.index.types() {
             let federation_scalar = self.federated
                 && (name.starts_with('_')
@@ -2712,21 +2717,84 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_entities_resolved(&mut self, registered: &HashSet<String>) {
+    fn check_entity_key(&mut self, type_name: &str, key_field: &str) -> bool {
+        let Some(entity) = self.metadata.and_then(|m| m.entity(type_name)) else {
+            return true;
+        };
+        if entity
+            .keys
+            .iter()
+            .filter(|k| k.resolvable)
+            .any(|k| field_set_has_top_field(k.fields.selections(), key_field))
+        {
+            return true;
+        }
+        let has_unresolvable = entity.keys.iter().any(|k| !k.resolvable);
+        let available_keys = entity
+            .keys
+            .iter()
+            .filter(|k| k.resolvable)
+            .map(|k| format!("@key(fields: \"{}\")", k.fields.source()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut candidates = Vec::new();
+        for k in entity.keys.iter().filter(|k| k.resolvable) {
+            collect_top_fields(k.fields.selections(), &mut candidates);
+        }
+        let qualifier = if has_unresolvable {
+            "resolvable @key"
+        } else {
+            "@key"
+        };
+        self.diags.push(
+            Diagnostic::new(
+                DiagnosticCode::NotAnEntityKey,
+                format!(
+                    "\"{key_field}\" is not part of any {qualifier} on \"{type_name}\" \
+                     (available keys: {available_keys}).{}",
+                    hint(key_field, candidates),
+                ),
+            )
+            .at(format!("{type_name}.{key_field}")),
+        );
+        false
+    }
+
+    fn check_entities_resolved(&mut self, registered: &FastHashSet<&str>) {
         let Some(metadata) = self.metadata else {
             return;
         };
         for e in metadata.entities.values() {
-            if e.is_resolvable() && !registered.contains(&e.name) {
+            if e.is_resolvable() && !registered.contains(e.name.as_str()) {
                 self.diags.push(
                     Diagnostic::new(
                         DiagnosticCode::MissingEntityResolver,
                         "this entity type has a resolvable @key but no entity resolver (register \
-                         one with ServerBuilder::entity_fn / entity_batch / entity_loader, or \
+                         one with ServerBuilder::entity / entity_batch / entity_loader, or \
                          entity_from_representation if its fields come from the representation)",
                     )
                     .at(e.name.clone()),
                 );
+            }
+        }
+    }
+}
+
+fn field_set_has_top_field(selections: &[FieldSetSelection], field: &str) -> bool {
+    selections.iter().any(|s| match s {
+        FieldSetSelection::Field { name, .. } => name == field,
+        FieldSetSelection::InlineFragment { selections, .. } => {
+            field_set_has_top_field(selections, field)
+        }
+    })
+}
+
+fn collect_top_fields<'a>(selections: &'a [FieldSetSelection], out: &mut Vec<&'a str>) {
+    for s in selections {
+        match s {
+            FieldSetSelection::Field { name, .. } => out.push(name.as_str()),
+            FieldSetSelection::InlineFragment { selections, .. } => {
+                collect_top_fields(selections, out);
             }
         }
     }

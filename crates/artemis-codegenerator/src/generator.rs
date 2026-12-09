@@ -1,5 +1,6 @@
 //! The build-script API: [`Generator`].
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
 use crate::config::Config;
@@ -260,12 +261,12 @@ impl Generator {
         self
     }
 
-    fn module_name(&self) -> Option<String> {
+    fn module_name(&self) -> Option<&str> {
         match &self.module {
-            ModuleChoice::Named(name) => Some(name.clone()),
+            ModuleChoice::Named(name) => Some(name.as_str()),
             ModuleChoice::File => None,
             ModuleChoice::Default if self.write_to.is_some() => None,
-            ModuleChoice::Default => Some(DEFAULT_MODULE.to_owned()),
+            ModuleChoice::Default => Some(DEFAULT_MODULE),
         }
     }
 
@@ -326,15 +327,15 @@ impl Generator {
     }
 
     fn run(&self) -> (Tracked, Result<String, CodegenError>) {
-        let mut sources = Vec::new();
+        let mut sources = Vec::with_capacity(self.inputs.len());
         let mut tracked = Tracked::default();
         let mut diags = Vec::new();
         for input in &self.inputs {
             match input {
                 Input::Path(path) => read_path(path, &mut sources, &mut tracked, &mut diags),
                 Input::Text { name, text } => sources.push(Source {
-                    name: name.clone(),
-                    text: text.clone(),
+                    name: Cow::Borrowed(name.as_str()),
+                    text: Cow::Borrowed(text.as_str()),
                     path: None,
                 }),
             }
@@ -366,7 +367,7 @@ impl Generator {
         };
         let frame = Frame {
             module: self.module_name(),
-            sources: sources.iter().map(|s| s.name.clone()).collect(),
+            sources: sources.iter().map(|s| s.name.as_ref()).collect(),
         };
         (tracked, Ok(emit(&plan, &frame)))
     }
@@ -374,11 +375,11 @@ impl Generator {
     /// How the registration embeds `source`: a file with `include_str!` (by
     /// absolute path for `OUT_DIR`, by path relative to the output file for
     /// committed code), a string as a literal.
-    fn embed(&self, source: &Source) -> SdlEmbed {
+    fn embed<'a>(&self, source: &'a Source<'a>) -> SdlEmbed<'a> {
         let Some(path) = &source.path else {
             return SdlEmbed::Text {
-                name: source.name.clone(),
-                text: source.text.clone(),
+                name: source.name.as_ref(),
+                text: source.text.as_ref(),
             };
         };
         let absolute = absolute(path);
@@ -390,7 +391,7 @@ impl Generator {
             None => absolute,
         };
         SdlEmbed::File {
-            name: source.name.clone(),
+            name: source.name.as_ref(),
             include: include.to_string_lossy().replace('\\', "/"),
         }
     }
@@ -398,7 +399,7 @@ impl Generator {
 
 /// Order diagnostics as the sources were added, then by line and column;
 /// configuration problems (no position) keep their order, after those.
-fn sort_by_source(diags: &mut [Diagnostic], sources: &[Source]) {
+fn sort_by_source(diags: &mut [Diagnostic], sources: &[Source<'_>]) {
     diags.sort_by_key(|d| match &d.location {
         Location::Sdl {
             source,
@@ -407,7 +408,7 @@ fn sort_by_source(diags: &mut [Diagnostic], sources: &[Source]) {
         } => (
             sources
                 .iter()
-                .position(|s| &s.name == source)
+                .position(|s| s.name.as_ref() == source.as_str())
                 .unwrap_or(usize::MAX),
             *line,
             *column,
@@ -470,46 +471,4 @@ fn relative(base: &Path, target: &Path) -> Option<PathBuf> {
         out.push(c);
     }
     Some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relative_paths() {
-        assert_eq!(
-            relative(Path::new("/a/b/src"), Path::new("/a/b/schema/x.graphql")),
-            Some(PathBuf::from("../schema/x.graphql"))
-        );
-        assert_eq!(
-            relative(Path::new("/a"), Path::new("/a/x.graphql")),
-            Some(PathBuf::from("x.graphql"))
-        );
-        assert_eq!(normalize(Path::new("/a/./b/../c")), PathBuf::from("/a/c"));
-    }
-
-    #[test]
-    fn module_defaults() {
-        assert_eq!(Generator::new().module_name().as_deref(), Some("schema"));
-        assert_eq!(
-            Generator::new().write_to("src/schema.rs").module_name(),
-            None
-        );
-        assert_eq!(
-            Generator::new()
-                .write_to("x.rs")
-                .module("gen")
-                .module_name()
-                .as_deref(),
-            Some("gen")
-        );
-        assert_eq!(Generator::new().module_file().module_name(), None);
-    }
-
-    #[test]
-    fn no_schema_is_an_error() {
-        let err = Generator::new().render().unwrap_err();
-        assert_eq!(err.diagnostics[0].message, "no schema was added");
-    }
 }

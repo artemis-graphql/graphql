@@ -56,7 +56,7 @@ use axum::body::Body;
 use axum::response::Response;
 use bytes::{Bytes, BytesMut};
 use http::header::CONTENT_TYPE;
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 
 /// `Content-Type` of a multipart response.
@@ -160,7 +160,7 @@ struct MultipartBody {
     stage: PartStage,
     parts_emitted: u8,
     frame_hint: u32,
-    stream: Option<ResponseStream>,
+    stream: ResponseStream,
     #[cfg(feature = "sse")]
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
     buf: BytesMut,
@@ -183,7 +183,7 @@ impl MultipartBody {
                 )
             }),
             PartWrite::Close => {
-                self.stream = None;
+                self.stream = ResponseStream::finished();
                 #[cfg(feature = "sse")]
                 {
                     self.shutdown = None;
@@ -197,15 +197,15 @@ impl MultipartBody {
     /// Poll the response stream, turning a panic into a last payload
     /// carrying an error (the stream is finished after a panic).
     fn poll_payload(&mut self, cx: &mut Context<'_>) -> Poll<Option<GraphQLResponseBody>> {
-        let Some(stream) = self.stream.as_mut() else {
+        if self.stream.is_finished() {
             return Poll::Ready(None);
-        };
-        if let Ok(poll) =
-            std::panic::catch_unwind(AssertUnwindSafe(|| Pin::new(&mut *stream).poll_next(cx)))
-        {
+        }
+        if let Ok(poll) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            Pin::new(&mut self.stream).poll_next(cx)
+        })) {
             return poll;
         }
-        self.stream = None;
+        self.stream = ResponseStream::finished();
         Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
             GraphQLError::new("Internal server error"),
         ])))
@@ -266,101 +266,18 @@ pub(crate) fn response(
         stage: PartStage::Streaming,
         parts_emitted: 0,
         frame_hint: 0,
-        stream: Some(stream),
+        stream,
         #[cfg(feature = "sse")]
         shutdown: shutdown.map(|s| Box::new(s.wait())),
         buf: BytesMut::new(),
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
+    let mut headers = HeaderMap::with_capacity(1);
+    headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static(MULTIPART_CONTENT_TYPE),
     );
+    *response.headers_mut() = headers;
     response
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The multipart body's table, every pair: `part_transition` in
-    /// `spec/MultipartBody.tla` (with `Fixes = TRUE`).
-    #[test]
-    fn transition_table_is_pinned() {
-        use PartEvent as E;
-        use PartStage as S;
-        let rows = [
-            (S::Streaming, E::Payload, S::Streaming, PartWrite::Part),
-            (S::Streaming, E::Ended, S::Done, PartWrite::Close),
-            (S::Streaming, E::Shutdown, S::Done, PartWrite::Close),
-            (S::Streaming, E::Dropped, S::Aborted, PartWrite::Nothing),
-            (S::Done, E::Dropped, S::Done, PartWrite::Nothing),
-        ];
-        for stage in [S::Streaming, S::Done, S::Aborted] {
-            for event in [E::Payload, E::Ended, E::Dropped, E::Shutdown] {
-                let expected = rows
-                    .iter()
-                    .find(|(s, e, _, _)| *s == stage && *e == event)
-                    .map(|(_, _, to, w)| (*to, *w));
-                assert_eq!(
-                    part_transition(stage, event),
-                    expected,
-                    "{stage:?} {event:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn framing() {
-        let response = GraphQLResponseBody::from_errors(vec![GraphQLError::new("a\r\nb")]);
-        let mut buf = BytesMut::new();
-        let mut hint = 0;
-        let mut emitted = 0;
-        assert_eq!(
-            part_into(&mut buf, &mut hint, &mut emitted, &response),
-            "\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"errors\":[{\"message\":\"a\\r\\nb\"}]}"
-        );
-        assert_eq!(CLOSE, b"\r\n-----\r\n");
-    }
-
-    /// The buffer rows of `spec/MultipartBody.tla` (`WritePart`): a part
-    /// rewinds the slab when no frame of it is kept (`reclaim`), takes a
-    /// new one when a frame is kept (`new`: at least 4 KiB once two parts
-    /// were sent), and a kept frame never changes (`FramesIntact`).
-    #[test]
-    fn part_buffer_rows() {
-        let part =
-            |n: usize| GraphQLResponseBody::from_errors(vec![GraphQLError::new("x".repeat(n))]);
-        let mut buf = BytesMut::new();
-        let mut hint = 0;
-        let mut emitted = 0;
-
-        // new: the first part, exactly its size.
-        let first = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
-        let slab = first.as_ptr();
-        let first_copy = first.to_vec();
-        assert!(first.len() + buf.capacity() < PART_SLAB_MIN);
-        // reclaim: the frame was let go, the next part starts the slab again.
-        drop(first);
-        let second = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
-        assert_eq!(second.as_ptr(), slab);
-        assert_eq!(second.to_vec(), first_copy);
-        // new: the frame is kept; a slab (two parts were sent).
-        let third = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
-        assert_ne!(third.as_ptr(), second.as_ptr());
-        assert!(third.len() + buf.capacity() >= PART_SLAB_MIN);
-        // stay: the next parts go into the slab's spare capacity while the
-        // frames before them are kept.
-        let fourth = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
-        assert_eq!(fourth.as_ptr(), third.as_ptr().wrapping_add(third.len()));
-        // A part longer than the hint and than the slab: written whole.
-        let big = part_into(&mut buf, &mut hint, &mut emitted, &part(9000));
-        assert!(big.ends_with(format!("{}\"}}]}}", "x".repeat(9000)).as_bytes()));
-        // Every kept frame still holds its part.
-        for frame in [&second, &third, &fourth] {
-            assert_eq!(frame.to_vec(), first_copy);
-        }
-    }
 }

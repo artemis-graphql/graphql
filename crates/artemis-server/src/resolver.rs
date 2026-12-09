@@ -5,12 +5,14 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_core::{
-    FieldError, FieldResolver, ResolveContext, ResolveFuture, Value, default_field_resolver,
+    FieldError, FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture, ResolvedValue,
+    Value, default_field_resolver,
 };
+use futures_util::FutureExt;
 
 use crate::context::{Ctx, Shared};
 use crate::error::Error;
-use crate::value::IntoValue;
+use crate::local::IntoResolveOutput;
 
 /// A synchronous resolver closure: `Fn(Ctx) -> Result<T, Error>`.
 pub(crate) struct SyncFn<F> {
@@ -21,7 +23,7 @@ pub(crate) struct SyncFn<F> {
 impl<F, T> FieldResolver for SyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
@@ -37,12 +39,12 @@ where
 impl<F, T> SyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     #[inline]
-    fn call(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+    fn call(&self, ctx: ResolveContext<'_>) -> Result<ResolvedValue, FieldError> {
         match (self.f)(Ctx::new(ctx, &self.shared)) {
-            Ok(v) => Ok(v.into_value()),
+            Ok(v) => Ok(v.into_resolve_output()),
             Err(e) => Err(self.shared.policy.map(e)),
         }
     }
@@ -59,28 +61,24 @@ impl<F, Fut, T> FieldResolver for AsyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    T: IntoValue,
+    T: IntoResolveOutput,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let policy = &self.shared.policy;
-        ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(policy.map(e)),
-            }
-        })
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        }))
     }
 
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let shared = Arc::clone(&self.shared);
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(shared.policy.map(e)),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(shared.policy.map(e)),
+        })))
     }
 
     /// Borrows the error policy from `&self` (which outlives execution)
@@ -92,18 +90,15 @@ where
     ) -> Option<ResolveFuture<'a>> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let policy = &self.shared.policy;
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(policy.map(e)),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        })))
     }
 }
 
 /// A fallible-setup async resolver closure: `Fn(Ctx) -> Result<Fut, Error>`
-/// where `Fut: Future<Output = Result<T, E>> + Send + 'static` and
-/// `E: Into<Error>`.
+/// where `Fut: Future<Output = Result<T, Error>> + Send + 'static`.
 ///
 /// Setup errors short-circuit synchronously as [`ResolveFuture::Ready`]
 /// without boxing a future, and `Fut` does not need an outer `async move`
@@ -113,12 +108,11 @@ pub(crate) struct TryAsyncFn<F> {
     pub(crate) shared: Arc<Shared>,
 }
 
-impl<F, Fut, T, E> FieldResolver for TryAsyncFn<F>
+impl<F, Fut, T> FieldResolver for TryAsyncFn<F>
 where
     F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
-    Fut: Future<Output = Result<T, E>> + Send + 'static,
-    T: IntoValue,
-    E: Into<Error>,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    T: IntoResolveOutput,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
@@ -126,12 +120,10 @@ where
             Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
         };
         let policy = &self.shared.policy;
-        ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(policy.map(e.into())),
-            }
-        })
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        }))
     }
 
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
@@ -140,12 +132,10 @@ where
             Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
         };
         let shared = Arc::clone(&self.shared);
-        Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(shared.policy.map(e.into())),
-            }
-        }))
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(shared.policy.map(e)),
+        })))
     }
 
     fn resolve_detached_borrowed<'a>(
@@ -157,12 +147,143 @@ where
             Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
         };
         let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        })))
+    }
+}
+
+/// Adapt a `Future<Output = Result<T, E>>` to `Future<Output = Result<T, Error>>`
+/// without an extra `async` state machine (used by `artemis-macros-impl`).
+#[doc(hidden)]
+#[inline]
+pub fn map_future_err<Fut, T, E>(fut: Fut) -> impl Future<Output = Result<T, Error>> + Send
+where
+    Fut: Future<Output = Result<T, E>> + Send,
+    E: Into<Error>,
+{
+    fn convert<T, E: Into<Error>>(res: Result<T, E>) -> Result<T, Error> {
+        res.map_err(Into::into)
+    }
+    fut.map(convert)
+}
+
+/// Adapt an infallible `Future<Output = T>` to `Future<Output = Result<T, Error>>`
+/// without an extra `async` state machine (used by `artemis-macros-impl`).
+#[doc(hidden)]
+#[inline]
+pub fn map_future_ok<Fut, T>(fut: Fut) -> impl Future<Output = Result<T, Error>> + Send
+where
+    Fut: Future<Output = T> + Send,
+{
+    fut.map(Result::Ok)
+}
+
+/// An async field resolver whose future may borrow `&self` and [`Ctx`].
+///
+/// Register with [`crate::ServerBuilder::resolver_impl`] or
+/// [`crate::ServerBuilder::subscription_event_impl`]. Because the returned
+/// future can borrow `&Ctx` (and any typed parent borrowed from it via
+/// [`Ctx::parent`]) across `.await`, implementations can be written as
+/// `async fn` without boxing or hoisting context lookups.
+///
+/// The adapter implements [`FieldResolver::resolve_owned`] so the executor
+/// moves [`OwnedResolveContext`] (cloning only an `Arc` for
+/// [`artemis_core::Value::Typed`] parents) directly into a single boxed future
+/// on its detached list-join path. For raw [`Value::Object`] parents that
+/// cannot be cheaply cloned, use [`DetachedAsyncResolver`] instead.
+pub trait AsyncResolver: Send + Sync + 'static {
+    /// The resolved GraphQL value type.
+    type Output: IntoResolveOutput;
+
+    /// Resolve the field asynchronously.
+    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Self::Output, Error>> + Send;
+}
+
+/// Adapter for [`AsyncResolver`] whose future borrows `&self` and `ctx`.
+pub(crate) struct BorrowingAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R: AsyncResolver> FieldResolver for BorrowingAsyncFn<R> {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::pending(async move {
+            let ctx = Ctx::new(ctx, &self.shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(v) => Ok(v.into_resolve_output()),
+                Err(e) => Err(self.shared.policy.map(e)),
+            }
+        })
+    }
+
+    fn resolve_owned<'a>(
+        &'a self,
+        owned: &mut Option<OwnedResolveContext<'a>>,
+    ) -> Option<ResolveFuture<'a>> {
+        let owned = owned.take()?;
         Some(ResolveFuture::pending(async move {
-            match fut.await {
-                Ok(v) => Ok(v.into_value()),
-                Err(e) => Err(policy.map(e.into())),
+            let ctx = Ctx::from_owned(&owned, &self.shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(v) => Ok(v.into_resolve_output()),
+                Err(e) => Err(self.shared.policy.map(e)),
             }
         }))
+    }
+}
+
+/// A detached async field resolver whose synchronous setup reads what it needs
+/// from [`Ctx`] and whose returned future may borrow `&self` (but not `ctx`).
+///
+/// Register with [`crate::ServerBuilder::resolver_impl`]. Setup
+/// errors short-circuit synchronously as [`ResolveFuture::Ready`] without
+/// boxing, and the future stays on the executor's zero-clone detached fast
+/// path (`FieldResolver::resolve_detached_borrowed`) while still avoiding a
+/// second heap box for the future.
+pub trait DetachedAsyncResolver: Send + Sync + 'static {
+    /// The resolved GraphQL value type.
+    type Output: IntoResolveOutput;
+
+    /// Extract synchronous inputs from `ctx` and return the resolution future.
+    fn resolve<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Future<Output = Result<Self::Output, Error>> + Send + use<'a, Self>, Error>;
+}
+
+/// Adapter for [`DetachedAsyncResolver`] using `resolve_detached_borrowed`.
+pub(crate) struct DetachedAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R: DetachedAsyncResolver> FieldResolver for DetachedAsyncFn<R> {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match self.resolver.resolve(&Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let policy = &self.shared.policy;
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        }))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match self.resolver.resolve(&Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolve_output()),
+            Err(e) => Err(policy.map(e)),
+        })))
     }
 }
 
@@ -175,12 +296,12 @@ pub struct PropertyResolver;
 impl FieldResolver for PropertyResolver {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Ready(default_field_resolver(ctx.parent, &ctx.field_def.name))
+        ResolveFuture::ready_value(default_field_resolver(ctx.parent, &ctx.field_def.name))
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::Ready(default_field_resolver(
+        Some(ResolveFuture::ready_value(default_field_resolver(
             ctx.parent,
             &ctx.field_def.name,
         )))
@@ -223,11 +344,24 @@ where
     F: Fn(Result<Value, FieldError>) -> Result<Value, FieldError> + Send + Sync,
 {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        match self.inner.resolve(ctx) {
-            ResolveFuture::Ready(r) => ResolveFuture::Ready((self.f)(r)),
-            ResolveFuture::Pending(fut) => {
-                ResolveFuture::pending(async move { (self.f)(fut.await) })
-            }
-        }
+        self.inner.resolve(ctx).map_value(|r| (self.f)(r))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        self.inner
+            .resolve_detached_borrowed(ctx)
+            .map(|fut| fut.map_value(|r| (self.f)(r)))
+    }
+
+    fn resolve_owned<'a>(
+        &'a self,
+        ctx: &mut Option<OwnedResolveContext<'a>>,
+    ) -> Option<ResolveFuture<'a>> {
+        self.inner
+            .resolve_owned(ctx)
+            .map(|fut| fut.map_value(|r| (self.f)(r)))
     }
 }

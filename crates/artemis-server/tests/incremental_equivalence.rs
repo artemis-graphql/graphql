@@ -34,7 +34,8 @@ impl Drop for BioLoader {
     }
 }
 
-impl BatchLoader<i64> for BioLoader {
+impl BatchLoader for BioLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -73,7 +74,7 @@ fn server(c: &Counters) -> Server {
     Server::builder()
         .sdl(SDL)
         .incremental_delivery(true)
-        .loader(move || {
+        .loader_factory(move || {
             c.live.fetch_add(1, Ordering::SeqCst);
             artemis_dataloader::DataLoader::new(BioLoader {
                 calls: Arc::clone(&c.calls),
@@ -85,7 +86,7 @@ fn server(c: &Counters) -> Server {
             let id: i64 = ctx.arg("id")?;
             Ok(user(id))
         })
-        .list_stream("Query", "numbers", |ctx| {
+        .query("numbers", |ctx| {
             let to: i64 = ctx.arg("to")?;
             Ok(stream::iter(1..=to))
         })
@@ -99,30 +100,29 @@ fn server(c: &Counters) -> Server {
         .query("ints", |_| {
             Ok(Value::List(vec![Value::Int(1), Value::Null, Value::Int(3)]))
         })
-        .list_stream("Query", "broken", |_| {
+        .query("broken", |_| {
             Ok(stream::iter(vec![
                 Ok(Value::Int(1)),
                 Err(Error::internal_message("stream backend exploded")),
             ]))
         })
-        .resolver_async("User", "bio", |ctx| {
+        .resolver("User", "bio", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64);
-            let loader = ctx.loader::<i64, BioLoader>();
-            async move {
-                let loader = loader?;
+            let loader = ctx.loader::<BioLoader>()?;
+            Ok(async move {
                 loader
                     .load(id.unwrap_or_default())
                     .await
                     .map_err(Error::internal_message)
-            }
+            })
         })
         .resolver("User", "friends", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)

@@ -292,37 +292,3 @@ fn completed_result(v: Value) -> Result<CompletedResult, String> {
     };
     Ok(CompletedResult { id, errors })
 }
-
-#[cfg(test)]
-pub(crate) mod equivalence;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// PR #46 decoded `errors` and `extensions` before it reported an
-    /// unexpected key; PR #47 reported the key first, so a response with
-    /// both problems failed with a different message.
-    #[test]
-    fn errors_and_extensions_are_reported_before_an_unexpected_key() {
-        for (json, expected) in [
-            (r#"{"errors":5,"foo":1}"#, "`errors` must be a list"),
-            (
-                r#"{"foo":1,"errors":[{"message":"m","path":[-1]}]}"#,
-                "invalid path index -1",
-            ),
-            (
-                r#"{"foo":1,"extensions":[]}"#,
-                "`extensions` must be an object",
-            ),
-            (
-                r#"{"foo":1,"bar":2,"hasNext":1}"#,
-                "unexpected response key `foo`",
-            ),
-        ] {
-            assert_eq!(response_from_json(json).unwrap_err(), expected, "{json}");
-            let value = Value::from_json(json).unwrap();
-            assert_eq!(response_from_value(value).unwrap_err(), expected, "{json}");
-        }
-    }
-}

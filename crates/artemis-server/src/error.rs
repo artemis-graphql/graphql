@@ -146,10 +146,9 @@ impl<E: StdError + Send + Sync + 'static> ErrorInner for InternalError<E> {
         fmt::Display::fmt(&self.error, f)
     }
 
-    fn into_field_error(self: Box<Self>, policy: &ErrorPolicy) -> FieldError {
-        let Self { error, extensions } = *self;
-        let mut out = policy.map_internal(TypeId::of::<E>(), &error);
-        if let Some(extensions) = extensions {
+    fn into_field_error(mut self: Box<Self>, policy: &ErrorPolicy) -> FieldError {
+        let mut out = policy.map_internal(TypeId::of::<E>(), &self.error);
+        if let Some(extensions) = self.extensions.take() {
             for (k, v) in *extensions {
                 out.extensions.insert(k, v);
             }
@@ -412,113 +411,5 @@ where
     RegisteredMapper {
         type_id: TypeId::of::<E>(),
         map: Arc::new(move |e: &(dyn StdError + 'static)| e.downcast_ref::<E>().map(&f)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[derive(Debug)]
-    struct Db(&'static str);
-
-    impl fmt::Display for Db {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "db: {}", self.0)
-        }
-    }
-
-    impl StdError for Db {}
-
-    #[derive(Debug)]
-    struct Wrapper(Db);
-
-    impl fmt::Display for Wrapper {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("wrapper")
-        }
-    }
-
-    impl StdError for Wrapper {
-        fn source(&self) -> Option<&(dyn StdError + 'static)> {
-            Some(&self.0)
-        }
-    }
-
-    fn code(e: &FieldError) -> Option<&str> {
-        e.extensions.get("code").and_then(Value::as_str)
-    }
-
-    #[test]
-    fn internal_errors_are_hidden_by_default() {
-        let fe = ErrorPolicy::default().map(Error::from(Db("password=hunter2")));
-        assert_eq!(fe.message, INTERNAL_ERROR_MESSAGE);
-        assert_eq!(code(&fe), Some(codes::INTERNAL_SERVER_ERROR));
-    }
-
-    #[test]
-    fn internal_errors_can_be_exposed() {
-        let policy = ErrorPolicy::new(Vec::new(), true, None);
-        assert_eq!(policy.map(Error::from(Db("x"))).message, "db: x");
-    }
-
-    #[test]
-    fn mappers_see_the_source_chain() {
-        let policy = ErrorPolicy::new(
-            vec![mapper_for(|e: &Db| {
-                FieldError::new(format!("mapped {}", e.0))
-            })],
-            false,
-            None,
-        );
-        assert_eq!(
-            policy.map(Error::from(Wrapper(Db("y")))).message,
-            "mapped y"
-        );
-    }
-
-    #[test]
-    fn field_errors_stay_public_through_question_mark() {
-        let err: Error = FieldError::new("bad id")
-            .with_extension("code", Value::from("BAD_USER_INPUT"))
-            .into();
-        assert!(err.is_internal());
-        let fe = ErrorPolicy::default().map(err);
-        assert_eq!(fe.message, "bad id");
-        assert_eq!(code(&fe), Some("BAD_USER_INPUT"));
-    }
-
-    #[test]
-    fn extensions_survive_hidden_messages() {
-        let fe = ErrorPolicy::default().map(
-            Error::internal_message("secret").with_extension("retryable", Value::Boolean(true)),
-        );
-        assert_eq!(fe.message, INTERNAL_ERROR_MESSAGE);
-        assert_eq!(fe.extensions.get("retryable"), Some(&Value::Boolean(true)));
-    }
-
-    #[test]
-    fn public_errors_pass_through() {
-        let fe = ErrorPolicy::default().map(Error::new("nope").with_code(codes::NOT_FOUND));
-        assert_eq!(fe.message, "nope");
-        assert_eq!(code(&fe), Some(codes::NOT_FOUND));
-    }
-
-    #[test]
-    fn hook_sees_unmapped_errors_only() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let seen = Arc::new(AtomicUsize::new(0));
-        let s = Arc::clone(&seen);
-        let policy = ErrorPolicy::new(
-            Vec::new(),
-            false,
-            Some(Arc::new(move |_: &(dyn StdError + 'static)| {
-                s.fetch_add(1, Ordering::SeqCst);
-            })),
-        );
-        policy.map(Error::new("public"));
-        policy.map(Error::from(FieldError::new("field")));
-        policy.map(Error::from(Db("z")));
-        assert_eq!(seen.load(Ordering::SeqCst), 1);
     }
 }

@@ -8,16 +8,14 @@
 //!   an alias per custom scalar or mapped type — with `Option` for
 //!   nullable types, `Vec` for lists, descriptions as doc comments,
 //!   `@deprecated` as `#[deprecated]`, input defaults applied, `Box` where
-//!   types are recursive, and conversions to and from `artemis_server`'s
-//!   `Value` (`FromValue`/`IntoValue`);
-//! - a borrowed `{Type}Ref<'_>` view per object type, which resolver
-//!   methods receive as their parent: it reads fields from the parent value
-//!   on demand (`TryFrom` gives the owned struct);
+//!   types are recursive, and `artemis_server` conversions (`TypedObject` +
+//!   `IntoValue` for objects, `FromValue` / `IntoValue` for inputs and enums);
 //! - an argument struct per field with arguments, and a key type per
 //!   federation entity (an enum when it has several `@key`s);
 //! - a `{Type}Resolvers` trait per type whose fields need code, with a
-//!   typed method per such field (a list field configured with
-//!   [`Config::list_stream`] returns a stream of items), and a
+//!   typed method per such field receiving `parent: &{Type}` directly via
+//!   `Ctx::parent::<{Type}>()` (and a list field configured with
+//!   [`Config::list_stream`] returning an unboxed stream of items), and a
 //!   `{Type}Entity` trait per entity
 //!   with a typed reference resolver — **a missing method, or one with the
 //!   wrong argument, parent or return type, does not compile**;
@@ -26,12 +24,11 @@
 //!   `ServerBuilder`.
 //!
 //! The generated code uses only the public API of `artemis-server`: it
-//! makes the builder calls (`sdl_named`, `resolver`, `resolver_async`,
-//! `try_resolver_async`, `subscription`, `try_subscription_async`,
-//! `subscription_event`, `subscription_event_async`, `list_stream`,
-//! `list_stream_async`,
-//! `entity_fn`, `try_entity_fn_async`, `scalar_fn`, `default_resolver`) a
-//! hand-written server would.
+//! makes the builder calls (`sdl_named`, `resolver`, `resolver_impl`,
+//! `subscription`, `subscription_impl`, `subscription_event`,
+//! `subscription_event_impl`, `list_stream_impl`, `entity`,
+//! `entity_impl`, `scalar`, `default_resolver`) a hand-written server
+//! would.
 //!
 //! # Use
 //!
@@ -113,7 +110,7 @@
 //! }
 //!
 //! pub trait BookResolvers {
-//!     fn title(&self, ctx: &Ctx<'_>, parent: BookRef<'_>, args: BookTitleArgs) -> Result<String, Error>;
+//!     fn title(&self, ctx: &Ctx<'_>, parent: &Book, args: BookTitleArgs) -> Result<String, Error>;
 //! }
 //!
 //! pub trait QueryResolvers {
@@ -125,7 +122,7 @@
 //! pub fn register<R: Resolvers>(resolvers: R) -> impl Registration { .. }
 //! ```
 //!
-//! `Book.id` is a struct field, served from the parent value by the
+//! `Book.id` is a struct field, served from the parent `TypedObject` by the
 //! executor's default property resolver; `Book.title` takes arguments, so
 //! it is a trait method. You implement the traits on one type and
 //! register it:
@@ -135,14 +132,14 @@
 //!
 //! impl schema::QueryResolvers for Library {
 //!     fn book(&self, ctx: &Ctx<'_>, args: schema::QueryBookArgs) -> Result<Option<schema::Book>, Error> {
-//!         let shelf = ctx.try_data::<Shelf>()?;
+//!         let shelf = ctx.data::<Shelf>()?;
 //!         Ok(shelf.find(&args.id).map(|b| schema::Book { id: b.id.clone() }))
 //!     }
 //! }
 //!
 //! impl schema::BookResolvers for Library {
-//!     fn title(&self, ctx: &Ctx<'_>, parent: schema::BookRef<'_>, args: schema::BookTitleArgs) -> Result<String, Error> {
-//!         let title = ctx.try_data::<Shelf>()?.title(parent.id()?);
+//!     fn title(&self, ctx: &Ctx<'_>, parent: &schema::Book, args: schema::BookTitleArgs) -> Result<String, Error> {
+//!         let title = ctx.data::<Shelf>()?.title(&parent.id);
 //!         Ok(if args.upper == Some(true) { title.to_uppercase() } else { title })
 //!     }
 //! }
@@ -176,13 +173,14 @@
 //! ## Subscription fields
 //!
 //! A field of the subscription root is a method too, but it subscribes
-//! rather than resolves: it returns the field's source stream,
-//! `Result<EventStream<T>, Error>` (or `ResolverFuture<EventStream<T>>`
-//! when async), where `T` is the field's type and
-//! `artemis_server::EventStream<T>` is a boxed `Stream` of `Result<T,
-//! Error>` events. It is registered with `ServerBuilder::subscription`, and
-//! each event is executed against the subscription's selection set as the
-//! field's value.
+//! rather than resolves: it returns the field's source stream as an unboxed
+//! RPITIT stream, `Result<impl Stream<Item: StreamItem<T>> + Send + use<Self>, Error>`
+//! (or `impl Future<Output = Result<impl Stream<Item: StreamItem<T>> + Send + use<Self>, Error>> + Send`,
+//! implemented as `async fn`, when async), where `T` is the field's type and
+//! items can be either `T` directly (infallible) or `Result<T, E>` (fallible,
+//! where an `Err` item ends the subscription). It is registered with
+//! `ServerBuilder::subscription` (or `subscription_impl`), and each event is
+//! executed against the subscription's selection set as the field's value.
 //!
 //! [`Config::subscription_event`] adds the optional per-event step: the
 //! stream then carries source events of a Rust type you name (a generated
@@ -190,7 +188,7 @@
 //! second method, `{field}_event(&self, ctx, event, args) -> Result<T,
 //! Error>`, maps each event to the field's value with the field's
 //! arguments and the event's own dataloaders. It is registered with
-//! `ServerBuilder::subscription_event` (or `_async` with
+//! `ServerBuilder::subscription_event` (or `subscription_event_impl` with
 //! [`Config::subscription_event_async`]); an `Err` there is a field error of
 //! that event's response, and the subscription goes on.
 //!
@@ -198,7 +196,7 @@
 //! // Config::new().subscription_event("Subscription.stockChanged", "crate::StockEvent")
 //! pub trait SubscriptionResolvers {
 //!     fn stock_changed(&self, ctx: &Ctx<'_>, args: SubscriptionStockChangedArgs)
-//!         -> Result<EventStream<crate::StockEvent>, Error>;
+//!         -> Result<impl Stream<Item: StreamItem<crate::StockEvent>> + Send + use<Self>, Error>;
 //!     fn stock_changed_event(&self, ctx: &Ctx<'_>, event: crate::StockEvent,
 //!         args: SubscriptionStockChangedArgs) -> Result<Product, Error>;
 //! }
@@ -207,36 +205,40 @@
 //! ## Async lists
 //!
 //! [`Config::list_stream`] (or [`Config::list_stream_async`]) makes a list
-//! field's method return a stream of the list's items rather than the
-//! list: `Result<EventStream<Item>, Error>` (or
-//! `ResolverFuture<EventStream<Item>>`), where `Item` is the item type
-//! (`[Product!]!` streams `Product`, `[String]` streams `Option<String>`).
-//! It is registered with `ServerBuilder::list_stream` (`_async`): with
-//! `@stream` the server sends each item as the stream produces it, and
-//! otherwise collects the stream into the list. An `Err` item ends the list
-//! with that field error. The option on a field that is not a list, or on a
+//! field's method return an unboxed stream of the list's items rather than the
+//! list: `Result<impl Stream<Item: StreamItem<Item>> + Send + use<Self>, Error>`
+//! (or `impl Future<Output = Result<impl Stream<Item: StreamItem<Item>> + Send + use<Self>, Error>> + Send`,
+//! implemented as `async fn`), where `Item` is the item type (`[Product!]!`
+//! streams `Product`, `[String]` streams `Option<String>`), accepting either
+//! infallible `Item` values or `Result<Item, E>` items. It is registered with
+//! `ServerBuilder::resolver` (or `list_stream_impl` when async): with `@stream`
+//! the server sends each item as the stream produces it, and otherwise
+//! collects the stream into the list. An `Err` item ends the list with
+//! that field error. The option on a field that is not a list, or on a
 //! subscription root field, is a generator error located in the SDL.
 //!
 //! ```text
 //! // Config::new().list_stream("Query.products")
 //! pub trait QueryResolvers {
 //!     fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs)
-//!         -> Result<EventStream<Product>, Error>;
+//!         -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<Self>, Error>;
 //! }
 //! ```
 //!
 //! ## Async methods
 //!
-//! A method configured async returns `ResolverFuture<T>`, a generated
-//! alias for `Pin<Box<dyn Future<Output = Result<T, Error>> + Send +
-//! 'static>>`; implementations return `Box::pin(async move { .. })`,
-//! taking what they need from `self` and the context first. The future
-//! must be `'static` because the runtime polls it after the resolver call
-//! returns. A trait method returning `impl Future + Send + 'static`
-//! would still capture the `&self` and `&Ctx` lifetimes; opting out
-//! (`use<>`) needs Rust 1.87 and every implementation to repeat it. The
-//! boxed alias costs one allocation per call (measured in `benches/`) and
-//! asks nothing of implementations.
+//! Every async trait method — root fields (`Query`, `Mutation`,
+//! `Subscription` subscribe and event methods), non-root object fields
+//! receiving `parent: &T`, federation entities ([`Config::entity_async`]),
+//! and async list streams ([`Config::list_stream_async`]) — uses
+//! return-position `impl Future<Output = Result<T, Error>> + Send`.
+//! Implement them as plain `async fn`: the future can borrow `&self`,
+//! `&Ctx<'_>` (or `&EntityCtx<'_>`), and `parent: &T` across `.await`
+//! without `Box::pin`, `use<'a>`, or hoisting lookups out before an
+//! `async move`. Both generated object structs and `Config::map_type`
+//! structs are carried behind `Value::Typed(Arc<dyn TypedObject>)`, so the
+//! executor clones only the `Arc` (zero heap allocations) and stays on its
+//! single-box detached list-join path via `FieldResolver::resolve_owned`.
 //!
 //! ## Names
 //!
@@ -250,10 +252,14 @@
 //! # Configuration
 //!
 //! [`Config`]: scalar mappings with their wire coercion
-//! ([`ScalarType`]), mapping GraphQL types to existing Rust types
-//! ([`Config::map_type`]), renames, resolver and async choices, Rust-only
+//! ([`ScalarType`]), per-field and per-argument Rust type overrides
+//! ([`Config::field_type`], [`Config::arg_type`]), mapping GraphQL types to
+//! existing Rust types ([`Config::map_type`], passing `parent: &T` via
+//! `Ctx::parent::<T>()`), renames, resolver and async choices, Rust-only
 //! struct fields ([`Config::extra_field`]), derives and attributes, the
-//! module layout ([`Layout`]), and whether the SDL is embedded.
+//! module layout ([`Layout`]), and whether the SDL is embedded. See
+//! [`artemis-server`'s built-in scalar mapping](https://docs.rs/artemis-server/latest/artemis_server/#built-in-scalar-mapping)
+//! for `artemis_server::Id` and the five accepted `Int` integer types.
 //!
 //! # Generated code and lints
 //!
@@ -285,17 +291,19 @@
 //!     )
 //!     .render()?;
 //! assert!(code.contains("pub struct Book {"));
-//! assert!(code.contains("pub struct BookRef<'a> {"));
-//! assert!(code.contains("parent: BookRef<'_>,"));
+//! assert!(code.contains("impl TypedObject for Book {"));
+//! assert!(code.contains("parent: &Book,"));
 //! assert!(code.contains("pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {"));
 //! # Ok::<(), artemis_codegenerator::CodegenError>(())
 //! ```
 
+mod arena;
 mod classify;
 mod config;
 mod emit;
 mod error;
 mod generator;
+mod hash;
 mod model;
 pub mod naming;
 mod output;

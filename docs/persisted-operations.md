@@ -99,7 +99,8 @@ rt.block_on(async {
   Apollo Server and Apollo Router so proxies and client network layers do not
   cache or mask the retry/fallback signal.
 - **Default-off router fallback:** When persisted operations are disabled (the
-  default) and no custom `REQUEST`-phase instrumentation is installed,
+  default) and no installed instrumentation supplies documents
+  (`Instrumentation::supplies_documents`),
   `artemis-axum` answers a hash-only `extensions.persistedQuery` request with
   `PersistedQueryNotSupported` (`200 OK`, `PERSISTED_QUERY_NOT_SUPPORTED`),
   allowing an Apollo Router with subgraph APQ enabled to fall back cleanly to

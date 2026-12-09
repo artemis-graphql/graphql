@@ -65,7 +65,8 @@ impl EntityResolver for Recording {
                     Ok(Value::object([
                         ("id", Value::from(id.as_str())),
                         ("name", Value::String(format!("{type_name}-{id}"))),
-                    ]))
+                    ])
+                    .into())
                 })
                 .collect())
         })
@@ -93,8 +94,8 @@ impl std::future::Future for YieldOnce {
 fn build(rec: &Arc<Recording>) -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_resolver_arc("A", Arc::clone(rec) as Arc<dyn EntityResolver>)
-        .entity_resolver_arc("B", Arc::clone(rec) as Arc<dyn EntityResolver>)
+        .entity_resolver("A", Arc::clone(rec))
+        .entity_resolver("B", Arc::clone(rec) as Arc<dyn EntityResolver>)
         .entity_resolver_fn("Node", |_ctx, rep| {
             let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
             Ok(if id.starts_with('1') {
@@ -341,7 +342,8 @@ fn wrong_result_count_is_an_error() {
     let subgraph = single_type(Fixed(Ok(vec![Ok(Value::object([(
         "id",
         Value::from("1"),
-    )]))])));
+    )])
+    .into())])));
     let response = run(subgraph.schema(), QA, Some(&reps(TWO_AS)));
     assert_eq!(
         response.data.unwrap().to_json_string(),
@@ -359,7 +361,7 @@ fn wrong_result_count_is_an_error() {
 fn item_errors_and_not_found() {
     let subgraph = single_type(Fixed(Ok(vec![
         Err(FieldError::new("forbidden").with_extension("code", Value::from("FORBIDDEN"))),
-        Ok(Value::Null),
+        Ok(Value::Null.into()),
     ])));
     let response = run(subgraph.schema(), QA, Some(&reps(TWO_AS)));
     assert_eq!(
@@ -373,7 +375,10 @@ fn item_errors_and_not_found() {
         Some(&Value::from("FORBIDDEN"))
     );
 
-    let subgraph = single_type(Fixed(Ok(vec![Ok(Value::Int(1)), Ok(Value::Null)])));
+    let subgraph = single_type(Fixed(Ok(vec![
+        Ok(Value::Int(1).into()),
+        Ok(Value::Null.into()),
+    ])));
     let response = run(subgraph.schema(), QA, Some(&reps(TWO_AS)));
     assert_eq!(response.errors.len(), 1);
     assert!(
@@ -475,7 +480,7 @@ fn async_batch_resolver_with_dataloader_style_keys() {
                             unreachable!()
                         };
                         m.insert("name".to_owned(), Value::from("loaded"));
-                        Ok(Value::Object(m))
+                        Ok(Value::Object(m).into())
                     })
                     .collect())
             }

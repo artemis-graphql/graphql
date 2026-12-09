@@ -18,10 +18,12 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, IntoValue, OrderedMap, Registration, Representation,
-    ServerBuilder, Value, codes, input_field, input_object,
+    AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
+    input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -35,14 +37,61 @@ pub struct T {
     pub id: String,
 }
 
+impl TypedObject for T {
+    fn type_name(&self) -> &'static str {
+        "T"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for T {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for T {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for T {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "T")?;
         Ok(Self {
             id: input_field(object, "T", "id")?,
@@ -114,7 +163,7 @@ pub fn register_t_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Server
 where
     R: TEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("T", move |ctx, representation| {
+    builder.entity("T", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
     })
 }

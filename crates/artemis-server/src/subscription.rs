@@ -22,24 +22,24 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 
 use artemis_core::incremental::{ListStreamFuture, ListStreamResolver};
 use artemis_core::{
-    EventContext, EventScope, FieldError, RequestData, ResolveContext, Schema, Stream,
-    SubscribeFuture, SubscriptionResolver, Value,
+    EventContext, EventScope, RequestData, ResolveContext, ResolvedValue, Schema, Stream,
+    SubscribeFuture, SubscriptionResolver,
 };
+use futures_util::{FutureExt, StreamExt};
 
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
+use crate::local::{IntoResolveOutput, WithLocal};
 use crate::server::ServerInner;
-use crate::value::IntoValue;
 
-/// A boxed source stream of `T` events, the return type for subscribe
-/// functions that name their stream type (for example generated resolver
-/// traits): `Send`, `'static`, each item an event or an [`Error`] that ends
-/// the subscription. Any `Stream` of [`IntoEvent`] items works with
-/// [`crate::ServerBuilder::subscription`]; this alias is one of them.
+/// A boxed source stream of `T` events: `Send`, `'static`, each item an event
+/// or an [`Error`] that ends the subscription. Useful when a resolver branches
+/// between distinct concrete stream types; any `Stream` whose items implement
+/// [`IntoEvent`] (or [`StreamItem<T>`] for generated traits) works directly
+/// without boxing.
 pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send + 'static>>;
 
 /// The response stream of a subscription (see [`crate::Server::subscribe`]):
@@ -47,68 +47,58 @@ pub type EventStream<T> = Pin<Box<dyn Stream<Item = Result<T, Error>> + Send + '
 /// needs (`'static`, `Send`), so a transport can move it to its own task.
 pub type ResponseStream = artemis_core::ResponseStream<'static>;
 
-/// An item of a subscription's source stream: an event value, or a
-/// `Result` whose error ends the subscription.
+/// An item of a subscription's source stream: an event value (or
+/// [`crate::WithLocal`] attaching per-event local context), or a `Result`
+/// whose error ends the subscription.
 ///
-/// Implemented for every [`IntoValue`] type (an infallible source) and for
-/// `Result<T, E>` with `T: IntoValue` and `E: Into<Error>`.
+/// Implemented for every [`IntoResolveOutput`] type (an infallible source) and
+/// for `Result<T, E>` with `T: IntoResolveOutput` and `E: Into<Error>`.
 pub trait IntoEvent {
-    /// The event's value, or the error that ends the stream.
-    fn into_event(self) -> Result<Value, Error>;
+    /// The event's resolved value, or the error that ends the stream.
+    fn into_event(self) -> Result<ResolvedValue, Error>;
 }
 
-impl<T: IntoValue> IntoEvent for T {
+impl<T: IntoResolveOutput> IntoEvent for T {
     #[inline]
-    fn into_event(self) -> Result<Value, Error> {
-        Ok(self.into_value())
+    fn into_event(self) -> Result<ResolvedValue, Error> {
+        Ok(self.into_resolve_output())
     }
 }
 
-impl<T: IntoValue, E: Into<Error>> IntoEvent for Result<T, E> {
+impl<T: IntoResolveOutput, E: Into<Error>> IntoEvent for Result<T, E> {
     #[inline]
-    fn into_event(self) -> Result<Value, Error> {
-        self.map(IntoValue::into_value).map_err(Into::into)
+    fn into_event(self) -> Result<ResolvedValue, Error> {
+        self.map(IntoResolveOutput::into_resolve_output)
+            .map_err(Into::into)
     }
 }
 
-/// A user source stream mapped to `artemis-core`'s event items, with errors
-/// through the server's error policy (mapping and masking).
-struct MapEvents<S> {
-    inner: Pin<Box<S>>,
-    shared: Arc<Shared>,
-}
+/// An item of a typed subscription or async-list stream for schema item type
+/// `T`: either `T` directly (infallible), [`WithLocal<T>`], or
+/// `Result<Item, E>` where `E: Into<Error>` (a fallible item whose error ends
+/// the stream).
+///
+/// Used as the item bound on generated stream resolver traits
+/// (`impl Stream<Item: StreamItem<T>> + Send`), so implementations can yield
+/// `T` directly or `Result<T, E>` without boxing the stream or wrapping
+/// infallible items in `Ok(...)`.
+pub trait StreamItem<T>: IntoEvent {}
 
-impl<S> Stream for MapEvents<S>
-where
-    S: Stream,
-    S::Item: IntoEvent,
-{
-    type Item = Result<Value, FieldError>;
+impl<T: IntoResolveOutput> StreamItem<T> for T {}
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(item)) => Poll::Ready(Some(
-                item.into_event().map_err(|e| self.shared.policy.map(e)),
-            )),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
+impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<T, E> {}
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
-    }
-}
+impl<T: IntoResolveOutput> StreamItem<T> for WithLocal<T> {}
+
+impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
 
 fn map_events<S>(stream: S, shared: &Arc<Shared>) -> artemis_core::EventStream
 where
     S: Stream + Send + 'static,
     S::Item: IntoEvent,
 {
-    Box::pin(MapEvents {
-        inner: Box::pin(stream),
-        shared: Arc::clone(shared),
-    })
+    let shared = Arc::clone(shared);
+    Box::pin(stream.map(move |item| item.into_event().map_err(|e| shared.policy.map(e))))
 }
 
 /// A synchronous subscribe closure: `Fn(Ctx) -> Result<S, Error>`.
@@ -150,8 +140,94 @@ where
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
         let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
+    }
+}
+
+/// A fallible-setup async subscribe closure: `Fn(Ctx) -> Result<Fut, Error>`
+/// where `Fut: Future<Output = Result<S, Error>> + Send + 'static`.
+pub(crate) struct TrySubscribeAsyncFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> SubscriptionResolver for TrySubscribeAsyncFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return SubscribeFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
+    }
+}
+
+/// An async stream-producing resolver (for subscriptions or async lists) whose
+/// setup future may borrow `&self` and [`Ctx`], returning an unboxed stream.
+///
+/// Register with [`crate::ServerBuilder::subscription_impl`] or
+/// [`crate::ServerBuilder::list_stream_impl`]. Because the setup future can
+/// borrow `&Ctx` across `.await` and the stream is returned via RPITIT,
+/// implementations can be written as `async fn` without boxing either the
+/// future or the stream.
+pub trait AsyncStreamResolver: Send + Sync + 'static {
+    /// Produce the stream asynchronously.
+    fn resolve(
+        &self,
+        ctx: &Ctx<'_>,
+    ) -> impl Future<Output = Result<impl Stream<Item: IntoEvent> + Send + use<Self>, Error>> + Send;
+}
+
+/// Adapter for [`AsyncStreamResolver`] as a [`SubscriptionResolver`].
+pub(crate) struct BorrowingSubscribeAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> SubscriptionResolver for BorrowingSubscribeAsyncFn<R>
+where
+    R: AsyncStreamResolver,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let shared = &self.shared;
         SubscribeFuture::pending(async move {
-            match fut.await {
+            let ctx = Ctx::new(ctx, shared);
+            match self.resolver.resolve(&ctx).await {
+                Ok(stream) => Ok(map_events(stream, shared)),
+                Err(e) => Err(shared.policy.map(e)),
+            }
+        })
+    }
+}
+
+/// Adapter for [`AsyncStreamResolver`] as a [`ListStreamResolver`].
+pub(crate) struct BorrowingListStreamAsyncFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> ListStreamResolver for BorrowingListStreamAsyncFn<R>
+where
+    R: AsyncStreamResolver,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let shared = &self.shared;
+        ListStreamFuture::pending(async move {
+            let ctx = Ctx::new(ctx, shared);
+            match self.resolver.resolve(&ctx).await {
                 Ok(stream) => Ok(map_events(stream, shared)),
                 Err(e) => Err(shared.policy.map(e)),
             }
@@ -168,9 +244,8 @@ impl EventScope for EventLoaders {
         let mut data = subscription_data.clone();
         let extensions = data
             .get::<RequestScope>()
-            .map(|s| s.extensions.clone())
-            .unwrap_or_default();
-        let scope = Arc::new(RequestScope::new(extensions));
+            .and_then(|s| s.extensions.as_ref().map(Arc::clone));
+        let scope = Arc::new(RequestScope::with_shared_extensions(extensions));
         data.insert_arc(Arc::clone(&scope));
         EventContext {
             data,
@@ -192,12 +267,12 @@ impl Deref for ServerSchema {
     type Target = Schema;
 
     fn deref(&self) -> &Schema {
-        &self.0.schema
+        self.0.built.schema()
     }
 }
 
 // ---------------------------------------------------------------------------
-// Async-list resolvers (`ServerBuilder::list_stream`)
+// Async-list resolvers (streams returned from `query` / `mutation` / `resolver`)
 // ---------------------------------------------------------------------------
 
 /// A synchronous async-list closure: `Fn(Ctx) -> Result<S, Error>`, its
@@ -239,12 +314,38 @@ where
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
         let fut = (self.f)(Ctx::new(ctx, &self.shared));
-        let shared = Arc::clone(&self.shared);
-        ListStreamFuture::pending(async move {
-            match fut.await {
-                Ok(stream) => Ok(map_events(stream, &shared)),
-                Err(e) => Err(shared.policy.map(e)),
-            }
-        })
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
+    }
+}
+
+/// A fallible-setup async list-stream closure: `Fn(Ctx) -> Result<Fut, Error>`
+/// where `Fut: Future<Output = Result<S, Error>> + Send + 'static`.
+pub(crate) struct TryListStreamAsyncFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> ListStreamResolver for TryListStreamAsyncFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync,
+    Fut: Future<Output = Result<S, Error>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = match (self.f)(Ctx::new(ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e)),
+        }))
     }
 }

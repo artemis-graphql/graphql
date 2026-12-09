@@ -1,29 +1,18 @@
 [package]
 name = "artemis-server"
-description = "Schema-first GraphQL server framework for Artemis: SDL loading, resolver registration with startup verification, context and DI, per-request dataloaders, federation entities, scalars, directives and error mapping"
+description = "Shared GraphQL server runtime for Artemis: schema loading, resolver registration with startup verification, context and DI, per-request dataloaders, federation entities, scalars, directives and error mapping"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["graphql", "federation", "server", "schema-first"]
+keywords = ["graphql", "federation", "server"]
 categories = ["web-programming", "asynchronous"]
 # The benches need the unpublished `artemis-bench` crate.
 exclude = ["benches/"]
 
-# Document the optional modules (`ws`, `graphiql`, `http`, the macros).
-[package.metadata.docs.rs]
-all-features = true
-
 [lints]
 workspace = true
-
-[features]
-default = []
-# Re-export the `artemis-macros` proc macros (`#[resolvers]`, `#[query]`,
-# `#[mutation]`, `#[resolver]`, `#[entity]` and the `InputObject`, `Enum`
-# and `Scalar` derives). Off by default: the runtime API needs no macros.
-macros = ["dep:artemis-macros"]
 
 [dependencies]
 # Runtime-agnostic: no async runtime and no HTTP types. The transport crate
@@ -31,8 +20,8 @@ macros = ["dep:artemis-macros"]
 artemis-core = { workspace = true }
 artemis-dataloader = { workspace = true }
 artemis-federation = { workspace = true }
-artemis-macros = { workspace = true, optional = true }
 artemis-parser = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
@@ -41,6 +30,7 @@ artemis-bench = { workspace = true }
 artemis-test = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true }
+trybuild = { workspace = true }
 
 [[bench]]
 name = "server"

@@ -4,17 +4,17 @@
 //! dynamic API, and through the traits `artemis-codegenerator` generates
 //! (the checked-in `tests/snapshots/bench_runtime.rs`).
 //!
-//! Both sides make the same builder calls (`resolver`, `resolver_async`,
-//! `entity_fn_async`, `list_stream`, `list_stream_async`) and load through the same dataloaders, so the
-//! difference is what the typed layer costs: decoding arguments and
-//! parents into structs, building structs and converting them to values,
-//! and one boxed future per async resolver call.
+//! Both sides load through the same dataloaders and execute against the
+//! same store, so the difference is what the typed layer costs: decoding
+//! arguments and parents into structs, building structs and converting them
+//! to values, and boxed item streams for async lists.
 
 #![allow(
     dead_code,
     unreachable_pub,
     clippy::missing_panics_doc,
-    clippy::unnecessary_wraps
+    clippy::unnecessary_wraps,
+    clippy::unused_async_trait_impl
 )]
 
 use std::collections::HashMap;
@@ -23,9 +23,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_dataloader::BatchLoader;
-use artemis_server::stream::iter;
+use artemis_server::stream::{Stream, iter};
 use artemis_server::{
-    Ctx, EntityCtx, Error, EventStream, Request, Response, Server, ServerBuilder, Value,
+    Ctx, EntityCtx, Error, Request, Response, Server, ServerBuilder, StreamItem, Value,
 };
 
 #[allow(clippy::all, clippy::pedantic)]
@@ -34,9 +34,8 @@ use artemis_server::{
 pub mod generated;
 
 use generated::{
-    Author, Listing, ListingRef, ListingStatus, Product, ProductKey, ProductRef,
-    ProductRelatedArgs, QueryListingsArgs, QueryProductArgs, QueryProductStreamArgs,
-    QueryProductsArgs, ResolverFuture,
+    Author, Listing, ListingStatus, Product, ProductKey, ProductRelatedArgs, QueryListingsArgs,
+    QueryProductArgs, QueryProductStreamArgs, QueryProductsArgs,
 };
 
 pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql");
@@ -150,7 +149,8 @@ pub struct Viewer(pub String);
 #[derive(Clone)]
 pub struct AuthorLoader;
 
-impl BatchLoader<String> for AuthorLoader {
+impl BatchLoader for AuthorLoader {
+    type Key = String;
     type Value = AuthorRecord;
     type Error = Infallible;
 
@@ -175,7 +175,8 @@ impl BatchLoader<String> for AuthorLoader {
 #[derive(Clone)]
 pub struct ProductLoader(pub Arc<Store>);
 
-impl BatchLoader<String> for ProductLoader {
+impl BatchLoader for ProductLoader {
+    type Key = String;
     type Value = Record;
     type Error = Infallible;
 
@@ -206,8 +207,8 @@ fn badge(currency: &str, price: i64) -> String {
 fn base(store: &Arc<Store>) -> ServerBuilder {
     Server::builder()
         .app_data_arc(Arc::clone(store))
-        .batch_loader(AuthorLoader)
-        .batch_loader(ProductLoader(Arc::clone(store)))
+        .loader(AuthorLoader)
+        .loader(ProductLoader(Arc::clone(store)))
         .incremental_delivery(true)
 }
 
@@ -248,10 +249,10 @@ fn author_value(a: AuthorRecord) -> Value {
 pub fn dynamic(store: &Arc<Store>) -> Server {
     base(store)
         .sdl(SDL)
-        .query_async("product", |ctx| {
-            let loader = ctx.loader::<String, ProductLoader>();
-            let id = ctx.arg::<String>("id");
-            async move { Ok(loader?.load(id?).await?.as_ref().map(record_value)) }
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let id = ctx.arg::<String>("id")?;
+            Ok(async move { Ok(loader.load(id).await?.as_ref().map(record_value)) })
         })
         .query("products", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
@@ -262,7 +263,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             let contains = filter
                 .and_then(|f| f.get("nameContains"))
                 .and_then(Value::as_str);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             let first = usize::try_from(first).unwrap_or(0);
             Ok(Value::List(
                 store
@@ -294,7 +295,7 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
                 Some(v) => v.as_i64().unwrap_or(50),
             };
             let search = filter.and_then(|f| f.get("search")).and_then(Value::as_str);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             let limit = usize::try_from(limit).unwrap_or(0);
             Ok(Value::List(
                 store
@@ -305,48 +306,46 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
             ))
         })
         .query("viewer", |ctx| {
-            Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
         })
         .resolver("Product", "label", |ctx| {
-            let name = ctx.parent_as::<String>("name")?;
-            let price = ctx.parent_as::<i64>("price")?;
+            let name = ctx.parent_field::<String>("name")?;
+            let price = ctx.parent_field::<i64>("price")?;
             Ok(label(&name, price))
         })
-        .resolver_async("Product", "author", |ctx| {
-            let loader = ctx.loader::<String, AuthorLoader>();
-            let id = ctx.parent_as::<String>("authorId");
-            async move {
-                let id = id?;
-                let author = loader?.load(id.clone()).await?;
+        .resolver("Product", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent_field::<String>("authorId")?;
+            Ok(async move {
+                let author = loader.load(id.clone()).await?;
                 author
                     .map(author_value)
                     .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-            }
+            })
         })
         .resolver("Listing", "summary", |ctx| {
-            let title = ctx.parent_as::<String>("title")?;
-            let category = ctx.parent_as::<String>("category")?;
+            let title = ctx.parent_field::<String>("title")?;
+            let category = ctx.parent_field::<String>("category")?;
             Ok(summary(&title, &category))
         })
         .resolver("Listing", "badge", |ctx| {
-            let currency = ctx.parent_as::<String>("currency")?;
-            let price = ctx.parent_as::<i64>("price")?;
+            let currency = ctx.parent_field::<String>("currency")?;
+            let price = ctx.parent_field::<i64>("price")?;
             Ok(badge(&currency, price))
         })
-        .resolver_async("Listing", "author", |ctx| {
-            let loader = ctx.loader::<String, AuthorLoader>();
-            let id = ctx.parent_as::<String>("authorId");
-            async move {
-                let id = id?;
-                let author = loader?.load(id.clone()).await?;
+        .resolver("Listing", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent_field::<String>("authorId")?;
+            Ok(async move {
+                let author = loader.load(id.clone()).await?;
                 author
                     .map(author_value)
                     .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-            }
+            })
         })
-        .list_stream("Query", "productStream", |ctx| {
+        .query("productStream", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
-            let store = ctx.try_data::<Store>()?;
+            let store = ctx.data::<Store>()?;
             let first = usize::try_from(first).unwrap_or(0);
             let items: Vec<Value> = store
                 .list(first, None, None)
@@ -355,34 +354,30 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
                 .collect();
             Ok(iter(items))
         })
-        .list_stream_async("Product", "related", |ctx| {
-            let first = ctx.arg::<Option<i64>>("first");
-            let price = ctx.parent_as::<i64>("price");
-            let store = ctx.data_arc::<Store>();
-            async move {
-                let first = usize::try_from(first?.unwrap_or(3)).unwrap_or(0);
-                let items: Vec<Value> = store?
-                    .list(first, Some(price?), None)
+        .resolver("Product", "related", |ctx| {
+            let first = ctx.arg::<Option<i64>>("first")?;
+            let price = ctx.parent_field::<i64>("price")?;
+            let store = ctx.data_arc::<Store>()?;
+            Ok(async move {
+                let first = usize::try_from(first.unwrap_or(3)).unwrap_or(0);
+                let items: Vec<Value> = store
+                    .list(first, Some(price), None)
                     .into_iter()
                     .map(record_value)
                     .collect();
                 Ok(iter(items))
-            }
+            })
         })
-        .entity_fn_async("Product", |ctx, representation| {
-            let loader = ctx.loader::<String, ProductLoader>();
+        .entity("Product", |ctx, representation| {
+            let loader = ctx.loader::<ProductLoader>()?;
             let id = representation
                 .get("id")
                 .and_then(Value::as_str)
-                .map(str::to_owned);
-            async move {
-                let Some(id) = id else {
-                    return Err(Error::new(
-                        "representation of Product does not contain its key fields",
-                    ));
-                };
-                Ok(loader?.load(id).await?.as_ref().map(record_value))
-            }
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Error::new("representation of Product does not contain its key fields")
+                })?;
+            Ok(async move { Ok(loader.load(id).await?.as_ref().map(record_value)) })
         })
         .build()
         .expect("dynamic server")
@@ -419,9 +414,13 @@ fn listing(r: &ListingRecord) -> Listing {
 pub struct Generated;
 
 impl generated::QueryResolvers for Generated {
-    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { Ok(loader?.load(args.id).await?.as_ref().map(product)) })
+    async fn product(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductArgs,
+    ) -> Result<Option<Product>, Error> {
+        let loader = ctx.loader::<ProductLoader>()?;
+        Ok(loader.load(args.id).await?.as_ref().map(product))
     }
 
     fn products(&self, ctx: &Ctx<'_>, args: QueryProductsArgs) -> Result<Vec<Product>, Error> {
@@ -429,7 +428,7 @@ impl generated::QueryResolvers for Generated {
         let (min_price, contains) = args
             .filter
             .map_or((None, None), |f| (f.min_price, f.name_contains));
-        let store = ctx.try_data::<Store>()?;
+        let store = ctx.data::<Store>()?;
         Ok(store
             .list(first, min_price.map(i64::from), contains.as_deref())
             .into_iter()
@@ -443,7 +442,7 @@ impl generated::QueryResolvers for Generated {
             .map_or((Some(ListingStatus::Active), Some(0), 50, None), |f| {
                 (f.status, f.min_price, f.limit.unwrap_or(50), f.search)
             });
-        let store = ctx.try_data::<Store>()?;
+        let store = ctx.data::<Store>()?;
         let limit = usize::try_from(limit).unwrap_or(0);
         Ok(store
             .list_listings(limit, status, min_price.map(i64::from), search.as_deref())
@@ -453,99 +452,87 @@ impl generated::QueryResolvers for Generated {
     }
 
     fn viewer(&self, ctx: &Ctx<'_>) -> Result<Option<String>, Error> {
-        Ok(ctx.data::<Viewer>().map(|v| v.0.clone()))
+        Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
     }
 
     fn product_stream(
         &self,
         ctx: &Ctx<'_>,
         args: QueryProductStreamArgs,
-    ) -> Result<EventStream<Product>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
         let first = usize::try_from(args.first.unwrap_or(10)).unwrap_or(0);
-        let store = ctx.try_data::<Store>()?;
-        let items: Vec<Result<Product, Error>> = store
+        let store = ctx.data::<Store>()?;
+        let items: Vec<Product> = store
             .list(first, None, None)
             .into_iter()
-            .map(|r| Ok(product(r)))
+            .map(product)
             .collect();
-        Ok(Box::pin(iter(items)))
+        Ok(iter(items))
     }
 }
 
 impl generated::ProductResolvers for Generated {
-    fn label(&self, _: &Ctx<'_>, parent: ProductRef<'_>) -> Result<String, Error> {
-        Ok(label(parent.name()?, i64::from(parent.price()?)))
+    fn label(&self, _: &Ctx<'_>, parent: &Product) -> Result<String, Error> {
+        Ok(label(&parent.name, i64::from(parent.price)))
     }
 
-    fn author(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Author> {
-        let loader = ctx.loader::<String, AuthorLoader>();
-        let id = parent.author_id().map(str::to_owned);
-        Box::pin(async move {
-            let id = id?;
-            let author = loader?.load(id.clone()).await?;
-            author
-                .map(|a| Author {
-                    id: a.id,
-                    name: a.name,
-                })
-                .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-        })
+    async fn author(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<Author, Error> {
+        let id = &parent.author_id;
+        let author = ctx.loader::<AuthorLoader>()?.load(id.clone()).await?;
+        author
+            .map(|a| Author {
+                id: a.id,
+                name: a.name,
+            })
+            .ok_or_else(|| Error::internal_message(format!("no author {id}")))
     }
 
-    fn related(
+    async fn related(
         &self,
         ctx: &Ctx<'_>,
-        parent: ProductRef<'_>,
+        parent: &Product,
         args: ProductRelatedArgs,
-    ) -> ResolverFuture<EventStream<Product>> {
-        let price = parent.price();
-        let store = ctx.data_arc::<Store>();
-        Box::pin(async move {
-            let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
-            let items: Vec<Result<Product, Error>> = store?
-                .list(first, Some(i64::from(price?)), None)
-                .into_iter()
-                .map(|r| Ok(product(r)))
-                .collect();
-            let stream: EventStream<Product> = Box::pin(iter(items));
-            Ok(stream)
-        })
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
+        let first = usize::try_from(args.first.unwrap_or(3)).unwrap_or(0);
+        let store = ctx.data::<Store>()?;
+        let items: Vec<Product> = store
+            .list(first, Some(i64::from(parent.price)), None)
+            .into_iter()
+            .map(product)
+            .collect();
+        Ok(iter(items))
     }
 }
 
 impl generated::ListingResolvers for Generated {
-    fn summary(&self, _: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error> {
-        Ok(summary(parent.title()?, parent.category()?))
+    fn summary(&self, _: &Ctx<'_>, parent: &Listing) -> Result<String, Error> {
+        Ok(summary(&parent.title, &parent.category))
     }
 
-    fn badge(&self, _: &Ctx<'_>, parent: ListingRef<'_>) -> Result<String, Error> {
-        Ok(badge(parent.currency()?, i64::from(parent.price()?)))
+    fn badge(&self, _: &Ctx<'_>, parent: &Listing) -> Result<String, Error> {
+        Ok(badge(&parent.currency, i64::from(parent.price)))
     }
 
-    fn author(&self, ctx: &Ctx<'_>, parent: ListingRef<'_>) -> ResolverFuture<Author> {
-        let loader = ctx.loader::<String, AuthorLoader>();
-        let id = parent.author_id().map(str::to_owned);
-        Box::pin(async move {
-            let id = id?;
-            let author = loader?.load(id.clone()).await?;
-            author
-                .map(|a| Author {
-                    id: a.id,
-                    name: a.name,
-                })
-                .ok_or_else(|| Error::internal_message(format!("no author {id}")))
-        })
+    async fn author(&self, ctx: &Ctx<'_>, parent: &Listing) -> Result<Author, Error> {
+        let id = &parent.author_id;
+        let author = ctx.loader::<AuthorLoader>()?.load(id.clone()).await?;
+        author
+            .map(|a| Author {
+                id: a.id,
+                name: a.name,
+            })
+            .ok_or_else(|| Error::internal_message(format!("no author {id}")))
     }
 }
 
 impl generated::ProductEntity for Generated {
-    fn resolve_reference(
+    async fn resolve_reference(
         &self,
         ctx: &EntityCtx<'_>,
         key: ProductKey,
-    ) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { Ok(loader?.load(key.id).await?.as_ref().map(product)) })
+    ) -> Result<Option<Product>, Error> {
+        let loader = ctx.loader::<ProductLoader>()?;
+        Ok(loader.load(key.id).await?.as_ref().map(product))
     }
 }
 

@@ -32,7 +32,7 @@ const SDL: &str = r#"
 let server = Server::builder()
     .sdl(SDL)
     .query("topProduct", |_| Ok(Value::Null))
-    .entity_fn("Product", |_ctx, rep| {
+    .entity("Product", |_ctx, rep| {
         // `@requires(fields: "weight")`: the router sends `weight` in the
         // representation.
         let weight = rep.get("weight").and_then(Value::as_i64).unwrap_or(0);
@@ -62,18 +62,78 @@ artemis_test::block_on(tester.assert_subgraph_sdl(&[SDL]));
 There are four ways to register an entity resolver. Representations are
 routed by `__typename` and batched per type:
 
-| Builder call | Called |
-|---|---|
-| `entity_fn` / `entity_fn_async` / `try_entity_fn_async` | once per representation |
-| `entity_batch` | once per type per request, with every representation |
-| `entity_loader::<K, L>(type, key)` | through this request's `DataLoader<K, L>`: `key` projects a representation to a loader key |
-| `entity_from_representation` | the representation itself is the entity (no lookup) |
+| Builder call | Schema-first macro | Called |
+|---|---|---|
+| `entity` | `#[entity(Type)]` on a function | once per representation (sync or async) |
+| `entity_batch` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
+| `entity_loader::<L>(type, "key")` | `#[entity(Type, key = "sku", loader = L)]` on `#[resolvers]` / unit struct | through this request's `DataLoader<L>`, converting the named `@key` field via `FromValue` |
+| `entity_loader_with_key::<L>(type, key_fn)` | `#[entity(Type, key = ["a", "b"], loader = L)]`, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key_fn` projects a representation to `Option<L::Key>` (for compound keys or custom conversions) |
+| `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
 
-`entity_loader` is usually best. `_entities` and ordinary fields that load
-the same keys go through one loader, so they share a batch and a cache
+`entity_loader` is usually best: pass the entity type and the `@key` field
+name (checked against the SDL at startup) and `ServerBuilder` reads that
+field through `FromValue`. `_entities` and ordinary fields that load the
+same keys go through one loader, so they share a batch and a cache
 (`examples/subgraph` does this for `Product`). Results come back in
-representation order. A representation that fails (an unknown type, a key
-the projection rejects) becomes a per-item error at `_entities.<i>`.
+representation order. A representation that fails (an unknown type, a
+missing or mistyped key field, or a key the projection rejects) becomes a
+per-item error at `_entities.<i>`.
+
+```rust
+use std::collections::HashMap;
+use std::future::Future;
+
+use artemis_dataloader::BatchLoader;
+use artemis_server::{Server, Value};
+use artemis_test::{Rep, Tester};
+
+#[derive(Clone)]
+struct ProductLoader;
+
+impl BatchLoader for ProductLoader {
+    type Key = String;
+    type Value = Value;
+    type Error = std::convert::Infallible;
+
+    fn load(
+        &self,
+        skus: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
+        let found = skus
+            .iter()
+            .filter(|s| s.as_str() == "apollo-1")
+            .map(|s| {
+                (
+                    s.clone(),
+                    Value::object([("sku", Value::from(s.as_str())), ("name", Value::from("Apollo"))]),
+                )
+            })
+            .collect();
+        std::future::ready(Ok(found))
+    }
+}
+
+let server = Server::builder()
+    .sdl(r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ping: Boolean }
+        type Product @key(fields: "sku") { sku: ID! name: String! }
+    "#)
+    .loader(ProductLoader)
+    .query("ping", |_| Ok(true))
+    .entity_loader::<ProductLoader>("Product", "sku")
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .entities(
+        [Rep::new("Product").field("sku", "apollo-1")],
+        "... on Product { sku name }",
+    )
+    .execute_blocking()
+    .assert_ok()
+    .assert_data(r#"{"_entities":[{"sku":"apollo-1","name":"Apollo"}]}"#);
+```
 
 `FederationMode` (`ServerBuilder::federation`) forces federation on or off
 when auto-detection is not what you want.
@@ -100,7 +160,7 @@ const SDL: &str = r#"
 let server = Server::builder()
     .sdl(SDL)
     .query("ping", |_| Ok("pong"))
-    .entity_fn("Product", |_ctx, rep| {
+    .entity("Product", |_ctx, rep| {
         let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
         Ok(Value::object([
             ("upc", Value::from(upc)),

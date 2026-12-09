@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use artemis_core::{FieldResolver, ResolveContext, ResolveFuture, ScalarCoercer};
 use artemis_server::{
-    DirectiveLocation, DirectiveSite, Error, FieldError, MapResult, Request, Server, Value, codes,
+    AsFieldValue, DirectiveLocation, DirectiveSite, Error, FieldError, FromValue, Id, IntoValue,
+    MapResult, ObjectField, Request, Server, TakeFieldValue, Value, codes,
 };
 use common::{data, json, run};
 
@@ -66,8 +67,8 @@ fn scalar_server() -> Server {
             }
             "#,
         )
-        .scalar_fn("Money", money_serialize, money_parse)
-        .scalar("Upper", Upper)
+        .scalar("Money", money_serialize, money_parse)
+        .scalar_impl("Upper", Upper)
         .query("price", |_| Ok(1234))
         .query("prices", |_| Ok(vec![5, 100_000, 99]))
         .query("double", |ctx| Ok(ctx.arg::<i64>("amount")? * 2))
@@ -291,4 +292,90 @@ fn wirings_can_reject_sites_at_startup() {
         Some("@prefix on Query.a")
     );
     assert!(err.diagnostics[0].message.contains("needs a string"));
+}
+
+#[test]
+fn id_and_int_scalar_conversions_and_range_errors() {
+    // `Id` conversions: String and Int inputs, zero-copy AsFieldValue / TakeFieldValue, Borrow<str>.
+    assert_eq!(
+        Id::from_value(&Value::String("abc".into())).unwrap(),
+        Id::from("abc")
+    );
+    assert_eq!(Id::from_value(&Value::Int(42)).unwrap(), Id::from("42"));
+    assert_eq!(
+        Id::from_value(&Value::Boolean(true))
+            .unwrap_err()
+            .to_string(),
+        "expected ID, found Boolean"
+    );
+    let mut id = Id::from("xyz");
+    assert!(matches!(id.as_field_value(), ObjectField::Str("xyz")));
+    assert_eq!(id.take_field_value(), Value::String("xyz".into()));
+    assert_eq!(Id::from(7_u32).into_value(), Value::String("7".into()));
+    let mut map = std::collections::HashMap::new();
+    map.insert(Id::from("k1"), 1);
+    assert_eq!(map.get("k1"), Some(&1));
+
+    // All five `Int` types (`i32`, `i64`, `u32`, `u64`, `usize`) share identical range errors.
+    let server = Server::builder()
+        .sdl(
+            "
+            type Query {
+                echoId(id: ID!): ID!
+                inI32(n: Int!): Int!
+                inI64(n: Int!): Int!
+                inU32(n: Int!): Int!
+                inU64(n: Int!): Int!
+                inUsize(n: Int!): Int!
+                outI64: Int
+                outU32: Int
+                outU64: Int
+                outUsize: Int
+            }
+            ",
+        )
+        .query("echoId", |ctx| ctx.arg::<Id>("id"))
+        .query("inI32", |ctx| ctx.arg::<i32>("n"))
+        .query("inI64", |ctx| ctx.arg::<i64>("n"))
+        .query("inU32", |ctx| ctx.arg::<u32>("n"))
+        .query("inU64", |ctx| ctx.arg::<u64>("n"))
+        .query("inUsize", |ctx| ctx.arg::<usize>("n"))
+        .query("outI64", |_| Ok(i64::from(i32::MAX) + 1))
+        .query("outU32", |_| {
+            Ok(u32::try_from(i64::from(i32::MAX) + 1).unwrap())
+        })
+        .query("outU64", |_| {
+            Ok(u64::try_from(i64::from(i32::MAX) + 1).unwrap())
+        })
+        .query("outUsize", |_| {
+            Ok(usize::try_from(i64::from(i32::MAX) + 1).unwrap())
+        })
+        .build()
+        .expect("builds");
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(
+                "{ echoId(id: 99) inI32(n: -5) inI64(n: -5) inU32(n: 5) inU64(n: 5) inUsize(n: 5) }",
+            )
+        ),
+        r#"{"echoId":"99","inI32":-5,"inI64":-5,"inU32":5,"inU64":5,"inUsize":5}"#
+    );
+
+    // Negative `Int` fails identically for `u32`, `u64`, and `usize`.
+    for field in ["inU32", "inU64", "inUsize"] {
+        let resp = run(&server, Request::new(format!("{{ {field}(n: -1) }}")));
+        assert_eq!(
+            resp.errors[0].message, "argument \"n\": expected non-negative Int, found Int",
+            "{field}"
+        );
+    }
+
+    // Out-of-range outputs (> i32::MAX) fail identically for `i64`, `u32`, `u64`, and `usize`.
+    let expected_overflow = "Int cannot represent non 32-bit signed integer value: 2147483648";
+    for field in ["outI64", "outU32", "outU64", "outUsize"] {
+        let resp = run(&server, Request::new(format!("{{ {field} }}")));
+        assert_eq!(resp.errors[0].message, expected_overflow, "{field}");
+    }
 }

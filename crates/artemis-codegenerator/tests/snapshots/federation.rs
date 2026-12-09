@@ -18,12 +18,13 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, EntityCtx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration,
-    Representation, ServerBuilder, Value, codes, input_field, input_object,
+    AsFieldValue, AsyncEntityResolver, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField,
+    OrderedMap, Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value,
+    codes, input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -39,56 +40,65 @@ pub struct Account {
     pub balance: Option<f64>,
 }
 
+impl TypedObject for Account {
+    fn type_name(&self) -> &'static str {
+        "Account"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "uid" => Some(AsFieldValue::as_field_value(&self.uid)),
+            "balance" => Some(AsFieldValue::as_field_value(&self.balance)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "uid" => Some(TakeFieldValue::take_field_value(&mut self.uid)),
+            "balance" => Some(TakeFieldValue::take_field_value(&mut self.balance)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("uid"), AsFieldValue::as_field_value(&self.uid).into_value());
+        map.insert(String::from("balance"), AsFieldValue::as_field_value(&self.balance).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Account {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("uid", self.uid.into_value()),
-            ("balance", self.balance.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Account {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Account {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(AccountRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Account`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct AccountRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl AccountRef<'_> {
-    /// Read the field `uid`.
-    pub fn uid(self) -> Result<i32, Error> {
-        input_field(self.object, "Account", "uid")
-    }
-
-    /// Read the field `balance`.
-    pub fn balance(self) -> Result<Option<f64>, Error> {
-        input_field(self.object, "Account", "balance")
-    }
-}
-
-impl<'a> FromValueRef<'a> for AccountRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Account")? })
-    }
-}
-
-impl<'a> From<AccountRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: AccountRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<AccountRef<'_>> for Account {
-    type Error = Error;
-
-    fn try_from(value: AccountRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Account")?;
         Ok(Self {
             uid: input_field(object, "Account", "uid")?,
             balance: input_field(object, "Account", "balance")?,
@@ -107,18 +117,67 @@ pub struct Book {
     pub pages: Option<i32>,
 }
 
+impl TypedObject for Book {
+    fn type_name(&self) -> &'static str {
+        "Book"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "title" => Some(AsFieldValue::as_field_value(&self.title)),
+            "pages" => Some(AsFieldValue::as_field_value(&self.pages)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "title" => Some(TakeFieldValue::take_field_value(&mut self.title)),
+            "pages" => Some(TakeFieldValue::take_field_value(&mut self.pages)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(3);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
+        map.insert(String::from("pages"), AsFieldValue::as_field_value(&self.pages).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Book {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("title", self.title.into_value()),
-            ("pages", self.pages.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Book {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Book {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Book")?;
         Ok(Self {
             id: input_field(object, "Book", "id")?,
@@ -137,14 +196,64 @@ pub struct Org {
     pub name: Option<String>,
 }
 
+impl TypedObject for Org {
+    fn type_name(&self) -> &'static str {
+        "Org"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Org {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value()), ("name", self.name.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Org {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Org {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Org")?;
         Ok(Self {
             id: input_field(object, "Org", "id")?,
@@ -164,14 +273,64 @@ pub struct Review {
     pub body: Option<String>,
 }
 
+impl TypedObject for Review {
+    fn type_name(&self) -> &'static str {
+        "Review"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "body" => Some(AsFieldValue::as_field_value(&self.body)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "body" => Some(TakeFieldValue::take_field_value(&mut self.body)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(2);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("body"), AsFieldValue::as_field_value(&self.body).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Review {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value()), ("body", self.body.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Review {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Review {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "Review")?;
         Ok(Self {
             id: input_field(object, "Review", "id")?,
@@ -193,19 +352,70 @@ pub struct User {
     pub reviews: Vec<Review>,
 }
 
+impl TypedObject for User {
+    fn type_name(&self) -> &'static str {
+        "User"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            "email" => Some(AsFieldValue::as_field_value(&self.email)),
+            "org" => Some(AsFieldValue::as_field_value(&self.org)),
+            "reviews" => Some(AsFieldValue::as_field_value(&self.reviews)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            "email" => Some(TakeFieldValue::take_field_value(&mut self.email)),
+            "org" => Some(AsFieldValue::as_field_value(&self.org).into_value()),
+            "reviews" => Some(TakeFieldValue::take_field_value(&mut self.reviews)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(4);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map.insert(String::from("email"), AsFieldValue::as_field_value(&self.email).into_value());
+        map.insert(String::from("org"), AsFieldValue::as_field_value(&self.org).into_value());
+        map.insert(String::from("reviews"), AsFieldValue::as_field_value(&self.reviews).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for User {
     fn into_value(self) -> Value {
-        Value::object_unique([
-            ("id", self.id.into_value()),
-            ("email", self.email.into_value()),
-            ("org", self.org.into_value()),
-            ("reviews", self.reviews.into_value()),
-        ])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for User {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for User {
     fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
         let object = input_object(value, "User")?;
         Ok(Self {
             id: input_field(object, "User", "id")?,
@@ -252,10 +462,20 @@ impl IntoValue for Media {
     }
 }
 
+impl AsFieldValue for Media {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(self.clone().into_value())
+    }
+}
+
 impl FromValue for Media {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        let object = input_object(value, "Media")?;
-        match object.get("__typename").and_then(Value::as_str) {
+        let typename = if let Some(obj) = value.as_typed() {
+            Some(obj.type_name())
+        } else {
+            input_object(value, "Media")?.get("__typename").and_then(Value::as_str)
+        };
+        match typename {
             Some("Book") => Book::from_value(value).map(Self::Book),
             other => Err(unknown_abstract_type("Media", other)),
         }
@@ -412,16 +632,13 @@ impl QueryMediaArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// The future an async resolver method returns: boxed, `Send` and `'static`, so it cannot borrow `self` or the context — take what it needs (arguments, `ctx.loader()`, `ctx.data_arc()`) before the `async move` block, and return `Box::pin(async move { .. })`.
-pub type ResolverFuture<T> = Pin<Box<dyn Future<Output = Result<T, Error>> + Send + 'static>>;
-
 /// Resolvers of `Account`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait AccountResolvers {
     /// Resolves `Account.score: Int`.
     fn score(
         &self,
         ctx: &Ctx<'_>,
-        parent: AccountRef<'_>,
+        parent: &Account,
         args: AccountScoreArgs,
     ) -> Result<Option<i32>, Error>;
 }
@@ -440,7 +657,11 @@ pub trait AccountEntity {
 /// The reference resolver of entity `Book`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
 pub trait BookEntity {
     /// Resolve the entity with this key.
-    fn resolve_reference(&self, ctx: &EntityCtx<'_>, key: BookKey) -> ResolverFuture<Option<Book>>;
+    fn resolve_reference(
+        &self,
+        ctx: &EntityCtx<'_>,
+        key: BookKey,
+    ) -> impl Future<Output = Result<Option<Book>, Error>> + Send;
 }
 
 /// The reference resolver of entity `Media`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
@@ -553,9 +774,7 @@ where
     R: AccountResolvers + Send + Sync + 'static,
 {
     builder.resolver("Account", "score", move |ctx| {
-        let parent = AccountRef::from_value_ref(ctx.parent())?;
-        let args = AccountScoreArgs::from_ctx(&ctx)?;
-        resolvers.score(&ctx, parent, args)
+        resolvers.score(&ctx, ctx.parent::<Account>()?, AccountScoreArgs::from_ctx(&ctx)?)
     })
 }
 
@@ -564,7 +783,7 @@ pub fn register_account_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> 
 where
     R: AccountEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Account", move |ctx, representation| {
+    builder.entity("Account", move |ctx, representation| {
         let key = AccountKey::from_representation(&representation)?;
         resolvers.resolve_reference(&ctx, key, representation)
     })
@@ -575,8 +794,20 @@ pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.try_entity_fn_async("Book", move |ctx, representation| {
-        Ok(resolvers.resolve_reference(&ctx, BookKey::from_representation(&representation)?))
+    builder.entity_impl("Book", {
+        struct __Handler<__R>(Arc<__R>);
+        impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
+            type Output = Option<Book>;
+            async fn resolve(
+                &self,
+                ctx: &EntityCtx<'_>,
+                representation: Representation,
+            ) -> Result<Option<Book>, Error> {
+                let key = BookKey::from_representation(&representation)?;
+                self.0.resolve_reference(ctx, key).await
+            }
+        }
+        __Handler(resolvers)
     })
 }
 
@@ -585,7 +816,7 @@ pub fn register_media_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Se
 where
     R: MediaEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("Media", move |ctx, representation| {
+    builder.entity("Media", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
     })
 }
@@ -610,7 +841,7 @@ pub fn register_user_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> Ser
 where
     R: UserEntity + Send + Sync + 'static,
 {
-    builder.entity_fn("User", move |ctx, representation| {
+    builder.entity("User", move |ctx, representation| {
         resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
     })
 }

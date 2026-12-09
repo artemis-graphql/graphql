@@ -45,7 +45,7 @@ fn server_with(db: Arc<Db>) -> Server {
         .app_data_arc(db)
         .app_data(Locale("en"))
         .query("greet", |ctx| {
-            let db = ctx.try_data::<Db>()?;
+            let db = ctx.data::<Db>()?;
             db.calls.fetch_add(1, Ordering::SeqCst);
             let name: String = ctx.arg("name")?;
             let times: i64 = ctx.arg("times")?;
@@ -57,12 +57,10 @@ fn server_with(db: Arc<Db>) -> Server {
             Ok(out.join(" "))
         })
         .query("whoami", |ctx| {
-            Ok(ctx.data::<CurrentUser>().map(|u| u.0.clone()))
+            Ok(ctx.data_opt::<CurrentUser>().map(|u| u.0.clone()))
         })
-        .query("locale", |ctx| Ok(ctx.try_data::<Locale>()?.0))
-        .query("missing", |ctx| {
-            Ok(ctx.try_data::<CurrentUser>()?.0.clone())
-        })
+        .query("locale", |ctx| Ok(ctx.data::<Locale>()?.0))
+        .query("missing", |ctx| Ok(ctx.data::<CurrentUser>()?.0.clone()))
         .query("traceId", |ctx| {
             Ok(ctx
                 .request_extensions()
@@ -71,19 +69,16 @@ fn server_with(db: Arc<Db>) -> Server {
                 .unwrap_or(Value::Null))
         })
         .query("viewer", |ctx| {
-            let user = ctx.try_data::<CurrentUser>()?;
+            let user = ctx.data::<CurrentUser>()?;
             Ok(Value::object([("name", Value::from(user.0.as_str()))]))
         })
         .resolver("Viewer", "shout", |ctx| {
-            Ok(ctx.parent_as::<String>("name")?.to_uppercase())
+            Ok(ctx.parent_field::<String>("name")?.to_uppercase())
         })
-        .query_async("slow", |ctx| {
-            let db = ctx.data_arc::<Db>();
-            let n = ctx.arg::<i64>("n");
-            async move {
-                let db = db?;
-                Ok(n? * i64::try_from(db.greeting.len())?)
-            }
+        .query("slow", |ctx| {
+            let db = ctx.data_arc::<Db>()?;
+            let n = ctx.arg::<i64>("n")?;
+            Ok(async move { Ok(n * i64::try_from(db.greeting.len())?) })
         })
         .build()
         .expect("builds")
@@ -165,7 +160,7 @@ fn missing_context_values_are_internal_errors() {
     let dev = Server::builder()
         .sdl("type Query { me: String }")
         .expose_internal_errors(true)
-        .query("me", |ctx| Ok(ctx.try_data::<CurrentUser>()?.0.clone()))
+        .query("me", |ctx| Ok(ctx.data::<CurrentUser>()?.0.clone()))
         .build()
         .unwrap();
     let response = run(&dev, Request::new("{ me }"));

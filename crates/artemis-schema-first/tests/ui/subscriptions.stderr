@@ -1,0 +1,53 @@
+error: `Subscription` is the subscription root: its fields take a subscribe resolver returning a stream of events, not a field resolver; use `#[subscription]` (or `#[subscription("ticks")]`) on a function returning the stream
+  --> tests/ui/subscriptions.rs:20:16
+   |
+20 |     #[resolver(Subscription.ticks)]
+   |                ^^^^^^^^^^^^
+
+error: `Subscription` has no field `tick` (did you mean `ticks`?)
+  --> tests/ui/subscriptions.rs:27:8
+   |
+27 |     fn tick() -> impl Stream<Item = i32> + Send + 'static {
+   |        ^^^^
+
+error: the events of `Subscription.countdown` are `Int!`: `Int` is a built-in scalar and the Rust type is a string; use `i32`, `i64`, `u32`, `u64`, or `usize`
+  --> tests/ui/subscriptions.rs:33:58
+   |
+33 |     fn countdown(from: i32) -> impl Stream<Item = Result<String, std::fmt::Error>> + Send + 'static {
+   |                                                          ^^^^^^
+
+error: argument `prefix` of `Subscription.words`: it is nullable (`String`), so the Rust type must be an `Option` (or the SDL type non-null, or given a default value)
+  --> tests/ui/subscriptions.rs:39:22
+   |
+39 |     fn words(prefix: i32) -> std::pin::Pin<Box<dyn Stream<Item = Option<i32>> + Send>> {
+   |                      ^^^
+
+error: the events of `Subscription.words` are `String`: `String` is a built-in scalar and the Rust type is an integer; use `String`
+  --> tests/ui/subscriptions.rs:39:66
+   |
+39 |     fn words(prefix: i32) -> std::pin::Pin<Box<dyn Stream<Item = Option<i32>> + Send>> {
+   |                                                                  ^^^^^^^^^^^
+
+error: `Subscription.guarded` has a required argument `token: String!` and the function takes no parameter for it; add `token: <type>` (or `#[arg("token")] name: <type>`)
+  --> tests/ui/subscriptions.rs:45:8
+   |
+45 |     fn guarded() -> Iter<std::ops::Range<i32>> {
+   |        ^^^^^^^
+
+error: a subscribe resolver has no parent value (it runs on the subscription root); map each event with `ServerBuilder::subscription_event` instead
+  --> tests/ui/subscriptions.rs:51:29
+   |
+51 |     fn me(#[parent] parent: String) -> Iter<std::vec::IntoIter<Option<String>>> {
+   |                             ^^^^^^
+
+error: a #[subscription] function returns the subscription's source stream: `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items are the events (`T`, or `Result<T, E>` to end with an error)
+  --> tests/ui/subscriptions.rs:58:4
+   |
+58 | fn ticks() {}
+   |    ^^^^^
+
+error: the schema has no subscription type
+  --> tests/ui/subscriptions.rs:62:4
+   |
+62 | fn books() -> Iter<std::ops::Range<i32>> {
+   |    ^^^^^

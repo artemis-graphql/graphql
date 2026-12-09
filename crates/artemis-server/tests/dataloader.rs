@@ -39,7 +39,8 @@ impl Recorder {
 #[derive(Clone)]
 struct PostAuthor(Recorder);
 
-impl BatchLoader<i64> for PostAuthor {
+impl BatchLoader for PostAuthor {
+    type Key = i64;
     type Value = i64;
     type Error = std::convert::Infallible;
     fn load(
@@ -55,7 +56,8 @@ impl BatchLoader<i64> for PostAuthor {
 #[derive(Clone)]
 struct Authors(Recorder);
 
-impl BatchLoader<i64> for Authors {
+impl BatchLoader for Authors {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -99,13 +101,13 @@ fn server() -> (Server, Logs) {
     let tenant = |data: &RequestData| data.get::<Tenant>().map_or("none", |t| t.0);
     let server = Server::builder()
         .sdl(SDL)
-        .loader_with_context(move |data| {
+        .loader_factory_with_context(move |data| {
             DataLoader::new(PostAuthor(Recorder {
                 tenant: tenant(data),
                 log: Arc::clone(&posts),
             }))
         })
-        .loader_with_context(move |data| {
+        .loader_factory_with_context(move |data| {
             DataLoader::new(Authors(Recorder {
                 tenant: tenant(data),
                 log: Arc::clone(&authors),
@@ -117,20 +119,17 @@ fn server() -> (Server, Logs) {
                 .map(|id| Value::object([("id", Value::Int(id))]))
                 .collect::<Vec<_>>())
         })
-        .resolver_async("Post", "author", |ctx| {
-            let posts = ctx.loader::<i64, PostAuthor>();
-            let authors = ctx.loader::<i64, Authors>();
-            let id = ctx.parent_as::<i64>("id");
-            async move {
-                let author_id = posts?
-                    .load(id?)
-                    .await?
-                    .ok_or_else(|| Error::new("no post"))?;
-                Ok(authors?.load(author_id).await?.unwrap_or(Value::Null))
-            }
+        .resolver("Post", "author", |ctx| {
+            let posts = ctx.loader::<PostAuthor>()?;
+            let authors = ctx.loader::<Authors>()?;
+            let id = ctx.parent_field::<i64>("id")?;
+            Ok(async move {
+                let author_id = posts.load(id).await?.ok_or_else(|| Error::new("no post"))?;
+                Ok(authors.load(author_id).await?.unwrap_or(Value::Null))
+            })
         })
         .resolver("Author", "posts", |ctx| {
-            let id: i64 = ctx.parent_as("id")?;
+            let id: i64 = ctx.parent_field("id")?;
             Ok(vec![Value::object([("id", Value::Int(id + 100))])])
         })
         .build()
@@ -255,17 +254,16 @@ fn loader_configuration_and_named_loaders() {
     };
     let server = Server::builder()
         .sdl("type Query { authors(ids: [Int!]!): [String] }")
-        .batch_loader_with_config(
+        .loader_with_config(
             Authors(recorder.clone()),
             LoaderConfig::new().with_max_batch_size(2),
         )
-        .loader_named("other", move || DataLoader::new(Authors(recorder.clone())))
-        .query_async("authors", |ctx| {
-            let main = ctx.loader::<i64, Authors>();
-            let other = ctx.loader_named::<i64, Authors>("other");
-            let ids = ctx.arg::<Vec<i64>>("ids");
-            async move {
-                let (main, other, ids) = (main?, other?, ids?);
+        .loader_factory_named("other", move || DataLoader::new(Authors(recorder.clone())))
+        .query("authors", |ctx| {
+            let main = ctx.loader::<Authors>()?;
+            let other = ctx.loader_named::<Authors>("other")?;
+            let ids = ctx.arg::<Vec<i64>>("ids")?;
+            Ok(async move {
                 let values = main.load_many_ordered(ids.clone()).await?;
                 let again = other.load_many_ordered(ids).await?;
                 assert_eq!(values, again);
@@ -273,7 +271,7 @@ fn loader_configuration_and_named_loaders() {
                     .into_iter()
                     .map(|v| v.and_then(|v| v.as_object()?.get("name").cloned()))
                     .collect::<Vec<_>>())
-            }
+            })
         })
         .build()
         .unwrap();
@@ -293,9 +291,9 @@ fn unregistered_loaders_are_internal_errors() {
     let server = Server::builder()
         .sdl("type Query { a: Int }")
         .expose_internal_errors(true)
-        .query_async("a", |ctx| {
-            let loader = ctx.loader::<i64, PostAuthor>();
-            async move { Ok(loader?.load(1).await?) }
+        .query("a", |ctx| {
+            let loader = ctx.loader::<PostAuthor>()?;
+            Ok(async move { Ok(loader.load(1).await?) })
         })
         .build()
         .unwrap();

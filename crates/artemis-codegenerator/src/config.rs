@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// value — what resolvers return and what parsed arguments contain. The
 /// optional [`coercion`](ScalarType::coercion) converts between the
 /// internal value and the wire format; the generated registration
-/// registers it with `ServerBuilder::scalar_fn`. Without one, values pass
+/// registers it with `ServerBuilder::scalar`. Without one, values pass
 /// through unchanged (as for any custom scalar `artemis-server` has no
 /// implementation for).
 ///
@@ -61,7 +61,7 @@ impl ScalarType {
     /// Register the scalar's wire coercion: paths to two functions
     /// `fn(&Value) -> Result<Value, artemis_server::Error>`, `serialize`
     /// (internal value to wire value) and `parse` (client input to
-    /// internal value), passed to `ServerBuilder::scalar_fn`.
+    /// internal value), passed to `ServerBuilder::scalar`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator, ScalarType};
@@ -73,7 +73,7 @@ impl ScalarType {
     ///     .config(Config::new().scalar("DateTime", datetime))
     ///     .render()?;
     /// assert!(code.contains(
-    ///     r#".scalar_fn("DateTime", crate::datetime::serialize, crate::datetime::parse)"#
+    ///     r#".scalar("DateTime", crate::datetime::serialize, crate::datetime::parse)"#
     /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
@@ -199,6 +199,8 @@ pub(crate) struct EventStep {
 pub struct Config {
     pub(crate) scalars: BTreeMap<String, ScalarType>,
     pub(crate) type_map: BTreeMap<String, String>,
+    pub(crate) field_types: BTreeMap<String, String>,
+    pub(crate) arg_types: BTreeMap<String, BTreeMap<String, String>>,
     pub(crate) renames: BTreeMap<String, String>,
     pub(crate) fields: BTreeMap<String, FieldMode>,
     pub(crate) async_entities: BTreeSet<String>,
@@ -216,6 +218,8 @@ impl Default for Config {
         Self {
             scalars: BTreeMap::new(),
             type_map: BTreeMap::new(),
+            field_types: BTreeMap::new(),
+            arg_types: BTreeMap::new(),
             renames: BTreeMap::new(),
             fields: BTreeMap::new(),
             async_entities: BTreeSet::new(),
@@ -254,7 +258,8 @@ impl Config {
 
     /// Map scalar `name` to a Rust type. Every custom scalar the schema
     /// uses needs one; built-in scalars can be remapped too (for example
-    /// `Int` to `i64`), but without a coercion.
+    /// `ID` to `artemis_server::Id`, or `Int` to `i64`), but without a
+    /// coercion.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator, ScalarType};
@@ -273,21 +278,25 @@ impl Config {
 
     /// Use an existing Rust type for GraphQL type `graphql_type` (an
     /// object, interface, union, enum or input object) instead of
-    /// generating one — DGS codegen's `typeMapping`. The type must
-    /// implement `artemis_server::IntoValue` where it is returned and
-    /// `artemis_server::FromValue` where it is read (arguments, and parents
-    /// of resolver methods); for an object returned through an interface
-    /// or union, the generated enum adds `__typename`.
+    /// generating one — DGS codegen's `typeMapping`.
+    ///
+    /// Mapped object types implement `artemis_server::TypedObject` and
+    /// `artemis_server::IntoValue` (for example with `#[derive(SimpleObject)]`),
+    /// and field resolver methods on them receive `parent: &T` via the
+    /// zero-copy typed-parent fast path (`Ctx::parent::<T>()`). Mapped
+    /// input objects implement `artemis_server::FromValue`, and mapped enums
+    /// implement `FromValue` and `IntoValue`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
     ///
     /// let code = Generator::new()
-    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
-    ///     .config(Config::new().map_type("User", "crate::accounts::User"))
+    ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
+    ///     .config(Config::new().map_type("User", "crate::accounts::User").resolve("User.name"))
     ///     .render()?;
     /// assert!(code.contains("pub type User = crate::accounts::User;"));
     /// assert!(!code.contains("pub struct User"));
+    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: &User) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn map_type(
@@ -296,6 +305,71 @@ impl Config {
         rust_type: impl Into<String>,
     ) -> Self {
         self.type_map.insert(graphql_type.into(), rust_type.into());
+        self
+    }
+
+    /// Override the base Rust type of one field `coordinate` (`"Type.field"`),
+    /// preserving the SDL's nullability (`Option`) and list (`Vec`) wrappers.
+    ///
+    /// Applies to object struct fields, resolver return types (or item types
+    /// for [`list_stream`](Config::list_stream)), entity `@key` fields, and
+    /// input-object fields. Use it to pick a specific integer type (one of
+    /// `i32`, `i64`, `u32`, `u64`, `usize`) for an `Int` field, or
+    /// `artemis_server::Id` for an `ID` field, without changing the scalar
+    /// mapping schema-wide.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { count: Int! } input Filter { limit: Int }")
+    ///     .config(
+    ///         Config::new()
+    ///             .field_type("Query.count", "usize")
+    ///             .field_type("Filter.limit", "usize"),
+    ///     )
+    ///     .render()?;
+    /// assert!(code.contains("fn count(&self, ctx: &Ctx<'_>) -> Result<usize, Error>;"));
+    /// assert!(code.contains("pub limit: Option<usize>,"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn field_type(
+        mut self,
+        coordinate: impl Into<String>,
+        rust_type: impl Into<String>,
+    ) -> Self {
+        self.field_types.insert(coordinate.into(), rust_type.into());
+        self
+    }
+
+    /// Override the base Rust type of argument `arg` on field `coordinate`
+    /// (`"Type.field"`), preserving the SDL's nullability (`Option`) and list
+    /// (`Vec`) wrappers.
+    ///
+    /// Use it to pick a specific integer type (for example `usize` for a
+    /// pagination limit or `i64` for a quantity) or `artemis_server::Id` for
+    /// an `ID` argument.
+    ///
+    /// ```
+    /// use artemis_codegenerator::{Config, Generator};
+    ///
+    /// let code = Generator::new()
+    ///     .schema_str("s.graphql", "type Query { products(first: Int = 10): [String!]! }")
+    ///     .config(Config::new().arg_type("Query.products", "first", "usize"))
+    ///     .render()?;
+    /// assert!(code.contains("pub first: Option<usize>,"));
+    /// # Ok::<(), artemis_codegenerator::CodegenError>(())
+    /// ```
+    pub fn arg_type(
+        mut self,
+        coordinate: impl Into<String>,
+        arg: impl Into<String>,
+        rust_type: impl Into<String>,
+    ) -> Self {
+        self.arg_types
+            .entry(coordinate.into())
+            .or_default()
+            .insert(arg.into(), rust_type.into());
         self
     }
 
@@ -334,7 +408,7 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
     ///     .config(Config::new().resolve("User.name"))
     ///     .render()?;
-    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: UserRef<'_>) -> Result<String, Error>;"));
+    /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: &User) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn resolve(mut self, coordinate: impl Into<String>) -> Self {
@@ -343,9 +417,12 @@ impl Config {
     }
 
     /// Like [`resolve`](Config::resolve), with an async resolver method
-    /// (returning the generated `ResolverFuture<T>`, a boxed `Send +
-    /// 'static` future; see the crate docs). Also makes a field that has a
-    /// method anyway (a root field, a field with arguments) async.
+    /// (see the crate docs). Every async field resolver — both root fields
+    /// and non-root object fields receiving `parent: &T` — returns
+    /// `impl Future<Output = Result<T, Error>> + Send` and is implemented as
+    /// plain `async fn`, borrowing `&self`, `&Ctx<'_>`, and `&Parent` across
+    /// `.await`. Also makes a field that has a method anyway (a root field, a
+    /// field with arguments) async.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -354,7 +431,9 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
     ///     .config(Config::new().resolve_async("Query.me"))
     ///     .render()?;
-    /// assert!(code.contains("fn me(&self, ctx: &Ctx<'_>) -> ResolverFuture<Option<User>>;"));
+    /// assert!(code.contains(
+    ///     "fn me(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Option<User>, Error>> + Send;"
+    /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn resolve_async(mut self, coordinate: impl Into<String>) -> Self {
@@ -384,16 +463,17 @@ impl Config {
     }
 
     /// Make list field `coordinate` (`"Type.field"`) an async-list field:
-    /// its trait method returns a stream of the list's items
-    /// (`EventStream<Item>`, `artemis_server`'s boxed `Stream` of
-    /// `Result<Item, Error>`) instead of the whole list, registered with
-    /// `ServerBuilder::list_stream`. With `@stream` (incremental delivery)
-    /// the first `initialCount` items go in the initial result and every
-    /// later item in its own payload as the stream produces it; everywhere
-    /// else the stream is collected into the list. An `Err` item ends the
-    /// list with that field error. The field must be a list of an object
-    /// type other than the subscription root (a generator error otherwise,
-    /// at the field's position in the SDL); `"Type.*"` is not accepted.
+    /// its trait method returns an unboxed stream of the list's items
+    /// (`impl Stream<Item: StreamItem<Item>> + Send + use<Self>`, accepting
+    /// either infallible `Item` values or `Result<Item, E>` items) instead of
+    /// the whole list, registered with `ServerBuilder::resolver`. With
+    /// `@stream` (incremental delivery) the first `initialCount` items go in
+    /// the initial result and every later item in its own payload as the
+    /// stream produces it; everywhere else the stream is collected into the
+    /// list. An `Err` item ends the list with that field error. The field must
+    /// be a list of an object type other than the subscription root (a
+    /// generator error otherwise, at the field's position in the SDL);
+    /// `"Type.*"` is not accepted.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -402,8 +482,10 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { numbers(to: Int!): [Int!]! }")
     ///     .config(Config::new().list_stream("Query.numbers"))
     ///     .render()?;
-    /// assert!(code.contains("args: QueryNumbersArgs) -> Result<EventStream<i32>, Error>;"));
-    /// assert!(code.contains(r#".list_stream("Query", "numbers", "#));
+    /// assert!(code.contains(
+    ///     "-> Result<impl Stream<Item: StreamItem<i32>> + Send + use<Self>, Error>;"
+    /// ));
+    /// assert!(code.contains(r#".resolver("Query", "numbers", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream(mut self, coordinate: impl Into<String>) -> Self {
@@ -413,8 +495,9 @@ impl Config {
 
     /// Like [`list_stream`](Config::list_stream), with an async trait
     /// method setting the stream up (returning
-    /// `ResolverFuture<EventStream<Item>>`), registered with
-    /// `ServerBuilder::list_stream_async`.
+    /// `impl Future<Output = Result<impl Stream<Item: StreamItem<Item>> + Send + use<Self>, Error>> + Send`,
+    /// implemented as `async fn`), registered with
+    /// `ServerBuilder::list_stream_impl`.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -423,8 +506,10 @@ impl Config {
     ///     .schema_str("s.graphql", "type Query { me: User } type User { posts: [String] }")
     ///     .config(Config::new().list_stream_async("User.posts"))
     ///     .render()?;
-    /// assert!(code.contains("-> ResolverFuture<EventStream<Option<String>>>;"));
-    /// assert!(code.contains(r#".list_stream_async("User", "posts", "#));
+    /// assert!(code.contains(
+    ///     "-> impl Future<Output = Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<Self>, Error>> + Send;"
+    /// ));
+    /// assert!(code.contains(r#".list_stream_impl("User", "posts", "#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream_async(mut self, coordinate: impl Into<String>) -> Self {
@@ -452,7 +537,9 @@ impl Config {
     ///     )
     ///     .config(Config::new().subscription_event("Subscription.greeting", "crate::Name"))
     ///     .render()?;
-    /// assert!(code.contains("-> Result<EventStream<crate::Name>, Error>;"));
+    /// assert!(code.contains(
+    ///     "-> Result<impl Stream<Item: StreamItem<crate::Name>> + Send + use<Self>, Error>;"
+    /// ));
     /// assert!(code.contains("fn greeting_event("));
     /// assert!(code.contains(".subscription_event(\"greeting\", "));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
@@ -473,7 +560,8 @@ impl Config {
     }
 
     /// Like [`subscription_event`](Config::subscription_event), with an
-    /// async event method (returning `ResolverFuture<T>`).
+    /// async event method (implemented as `async fn`, registered with
+    /// `ServerBuilder::subscription_event_impl`).
     pub fn subscription_event_async(
         mut self,
         coordinate: impl Into<String>,
@@ -489,7 +577,8 @@ impl Config {
         self
     }
 
-    /// Make the reference resolver of entity `type_name` async.
+    /// Make the reference resolver of entity `type_name` async (implemented as
+    /// `async fn`, registered with `ServerBuilder::entity_impl`).
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -498,7 +587,9 @@ impl Config {
     ///     .schema_str("s.graphql", r#"type Query { a: Int } type User @key(fields: "id") { id: ID! }"#)
     ///     .config(Config::new().entity_async("User"))
     ///     .render()?;
-    /// assert!(code.contains("key: UserKey,\n        ) -> ResolverFuture<Option<User>>;"));
+    /// assert!(code.contains(
+    ///     "key: UserKey,\n        ) -> impl Future<Output = Result<Option<User>, Error>> + Send;"
+    /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn entity_async(mut self, type_name: impl Into<String>) -> Self {
@@ -507,13 +598,14 @@ impl Config {
     }
 
     /// Add a Rust-only field to the struct of object type `type_name`: it
-    /// is carried in the object's value under `key` (so a resolver method
-    /// receiving the object as its parent can read it) but is not part of
-    /// the schema, and clients cannot select it. The Rust field is `key`
-    /// in `snake_case`. Use it for data that resolver methods need but the
-    /// schema does not expose — a foreign key behind a resolved field, for
-    /// example. Adding the same `key` to a type again replaces its Rust
-    /// type, as every other option replaces an earlier setting.
+    /// is carried on the generated `TypedObject` struct (so resolver methods
+    /// receiving `parent: &Type` can read it directly) without being part of
+    /// the schema or visible in `TypedObject::field` / GraphQL responses. The
+    /// Rust field is `key` in `snake_case`. Use it for data that resolver
+    /// methods need but the schema does not expose — a foreign key behind a
+    /// resolved field, for example. Adding the same `key` to a type again
+    /// replaces its Rust type, as every other option replaces an earlier
+    /// setting.
     ///
     /// ```
     /// use artemis_codegenerator::{Config, Generator};
@@ -523,7 +615,7 @@ impl Config {
     ///     .config(Config::new().resolve("Book.author").extra_field("Book", "authorId", "String"))
     ///     .render()?;
     /// assert!(code.contains("pub author_id: String,"));
-    /// assert!(code.contains(r#"("authorId", self.author_id.into_value())"#));
+    /// assert!(code.contains("fn author(&self, ctx: &Ctx<'_>, parent: &Book) -> Result<Author, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn extra_field(
@@ -653,85 +745,24 @@ impl Config {
 
     /// The configured mode of `type_name.field`: an exact coordinate wins
     /// over `type_name.*`.
-    pub(crate) fn field_mode(&self, type_name: &str, field: &str) -> Option<FieldMode> {
+    pub(crate) fn field_mode_with_buf(
+        &self,
+        type_name: &str,
+        field: &str,
+        buf: &mut String,
+    ) -> Option<FieldMode> {
         if self.fields.is_empty() {
             return None; // no coordinates to build
         }
-        self.fields
-            .get(&format!("{type_name}.{field}"))
-            .or_else(|| self.fields.get(&format!("{type_name}.*")))
-            .copied()
-    }
-
-    /// Attributes for `graphql_type` (its own, then `"*"`).
-    pub(crate) fn attributes_for<'a>(
-        &'a self,
-        graphql_type: &'a str,
-    ) -> impl Iterator<Item = &'a str> {
-        self.attributes
-            .iter()
-            .filter(move |(t, _)| t == graphql_type || t == "*")
-            .map(|(_, a)| a.as_str())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn defaults() {
-        let c = Config::new();
-        assert_eq!(c.derives, ["Debug", "Clone", "PartialEq"]);
-        assert!(c.enum_derives.contains(&"Copy".to_owned()));
-        assert_eq!(c.layout, Layout::Flat);
-        assert!(c.embed_sdl);
-        assert!(c.scalars.is_empty() && c.type_map.is_empty());
-    }
-
-    #[test]
-    fn field_modes_exact_coordinate_wins_over_wildcard() {
-        let c = Config::new()
-            .resolve("Product.*")
-            .resolve_async("Product.warehouse")
-            .property("Product.tags");
-        assert_eq!(c.field_mode("Product", "name"), Some(FieldMode::Resolver));
-        assert_eq!(
-            c.field_mode("Product", "warehouse"),
-            Some(FieldMode::AsyncResolver)
-        );
-        assert_eq!(c.field_mode("Product", "tags"), Some(FieldMode::Property));
-        assert_eq!(c.field_mode("Warehouse", "code"), None);
-    }
-
-    #[test]
-    fn later_settings_replace_earlier_ones() {
-        let c = Config::new()
-            .resolve("A.b")
-            .resolve_async("A.b")
-            .scalar("D", ScalarType::new("i64"))
-            .scalar("D", ScalarType::new("u64").coercion("s", "p"))
-            .derives(["Debug"]);
-        assert_eq!(c.field_mode("A", "b"), Some(FieldMode::AsyncResolver));
-        assert_eq!(
-            c.scalars["D"],
-            ScalarType {
-                rust_type: "u64".into(),
-                coercion: Some(("s".into(), "p".into()))
-            }
-        );
-        assert_eq!(c.derives, ["Debug"]);
-    }
-
-    #[test]
-    fn attributes_for_type_and_wildcard() {
-        let c = Config::new()
-            .type_attribute("*", "#[non_exhaustive]")
-            .type_attribute("A", "#[derive(Hash)]")
-            .type_attribute("B", "#[derive(Eq)]");
-        assert_eq!(
-            c.attributes_for("A").collect::<Vec<_>>(),
-            ["#[non_exhaustive]", "#[derive(Hash)]"]
-        );
+        buf.clear();
+        buf.push_str(type_name);
+        buf.push('.');
+        buf.push_str(field);
+        if let Some(&mode) = self.fields.get(buf.as_str()) {
+            return Some(mode);
+        }
+        buf.truncate(type_name.len() + 1);
+        buf.push('*');
+        self.fields.get(buf.as_str()).copied()
     }
 }

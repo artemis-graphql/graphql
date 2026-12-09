@@ -18,10 +18,10 @@ impl schema::BookResolvers for Resolvers {
     fn title(
         &self,
         _: &Ctx<'_>,
-        parent: schema::BookRef<'_>,
+        parent: &schema::Book,
         _: schema::BookTitleArgs,
     ) -> Result<String, Error> {
-        Ok(parent.id()?.to_owned())
+        Ok(parent.id.clone())
     }
 }
 

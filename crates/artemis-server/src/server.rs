@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
-    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, OrderedMap,
-    PersistedOperations, RequestData, Schema, TimeoutBudget, Timer, Value, execute,
-    request_timeout_response, resolve_timeout,
+    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, LocalContext,
+    OperationTypes, OrderedMap, PersistedOperations, RequestData, Schema, TimeoutBudget, Timer,
+    Value, execute, request_timeout_response, resolve_timeout,
 };
-use artemis_federation::SubgraphMetadata;
+use artemis_federation::{Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
 use crate::context::{RequestExtensions, RequestScope, Shared};
@@ -44,6 +44,22 @@ pub struct Request {
     pub extensions: OrderedMap<String, Value>,
     /// Request-scoped injected values (see [`crate::Ctx::data`]).
     pub data: RequestData,
+    /// Optional initial subtree-scoped local context available at the root of
+    /// execution (see [`crate::Ctx::local`]).
+    pub local_context: LocalContext,
+    /// The operation types this request may run (default
+    /// [`OperationTypes::ALL`]): an operation of another type is refused
+    /// before it is validated or executed, with a request error coded
+    /// [`artemis_core::OPERATION_NOT_ALLOWED_CODE`], on every entry point
+    /// ([`Server::execute`], [`Server::subscribe`],
+    /// [`Server::execute_incremental`]) and whatever resolved the document
+    /// (`query` text, persisted operations, an instrumentation, a cache).
+    /// See [`ExecutionRequest::allowed_operations`].
+    ///
+    /// A transport sets it for requests that must not change state:
+    /// `artemis-axum` allows only queries and subscriptions over GET and
+    /// HEAD (`OperationTypes::ALL.without(OperationTypes::MUTATION)`).
+    pub allowed_operations: OperationTypes,
     /// Optional per-request timeout overriding [`Server::timeout`].
     pub timeout: Option<Duration>,
     /// Optional absolute deadline for this request (when combined with a
@@ -64,6 +80,8 @@ impl std::fmt::Debug for Request {
             .field("variables", &self.variables)
             .field("extensions", &self.extensions)
             .field("data", &self.data)
+            .field("local_context", &self.local_context)
+            .field("allowed_operations", &self.allowed_operations)
             .field("timeout", &self.timeout)
             .field("deadline", &self.deadline)
             .field("has_timer", &self.timer.is_some())
@@ -81,6 +99,8 @@ impl Request {
             variables: OrderedMap::new(),
             extensions: OrderedMap::new(),
             data: RequestData::new(),
+            local_context: LocalContext::new(),
+            allowed_operations: OperationTypes::ALL,
             timeout: None,
             deadline: None,
             timer: None,
@@ -130,6 +150,33 @@ impl Request {
         self
     }
 
+    /// Layer a typed value onto the request's initial subtree-scoped
+    /// [`LocalContext`].
+    pub fn local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+        self.local_context.insert(value);
+        self
+    }
+
+    /// Layer an already shared `Arc<T>` onto the request's initial
+    /// subtree-scoped [`LocalContext`].
+    pub fn local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.local_context.insert_arc(value);
+        self
+    }
+
+    /// Replace the request's initial subtree-scoped [`LocalContext`].
+    pub fn local_context(mut self, local_context: LocalContext) -> Self {
+        self.local_context = local_context;
+        self
+    }
+
+    /// Set the operation types this request may run (see
+    /// [`Request::allowed_operations`]).
+    pub fn allowed_operations(mut self, allowed: OperationTypes) -> Self {
+        self.allowed_operations = allowed;
+        self
+    }
+
     /// Set a per-request timeout (overrides [`Server::timeout`] for this
     /// request; if a [`Request::deadline`] is also present, the stricter one
     /// wins).
@@ -146,18 +193,66 @@ impl Request {
         self
     }
 
-    /// Attach a custom [`Timer`] for this request's timeout.
-    pub fn timer(mut self, timer: Arc<dyn Timer>) -> Self {
-        self.timer = Some(timer);
+    /// Attach a custom [`Timer`] (owned, `Arc<T>`, or `Arc<dyn Timer>`) for
+    /// this request's timeout.
+    pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
+        self.timer = Some(timer.into_shared());
         self
     }
 }
 
-/// Federation details of a subgraph server.
+/// Federation details of a subgraph server when directive wirings required
+/// mutating the built [`Schema`].
 #[derive(Debug)]
 pub(crate) struct FederationInfo {
     pub(crate) sdl: String,
     pub(crate) metadata: SubgraphMetadata,
+}
+
+/// The server's executable schema and optional federation metadata.
+///
+/// Storing [`Subgraph`] directly avoids cloning its `sdl` and `metadata` at
+/// startup whenever no directive wirings need `&mut Schema`.
+pub(crate) enum BuiltSchema {
+    Plain(Schema),
+    Federated(Subgraph),
+    FederatedWired {
+        schema: Schema,
+        info: Box<FederationInfo>,
+    },
+}
+
+impl BuiltSchema {
+    #[inline]
+    pub(crate) fn schema(&self) -> &Schema {
+        match self {
+            Self::Plain(s) | Self::FederatedWired { schema: s, .. } => s,
+            Self::Federated(sg) => sg.schema(),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_federated(&self) -> bool {
+        !matches!(self, Self::Plain(_))
+    }
+
+    #[inline]
+    pub(crate) fn service_sdl(&self) -> Option<&str> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Federated(sg) => Some(sg.sdl()),
+            Self::FederatedWired { info, .. } => Some(info.sdl.as_str()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn federation_metadata(&self) -> Option<&SubgraphMetadata> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Federated(sg) => Some(sg.metadata()),
+            Self::FederatedWired { info, .. } => Some(&info.metadata),
+        }
+    }
 }
 
 pub(crate) const INST_STRIPES: usize = 16;
@@ -177,13 +272,15 @@ enum ExecInstrumentations {
     Owned(Vec<Arc<dyn Instrumentation>>),
 }
 pub(crate) struct ServerInner {
-    pub(crate) schema: Schema,
+    pub(crate) built: BuiltSchema,
     pub(crate) shared: Arc<Shared>,
-    pub(crate) federation: Option<FederationInfo>,
     pub(crate) instrumentations: Option<SharedInstrumentations>,
     /// Per-thread lazily cloned `Arc` handles to the shared instrumentation
     /// slice so concurrent requests do not contend on one `Arc` refcount.
     pub(crate) inst_stripes: [OnceLock<SharedInstrumentations>; INST_STRIPES],
+    /// Pre-built single-element `[document_cache]` slice for plain queries on
+    /// `Route::Resolve` (`Pipeline::Persisted`), avoiding a per-request `Vec`.
+    pub(crate) cache_only_inst: Option<SharedInstrumentations>,
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
     /// What `instrumentations` is made of (`spec/Pipeline.tla`): the one
@@ -207,7 +304,7 @@ pub(crate) struct ServerInner {
 ///     .sdl("type Query { hello(name: String = \"world\"): String! }")
 ///     .app_data(Greeting("Hello"))
 ///     .query("hello", |ctx| {
-///         let greeting = ctx.try_data::<Greeting>()?;
+///         let greeting = ctx.data::<Greeting>()?;
 ///         let name: String = ctx.arg("name")?;
 ///         Ok(format!("{}, {name}!", greeting.0))
 ///     })
@@ -226,7 +323,7 @@ pub struct Server {
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
-            .field("query_type", &self.inner.schema.query_type_name())
+            .field("query_type", &self.inner.built.schema().query_type_name())
             .field("federated", &self.is_federated())
             .field("loaders", &self.inner.shared.loaders.len())
             .finish_non_exhaustive()
@@ -243,11 +340,6 @@ impl Server {
         Self {
             inner: Arc::new(inner),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn inner(&self) -> &ServerInner {
-        &self.inner
     }
 
     /// Execute `request`: a query or a mutation, answered with one response.
@@ -289,7 +381,7 @@ impl Server {
                         ExecInstrumentations::Shared(shared_insts),
                         false,
                     );
-                    return execute(&self.inner.schema, exec).await;
+                    return execute(self.inner.built.schema(), exec).await;
                 }
                 ServerPersistedResolution::ValidatedHit(parse_hit) => {
                     let exec = self.execution_request_with(
@@ -297,31 +389,27 @@ impl Server {
                         ExecInstrumentations::Owned(vec![parse_hit]),
                         false,
                     );
-                    return execute(&self.inner.schema, exec).await;
+                    return execute(self.inner.built.schema(), exec).await;
                 }
                 ServerPersistedResolution::PlainQuery => {
-                    let insts = self
-                        .inner
-                        .document_cache
-                        .as_ref()
-                        .map(|c| vec![Arc::clone(c) as Arc<dyn Instrumentation>])
-                        .unwrap_or_default();
-                    let exec = self.execution_request_with(
-                        request,
-                        ExecInstrumentations::Owned(insts),
-                        false,
-                    );
-                    return execute(&self.inner.schema, exec).await;
+                    let insts = match &self.inner.cache_only_inst {
+                        Some(shared_cache) => {
+                            ExecInstrumentations::Shared(Arc::clone(shared_cache))
+                        }
+                        None => ExecInstrumentations::Owned(Vec::new()),
+                    };
+                    let exec = self.execution_request_with(request, insts, false);
+                    return execute(self.inner.built.schema(), exec).await;
                 }
                 ServerPersistedResolution::NeedsFullPipeline(decision) => {
                     let mut exec = self.execution_request(request);
                     decision.attach(&mut exec);
-                    return execute(&self.inner.schema, exec).await;
+                    return execute(self.inner.built.schema(), exec).await;
                 }
             }
         }
         let exec = self.execution_request(request);
-        execute(&self.inner.schema, exec).await
+        execute(self.inner.built.schema(), exec).await
     }
 
     /// Run `request` as a stream of responses: the entry point for
@@ -410,7 +498,10 @@ impl Server {
     ///
     /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
     /// stream cancels all pending work at once, including async-list item
-    /// streams (see [`ServerBuilder::list_stream`](crate::ServerBuilder::list_stream)).
+    /// streams (registered by returning a [`stream::Stream`](crate::stream::Stream)
+    /// from [`ServerBuilder::query`](crate::ServerBuilder::query),
+    /// [`ServerBuilder::mutation`](crate::ServerBuilder::mutation), or
+    /// [`ServerBuilder::resolver`](crate::ServerBuilder::resolver)).
     /// The stream is `'static` and `Send` and keeps the server alive.
     #[allow(clippy::result_large_err)] // the request error is the response itself
     pub async fn execute_incremental(&self, request: Request) -> Result<ResponseStream, Response> {
@@ -449,6 +540,8 @@ impl Server {
             variables,
             extensions,
             mut data,
+            local_context,
+            allowed_operations,
             timeout,
             deadline,
             timer,
@@ -459,6 +552,7 @@ impl Server {
         exec.document_id = document_id;
         exec.operation_name = operation_name;
         exec.variables = variables;
+        exec.local_context = local_context;
         if needs_exec_extensions && !extensions.is_empty() {
             exec.extensions = extensions.clone();
         }
@@ -471,6 +565,7 @@ impl Server {
         }
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
+        exec.allowed_operations = allowed_operations;
         exec.timeout = timeout.or(self.inner.timeout);
         exec.deadline = deadline;
         exec.timer = timer.or_else(|| self.inner.timer.clone());
@@ -509,22 +604,22 @@ impl Server {
 
     /// The executable schema.
     pub fn schema(&self) -> &Schema {
-        &self.inner.schema
+        self.inner.built.schema()
     }
 
     /// `true` if the server is a federation subgraph.
     pub fn is_federated(&self) -> bool {
-        self.inner.federation.is_some()
+        self.inner.built.is_federated()
     }
 
     /// The subgraph SDL served by `_service { sdl }` (federation only).
     pub fn service_sdl(&self) -> Option<&str> {
-        self.inner.federation.as_ref().map(|f| f.sdl.as_str())
+        self.inner.built.service_sdl()
     }
 
     /// Federation metadata: version, links, entities (federation only).
     pub fn federation_metadata(&self) -> Option<&SubgraphMetadata> {
-        self.inner.federation.as_ref().map(|f| &f.metadata)
+        self.inner.built.federation_metadata()
     }
 
     /// The server's error policy.
@@ -561,10 +656,13 @@ impl Server {
         self.inner.persisted_operations.as_ref()
     }
 
-    /// `true` if built-in persisted operations or a custom `REQUEST`-phase
-    /// [`Instrumentation`] is installed and can resolve a request with no
-    /// `query` text (such as an APQ hash or `documentId`). Federated tracing
-    /// does not count: it never resolves one.
+    /// `true` if some installed hook can resolve a request with no `query`
+    /// text (such as an APQ hash or `documentId`): built-in persisted
+    /// operations that look requests up (APQ or a trusted store), or an
+    /// [`Instrumentation`] whose
+    /// [`supplies_documents`](Instrumentation::supplies_documents) is
+    /// `true`. A hook that only observes requests (federated tracing,
+    /// OpenTelemetry) does not count.
     ///
     /// Transports answer a request without `query` text with
     /// [`artemis_core::persisted_query_not_supported_response`] when this is

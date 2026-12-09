@@ -1,5 +1,5 @@
 //! Deterministic allocation-counting harness for incremental delivery through
-//! `artemis-server` (`Server::execute_incremental` and `list_stream`).
+//! `artemis-server` (`Server::execute_incremental` and stream-returning fields).
 //!
 //! Run with:
 //! `cargo bench -p artemis-server --bench incremental_allocs`
@@ -26,7 +26,8 @@ type Query {
 
 struct LabelLoader;
 
-impl BatchLoader<i64> for LabelLoader {
+impl BatchLoader for LabelLoader {
+    type Key = i64;
     type Value = String;
     type Error = String;
 
@@ -48,34 +49,34 @@ fn server(incremental: bool) -> Server {
         .incremental_delivery(incremental)
         .query("hello", |_| Ok("world"))
         .query("slow", |_| Ok("later"))
-        .list_stream("Query", "numbers", |ctx| {
+        .query("numbers", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(stream::iter(0..n))
         })
-        .list_stream("Query", "items", |ctx| {
+        .query("items", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(stream::iter(
                 (0..n).map(|i| Value::object([("id", Value::Int(i))])),
             ))
         })
-        .resolver_async("Item", "label", |ctx| {
+        .resolver("Item", "label", |ctx| {
             let id = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let loader = ctx.loader::<i64, LabelLoader>();
-            async move {
-                let v = loader?
+            let loader = ctx.loader::<LabelLoader>()?;
+            Ok(async move {
+                let v = loader
                     .load(id)
                     .await
                     .map_err(Error::new)?
                     .unwrap_or_default();
                 Ok(v)
-            }
+            })
         })
-        .loader(|| DataLoader::new(LabelLoader))
+        .loader_factory(|| DataLoader::new(LabelLoader))
         .build()
         .expect("valid server")
 }

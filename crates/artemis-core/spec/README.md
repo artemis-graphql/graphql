@@ -288,6 +288,176 @@ This directory holds TLA+ specifications for the explicit state machines in
   checks the same table properties on the real `ShardState` after every
   step of a colliding workload; it fails when only the first hole is
   repaired.
+- [`LocalContextTree.tla`](LocalContextTree.tla) models `LocalContextUpdate`
+  (`ExtendOne`, `ExtendMany`, `Replace`), `LocalContextTree` (`Scoped`,
+  `List`), `ResolvedValue::with_update` / `replace_local` / `clear_local` /
+  `wrap_update`, and `WithLocal::into_resolve_output` (`src/local_context.rs`,
+  `artemis-server/src/local.rs`). `TransitionPlan(state, mode, updKind)` is
+  the exact 24-row transition table of `tree_transition_plan`
+  (`src/local_context.rs`), pinned across all 24 `(TreeStateKind,
+  TreeComposeMode, UpdateKind)` triples by
+  `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`.
+  `Option<LocalContextTree>` is modeled as a bimodule over the monoid
+  `(Option<LocalContextUpdate>, compose_opt, None)`:
+  `TreeComposeMode::OuterScope` is the left action (`eval(u · T, base, p) =
+  eval(T, base.apply(u), p)`, used by `WithLocal::into_resolve_output` and
+  `LocalContextTree::wrap` / `compose_outer`) and
+  `TreeComposeMode::ApplyOnTop` is the right action (`eval(T · u, base, p) =
+  eval(T, base, p).apply(u)`, used by `ResolvedValue::with_update` /
+  `with_local` / `replace_local` / `clear_local`). It checks algebraic
+  update laws (`UpdateAlgebraicLaws`, `UpdateComposeAssociative`),
+  per-item clearing and replacement (`ClearLocalClearsItems`,
+  `ReplaceLocalReplacesItems`), node- and item-level semantic agreement
+  under arbitrary interleavings (`NodeSemanticsMatch`, `ItemSemanticsMatch`),
+  and canonical representation (`TreeCanonical`: no empty or 1-entry
+  `ExtendMany`, no empty or all-`None` `items`). 1,217 distinct states with
+  `MaxSteps = 2` (18,967 at `MaxSteps = 3`), all 13 probes reached.
+  [`asis/LocalContextTreeAsIs.tla`](asis/LocalContextTreeAsIs.tla) models
+  the code before the fix (PR #71, 1,418 distinct states). It violates:
+  - `ClearLocalClearsItems` (LC-1) and `ReplaceLocalReplacesItems` (LC-2):
+    calling `ResolvedValue::clear_local()` or `replace_local()` on a list
+    with per-item context (e.g., from a `FieldWrapper`) kept `items`
+    intact, leaking item-level context past the clear/replace. Reproduced by
+    `tests/local_context_states.rs::clear_local_on_list_clears_per_item_context`
+    and `replace_local_on_list_replaces_per_item_context`. Fixed: `ApplyOnTop`
+    with `Replace` drops `items`.
+  - `ItemSemanticsMatch` (LC-3): calling `ResolvedValue::with_local()` on a
+    list with per-item context left conflicting item keys shadowing the
+    wrapper and let item-level `clear_local()` wipe out the wrapper's
+    update. Reproduced by
+    `tests/local_context_states.rs::with_local_on_list_overrides_item_key_and_applies_on_top_of_item_clear`.
+    Fixed: `ApplyOnTop` with `Extend` pushes the extension into items
+    (`PushExtend`), removing overridden item keys and re-applying the
+    extension on top of item `Replace` nodes.
+  - `NodeSemanticsMatch` (LC-4): `WithLocal<T>::into_resolve_output` and
+    `LocalContextTree::wrap` inverted shadowing and `clear`/`replace`
+    precedence between `WithLocal<WithLocal<T>>` (outer won) and
+    `WithLocal<Vec<WithLocal<T>>>` (inner won), and violated the left-action
+    law `wrap(u1, wrap(u2, T)) == wrap(compose(u1, u2), T)`. Reproduced by
+    `tests/local_context_states.rs::wrap_obeys_outer_wraps_inner_precedence_and_action_law`
+    and `artemis-server`'s
+    `tests/local_context_states.rs::nested_with_local_matches_list_with_local_precedence_and_clear_semantics`.
+    Fixed: `OuterScope` composes `compose(outer, inner)` and
+    `WithLocal::into_resolve_output` calls `ResolvedValue::wrap_update`.
+  - `TreeCanonical` (LC-5): empty and 1-entry `ExtendMany` survived
+    `and_with_arc`, `compose`, `ResolvedValue::with_update`,
+    `WithLocal::with_update`, and `LocalContextTree::list`, and all-`None`
+    `items` survived `wrap`. Reproduced by
+    `tests/local_context_states.rs::canonical_update_and_tree_representation`
+    and `artemis-server`'s
+    `tests/local_context_states.rs::with_local_empty_with_noop_update_stays_none`.
+    Fixed: canonicalization collapses empty `ExtendMany` to `None`, 1-entry
+    `ExtendMany` to `ExtendOne`, and empty/all-`None` `items` to `None`.
+- [`StreamLocal.tla`](StreamLocal.tla) models `@stream` list splitting and
+  batch continuation with `LocalContext` (`src/incremental/exec.rs`,
+  `src/incremental/publisher.rs`). `SplitPlan(mode, prefix, tail)` is the exact
+  12-row transition table of `stream_split_plan` and
+  `BatchTransition(srcKind, ev)` is the exact 32-pair transition table of
+  `stream_batch_transition` (`src/incremental/exec.rs`), pinned on every row
+  by `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`
+  and `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`.
+  `StreamRecord::source` is a non-optional `StreamSource` (`Empty | Sync |
+  SyncScoped | Async`), and `BatchEnd::More(Box<StreamRecord>)` owns the live
+  continuation so `Exhausted` and `Failed` drop the record and any `ItemStream`
+  at the type level; `pull_sync_source`, `pull_async_ready`, and
+  `finish_stream_batch` deduplicate batch extraction and error splitting across
+  `start_stream_batch` (inline fast path) and `run_stream_batch_body`
+  (compiled, delegated, and `item_spine` paths). It checks exact local-context
+  equivalence with non-streamed `execute`
+  (`DeliveredContextMatchesNonStreamed`), contiguous ordering
+  (`DeliveredInOrderNoGaps`), `next_index` tracking
+  (`NextIndexMatchesDelivered`), record/source ownership
+  (`RecordOwnershipValid`, `NoInvalidBatchTransition`), terminal item count
+  (`ExactTerminalCount`), and canonical representation
+  (`CanonicalInitialLocals`, `CanonicalSyncSource`,
+  `CanonicalBatchItemLocals`). 6,260 distinct states with `MaxItems = 2`
+  (10,968 at `MaxItems = 3`), all 14 probes reached.
+  [`asis/StreamLocalAsIs.tla`](asis/StreamLocalAsIs.tla) models the code before
+  the refactor (12,916 distinct states, all 12 probes reached). It violates:
+  - `CanonicalInitialLocals` (SL-1): `complete_list` kept raw `per_item` when
+    `items.len() < initial_count` (even when empty, all-`None`, longer than
+    `items.len()` with only out-of-bounds `Some`, or holding no-op
+    `LocalContextTree`s), and retained no-op trees on both sync streaming
+    prefixes and `Resolved::Stream`. Reproduced by
+    `incremental::exec::tests::canonical_initial_locals_drops_oob_and_noop_entries`.
+    Fixed: `canonicalize_item_locals` truncates to slice length, canonicalizes
+    entries, and collapses all-`None` slices to `None`.
+  - `CanonicalSyncSource` (SL-2): `complete_list` always boxed tail items into
+    `Vec<ResolvedValue>` and built `StreamSource::SyncScoped` whenever
+    `per_item` was `Some`, even when `items.len() == initial_count` (empty
+    tail), `per_item.len() <= initial_count` (shorter `per_item`), or every
+    tail slot was `None` / no-op. Reproduced by
+    `incremental::exec::tests::canonical_sync_source_uses_empty_or_sync_when_tail_has_no_locals`.
+    Fixed: `stream_split_plan` selects `StreamSource::Empty` for empty tails,
+    `StreamSource::Sync(Vec<Value>)` when the tail has no canonical per-item
+    trees, and `StreamSource::SyncScoped { values, locals }` (without
+    `ResolvedValue` re-boxing) only when the tail has real per-item context.
+  - `CanonicalBatchItemLocals` (SL-3): `split_resolved_items`,
+    `start_stream_batch`, and `run_stream_batch_body` kept non-canonical no-op
+    `LocalContextTree`s as `Some(vec![Some(noop)])`. Reproduced by
+    `incremental::exec::tests::canonical_batch_item_locals_drops_noop_async_item_tree`.
+    Fixed: `canonicalize_single_item_local` canonicalizes async item trees on
+    extraction and `SyncScoped` stores pre-canonicalized `locals`.
+
+- [`SubscriptionEventLocal.tla`](SubscriptionEventLocal.tla) models the
+  explicit per-event `LocalContext` routing state machine for subscriptions
+  (`RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
+  and `RoutedEventLocal::route` in `src/subscription.rs`, plus
+  `RootFieldLocal::for_default_field` across all four depth-1 default-resolver
+  sites in `src/executor.rs`: `AllDefault` / `AllDefaultWithTypename`,
+  `HybridCustomAndDefault`, `execute_field_step`, and `WrappedFieldBase`).
+  `RoutePlan(mode, shape)` is the exact 8-row transition table of
+  `event_local_plan`, pinned on all 8 `(RootEventMode, EventTreeShape)` pairs
+  by `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`.
+  It checks root-field instrumentation and `FieldWrapper` node-local
+  consistency across `ScopedOnly` vs `ScopedList` (`RootHookSeesEventNodeLocal`,
+  `RootWrapperOuterScopeConsistent`, `WrapperApplyOnTopAndClearExact`),
+  absence of dead/unroutable `root_field_local` when a custom root field
+  resolver is registered (`CustomResolverNoRootFieldLocal`), absence of
+  `root_field_local` leaks to sibling or depth-2 same-name fields
+  (`NoForeignRootFieldLeak`), canonical
+  `root_field_local` representation (`RootFieldLocalCanonical`), exact child
+  and list-item local contexts (`ChildAndItemsExact`), multi-event isolation
+  (`NoCrossEventLeakage`), and zero extra `LocalContext` allocation on
+  identity/list-only events (`NoUnusedAllocOnIdentity`). 1,034 distinct states
+  with `MaxEvents = 2` (1,504 at `MaxEvents = 3`), all 11 probes reached.
+  [`asis/SubscriptionEventLocalAsIs.tla`](asis/SubscriptionEventLocalAsIs.tla)
+  models the code before this pass (stacked on commit `fdc7eec`, 1,034
+  distinct states). It violates:
+  - `RootHookSeesEventNodeLocal` (SEL-1) and `RootWrapperOuterScopeConsistent`
+    (SEL-2): under `event_is_value == true`, `Subscription::event_local`
+    applied node updates into `env.local_context` only for `Scoped { items:
+    None }`, leaving `Scoped { update, items: Some(_) }` (including
+    non-canonical all-`None` items) inside `root_field_local` with
+    `env.local_context` left at `Subscription::local_context`. Root-field
+    `on_field_start`, `on_field_end`, and `FieldWrapper::wrap_field` therefore
+    missed the event's node-level update/clear, and `rv.wrap_update(W)`
+    (`OuterScope`) reversed shadowing order between `ScopedOnly` and
+    `ScopedList`. Reproduced by
+    `tests/local_context_subscription.rs::root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list`
+    and `root_field_wrapper_outer_scope_is_consistent_between_scoped_only_and_scoped_list`.
+    Fixed: `RoutedEventLocal::route` canonicalizes `event_tree` first and
+    always applies node-level updates to `env.local_context`, forwarding only
+    canonical `LocalContextTree::List` items in `root_field_local`.
+  - `CustomResolverNoRootFieldLocal` (SEL-3) and `NoForeignRootFieldLeak`
+    (SEL-4): when `event_is_value == false`, `event_local` populated
+    `root_field_local` with `List(items)` even though custom root field
+    resolvers never read it; and all four `executor.rs` default-resolver
+    checks tested only `field_depth() == 1` (or `path.len() == 1`) without
+    checking root-field identity, leaking `root_field_local` to sibling
+    default-resolved root fields (e.g., under `validate(false)` in
+    `HybridCustomAndDefault`, `execute_field_step`, and `WrappedFieldBase`).
+    Reproduced by
+    `tests/local_context_subscription.rs::custom_root_resolver_does_not_leak_event_item_locals_to_sibling_default_field`
+    and `direct_root_field_does_not_leak_item_locals_to_wrapped_sibling_default_field`.
+    Fixed: `event_local_plan` never populates `root_field_local` under
+    `RootEventMode::CustomRootResolver`, and `RootFieldLocal::for_default_field`
+    enforces both `field_name == root_field` and `field_depth == 1`.
+  - `RootFieldLocalCanonical` (SEL-5): non-canonical `LocalContextTree` values
+    constructed via `ResolvedValue::with_tree` (empty `ExtendMany`, all-`None`
+    `List`, or `Scoped` with all-`None` `items`) were not canonicalized before
+    routing. Fixed: `RoutedEventLocal::route` canonicalizes via
+    `LocalContextTree::canonicalize` before dispatching on `event_local_plan`.
 
 ## Run them
 
@@ -352,6 +522,52 @@ Expected: `HookClose.cfg`, `RequestEntry.cfg`, `PersistedApq.cfg` and
 violates `EditsApplied` (masking `ProbeParseValidate`) and
 `PersistedApqAsIs.cfg` violates `RegistrationSticks`.
 
+The `LocalContextTree` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/LocalContextTree.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/LocalContextTreeAsIs.tla"
+```
+
+Expected: `LocalContextTree.tla` passes with all 13 probes reached;
+`asis/LocalContextTreeAsIs.tla` violates `ClearLocalClearsItems`,
+`ReplaceLocalReplacesItems`, `NodeSemanticsMatch`, `ItemSemanticsMatch`, and
+`TreeCanonical` (masking `ProbeRvClearOnList` and `ProbeRvReplaceOnList`).
+
+The `StreamLocal` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/StreamLocal.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/StreamLocalAsIs.tla"
+```
+
+Expected: `StreamLocal.tla` passes with all 14 probes reached;
+`asis/StreamLocalAsIs.tla` violates `CanonicalInitialLocals`,
+`CanonicalSyncSource`, and `CanonicalBatchItemLocals` with all 12 probes
+reached.
+
+The `SubscriptionEventLocal` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/SubscriptionEventLocal.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/SubscriptionEventLocalAsIs.tla"
+```
+
+Expected: `SubscriptionEventLocal.tla` passes with all 11 probes reached;
+`asis/SubscriptionEventLocalAsIs.tla` violates `CustomResolverNoRootFieldLocal`,
+`RootHookSeesEventNodeLocal`, `RootFieldLocalCanonical`,
+`NoForeignRootFieldLeak`, and `RootWrapperOuterScopeConsistent` (masking
+`ProbeDirectScopedList` and `ProbeCustomScopedList`).
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -396,6 +612,29 @@ Any other name in the list is a bug in the code or in the model; drop the
   instrumentation order changes (rerun `PersistedApq.tla`);
 - `ShardState` in `src/cache.rs` changes (rerun `DocumentCacheTable.tla`
   and `cache::tests`).
+- `tree_transition_plan`, `LocalContextUpdate`, `LocalContextTree`,
+  `ResolvedValue::with_update` / `wrap_update` in `src/local_context.rs`, or
+  `WithLocal::into_resolve_output` / `with_update` in
+  `crates/artemis-server/src/local.rs` change (rerun `LocalContextTree.tla`,
+  `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`,
+  and `tests/local_context_states.rs`).
+- `stream_split_plan`, `stream_batch_transition`, `split_sync_list`,
+  `StreamSource`, `StreamRecord`, `BatchEnd`, `pull_sync_source`,
+  `pull_async_ready`, `finish_stream_batch`, `start_stream_batch`,
+  `run_stream_batch`, `run_stream_batch_body`, or `complete_list` in
+  `src/incremental/exec.rs` (or `Graph::stream_done` in
+  `src/incremental/publisher.rs`) change (rerun `StreamLocal.tla`,
+  `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`,
+  `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
+  and `tests/local_context_stream.rs`).
+- `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
+  `RoutedEventLocal`, `Subscription::execute_event_direct`,
+  `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
+  `src/subscription.rs` change, or `RootFieldLocal::for_default_field` / any
+  depth-1 default-resolver site in `src/executor.rs` changes (rerun
+  `SubscriptionEventLocal.tla`,
+  `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`, and
+  `tests/local_context_subscription.rs`).
 
 ## What they do not cover
 
@@ -443,3 +682,28 @@ Any other name in the list is a bug in the code or in the model; drop the
   modelled (see the multi-victim note above).
 - Field wrapping (`execute_compiled_fields_wrapped`) has no model: the
   field-end timing it got wrong is checked by `tests/field_end_states.rs`.
+- `LocalContextTree.tla` bounds the type universe to 2 concrete `TypeId`s
+  (`"A"`, `"B"`), 2 list items at 1 level of list nesting, and `MaxSteps = 2`
+  (also checked at `MaxSteps = 3`, 18,967 states); deeper 2D nested lists
+  (`[[Item!]]`) and bimodule associativity are covered by
+  `tests/local_context_states.rs::tree_bimodule_laws_and_canonicality_hold_on_nested_lists`.
+- `StreamLocal.tla` bounds list length to `MaxItems = 2` (also checked at
+  `MaxItems = 3`, 10,968 states) with 1 level of list nesting and abstracts
+  item completion into `Ok` / `Bubble` (non-null error) / `SrcErr` across
+  inline-eligible vs general execution; nested `[[Item!]!]!` lists,
+  abstract `Interface` items, `@defer` inside `@stream`, `@stream` inside
+  `@defer`, and exact payload equivalence across `execute`, fast paths, and
+  `force_general` are covered by `tests/local_context_stream.rs`.
+- `SubscriptionEventLocal.tla` bounds the type universe to 2 concrete
+  `TypeId`s (`"A"`, `"B"`), 2 list items at 1 level of list nesting, one
+  wrapper layer, and `MaxEvents = 2` sequential events (also checked at
+  `MaxEvents = 3`, 1,504 states); 2D nested lists (`[[Alpha!]!]!`), abstract
+  interface lists (`[Node!]!`), aliased root fields, and `Compiled` vs
+  `Dynamic` execution equivalence are covered by
+  `tests/local_context_subscription.rs`. The model tracks only the
+  `root_field_local` a sibling root field receives, not the operation-wide
+  `env.local_context` it inherits: an event's node-level update is applied
+  to `env.local_context` by design (so root hooks and wrappers see it), so
+  under `validate(false)` with several root fields every sibling also sees
+  it, as `ScopedOnly` events already did before routing was made explicit.
+  Spec-valid subscriptions select exactly one root field.

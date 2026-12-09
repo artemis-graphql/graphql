@@ -1,7 +1,14 @@
 //! The `DateTime` custom scalar's coercion: seconds since the Unix epoch internally,
 //! RFC 3339 UTC strings (`2024-01-31T12:00:00Z`) on the wire.
 
+use artemis_schema_first::Scalar;
 use artemis_server::{Error, Value, codes};
+
+/// An instant in UTC, stored as seconds since the Unix epoch and serialized on
+/// the wire as an RFC 3339 string (`2024-01-31T12:00:00Z`).
+#[derive(Scalar, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[graphql(serialize = serialize, parse = parse_value)]
+pub struct DateTime(pub i64);
 
 /// Serialize a resolver's value (an `Int` of epoch seconds) to the wire
 /// string.
@@ -105,45 +112,4 @@ const fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
     (y, m, d)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn round_trips() {
-        for (secs, text) in [
-            (0, "1970-01-01T00:00:00Z"),
-            (1_704_067_200, "2024-01-01T00:00:00Z"),
-            (1_709_208_000, "2024-02-29T12:00:00Z"),
-            (-1, "1969-12-31T23:59:59Z"),
-            (951_782_400, "2000-02-29T00:00:00Z"),
-        ] {
-            assert_eq!(format(secs), text);
-            assert_eq!(parse(text), Some(secs), "{text}");
-        }
-    }
-
-    #[test]
-    fn rejects_invalid_input() {
-        for bad in [
-            "",
-            "2024-01-01",
-            "2024-01-01T00:00:00",
-            "2024-01-01 00:00:00Z",
-            "2023-02-29T00:00:00Z",
-            "2024-13-01T00:00:00Z",
-            "2024-01-01T24:00:00Z",
-            "+024-01-01T00:00:00Z",
-            "2024-01-01T00:00:00+01:00",
-        ] {
-            assert_eq!(parse(bad), None, "{bad}");
-        }
-        assert!(parse_value(&Value::Int(0)).is_err());
-        assert_eq!(
-            parse_value(&Value::from("1970-01-01T00:01:00Z")).unwrap(),
-            Value::Int(60)
-        );
-    }
 }

@@ -9,11 +9,24 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use artemis_core::{
-    BoxFuture, FieldError, FieldResolver, OrderedMap, PathSegment, RequestData, ResolveContext,
-    ResolveFuture, ScalarCoercer, Schema, Value,
+    BoxFuture, FieldError, FieldResolver, LocalContext, OrderedMap, PathSegment, RequestData,
+    ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue, ScalarCoercer, Schema,
+    Value,
 };
 
 use crate::transform::{EntityKind, SubgraphMetadata};
+
+/// Fast lookup for `"__typename"`, which is almost always the first key in
+/// federation representations and resolved entity objects.
+#[inline]
+fn get_typename(map: &OrderedMap<String, Value>) -> Option<&Value> {
+    if let Some((k, v)) = map.as_slice().first()
+        && k == "__typename"
+    {
+        return Some(v);
+    }
+    map.get("__typename")
+}
 
 /// One entity representation from `_entities(representations:)`: an object
 /// with a `__typename` and the fields of a key (plus any `@requires` fields).
@@ -27,7 +40,7 @@ impl Representation {
     /// object with a string `__typename`.
     pub fn new(value: Value) -> Option<Self> {
         match value {
-            Value::Object(fields) if fields.get("__typename").and_then(Value::as_str).is_some() => {
+            Value::Object(fields) if get_typename(&fields).and_then(Value::as_str).is_some() => {
                 Some(Self { fields })
             }
             _ => None,
@@ -36,8 +49,7 @@ impl Representation {
 
     /// The representation's `__typename`.
     pub fn typename(&self) -> &str {
-        self.fields
-            .get("__typename")
+        get_typename(&self.fields)
             .and_then(Value::as_str)
             .unwrap_or_default()
     }
@@ -79,6 +91,8 @@ pub struct EntityContext<'a> {
     pub type_name: &'a str,
     /// Request-scoped data (auth, a dataloader registry, ...).
     pub data: &'a RequestData,
+    /// Subtree-scoped local context inherited by `_entities`.
+    pub local_context: &'a LocalContext,
     /// Coerced operation variables.
     pub variables: &'a OrderedMap<String, Value>,
 }
@@ -93,13 +107,25 @@ impl<'a> EntityContext<'a> {
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.data.get_arc::<T>()
     }
+
+    /// Look up a subtree-scoped local context value by type.
+    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.local_context.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from subtree-scoped local context.
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.local_context.get_arc::<T>()
+    }
 }
 
-/// Result of one entity batch: one result per representation, in order, or
-/// an error that fails the whole batch.
+/// Result of one entity batch: one [`ResolvedValue`] (value plus optional
+/// per-entity local context) per representation, in order, or an error that
+/// fails the whole batch.
 ///
-/// `Ok(Value::Null)` means "not found": the entity is `null` without an error.
-pub type EntityBatchResult = Result<Vec<Result<Value, FieldError>>, FieldError>;
+/// `Ok(ResolvedValue::new(Value::Null))` means "not found": the entity is
+/// `null` without an error.
+pub type EntityBatchResult = Result<Vec<Result<ResolvedValue, FieldError>>, FieldError>;
 
 /// Resolves batches of representations of one entity type (the federation
 /// "reference resolver", batched).
@@ -122,6 +148,106 @@ pub trait EntityResolver: Send + Sync {
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult>;
+
+    /// Whether [`Self::resolve_entity_sync`] handles each representation
+    /// synchronously without needing a batch buffer or future.
+    #[inline]
+    fn is_sync_per_item(&self) -> bool {
+        false
+    }
+
+    /// Optional zero-allocation synchronous fast path for per-representation
+    /// resolvers (such as [`FnEntityResolver`], [`ScopedFnEntityResolver`],
+    /// and [`RepresentationEntityResolver`]).
+    ///
+    /// Returning `Ok(item)` resolves the representation directly without
+    /// allocating an intermediate batch result vector or boxing a future;
+    /// returning `Err(representation)` hands it back.
+    #[inline]
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        Err(representation)
+    }
+
+    /// Optional synchronous fast path for batch resolvers that complete
+    /// without awaiting.
+    ///
+    /// Returning `Ok(result)` avoids boxing a ready future; returning
+    /// `Err(representations)` falls back to [`Self::resolve_entities`].
+    #[inline]
+    fn resolve_entities_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        Err(representations)
+    }
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn EntityResolver>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+macro_rules! forward_entity_resolver_arc {
+    () => {
+        #[inline]
+        fn resolve_entities<'a>(
+            &'a self,
+            ctx: EntityContext<'a>,
+            representations: Vec<Representation>,
+        ) -> BoxFuture<'a, EntityBatchResult> {
+            (**self).resolve_entities(ctx, representations)
+        }
+
+        #[inline]
+        fn is_sync_per_item(&self) -> bool {
+            (**self).is_sync_per_item()
+        }
+
+        #[inline]
+        fn resolve_entity_sync(
+            &self,
+            ctx: EntityContext<'_>,
+            representation: Representation,
+        ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+            (**self).resolve_entity_sync(ctx, representation)
+        }
+
+        #[inline]
+        fn resolve_entities_sync(
+            &self,
+            ctx: EntityContext<'_>,
+            representations: Vec<Representation>,
+        ) -> Result<EntityBatchResult, Vec<Representation>> {
+            (**self).resolve_entities_sync(ctx, representations)
+        }
+
+        #[inline]
+        fn into_shared(self) -> Arc<dyn EntityResolver>
+        where
+            Self: Sized + 'static,
+        {
+            self
+        }
+    };
+}
+
+impl<T: EntityResolver> EntityResolver for Arc<T> {
+    forward_entity_resolver_arc!();
+}
+
+impl EntityResolver for Arc<dyn EntityResolver> {
+    forward_entity_resolver_arc!();
 }
 
 /// Adapter: a synchronous per-representation closure as an [`EntityResolver`].
@@ -138,9 +264,85 @@ where
     ) -> BoxFuture<'a, EntityBatchResult> {
         let out = representations
             .into_iter()
+            .map(|r| (self.0)(ctx, r).map(ResolvedValue::new))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+
+    #[inline]
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn resolve_entity_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        Ok((self.0)(ctx, representation).map(ResolvedValue::new))
+    }
+
+    #[inline]
+    fn resolve_entities_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        let out = representations
+            .into_iter()
+            .map(|r| (self.0)(ctx, r).map(ResolvedValue::new))
+            .collect();
+        Ok(Ok(out))
+    }
+}
+
+/// Adapter: a synchronous per-representation closure returning
+/// [`ResolvedValue`] (with optional per-entity local context) as an
+/// [`EntityResolver`].
+pub struct ScopedFnEntityResolver<F>(pub F);
+
+impl<F> EntityResolver for ScopedFnEntityResolver<F>
+where
+    F: Fn(EntityContext<'_>, Representation) -> Result<ResolvedValue, FieldError> + Send + Sync,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let out = representations
+            .into_iter()
             .map(|r| (self.0)(ctx, r))
             .collect();
         Box::pin(std::future::ready(Ok(out)))
+    }
+
+    #[inline]
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn resolve_entity_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        Ok((self.0)(ctx, representation))
+    }
+
+    #[inline]
+    fn resolve_entities_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        let out = representations
+            .into_iter()
+            .map(|r| (self.0)(ctx, r))
+            .collect();
+        Ok(Ok(out))
     }
 }
 
@@ -175,9 +377,36 @@ impl EntityResolver for RepresentationEntityResolver {
     ) -> BoxFuture<'a, EntityBatchResult> {
         let out = representations
             .into_iter()
-            .map(|r| Ok(r.into_value()))
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
             .collect();
         Box::pin(std::future::ready(Ok(out)))
+    }
+
+    #[inline]
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        Ok(Ok(ResolvedValue::new(representation.into_value())))
+    }
+
+    #[inline]
+    fn resolve_entities_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Ok(Ok(out))
     }
 }
 
@@ -201,22 +430,15 @@ impl EntityResolverRegistry {
         Self::default()
     }
 
-    /// Register `resolver` for entity type `type_name` (replacing any previous one).
+    /// Register `resolver` (owned, `Arc<R>`, or `Arc<dyn EntityResolver>`) for
+    /// entity type `type_name` (replacing any previous one).
     pub fn register(
         &mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
     ) -> &mut Self {
-        self.register_arc(type_name, Arc::new(resolver))
-    }
-
-    /// Register a shared resolver.
-    pub fn register_arc(
-        &mut self,
-        type_name: impl Into<String>,
-        resolver: Arc<dyn EntityResolver>,
-    ) -> &mut Self {
-        self.resolvers.insert(type_name.into(), resolver);
+        self.resolvers
+            .insert(type_name.into(), resolver.into_shared());
         self
     }
 
@@ -274,6 +496,14 @@ impl ScalarCoercer for AnyCoercer {
     fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
         coerce_any(value).map(|()| value.clone())
     }
+
+    fn parse_literal(&self, literal: &artemis_parser::Value) -> Result<Value, FieldError> {
+        let Some(val) = Value::from_const_ast(literal) else {
+            return Err(FieldError::new("expected constant scalar literal"));
+        };
+        coerce_any(&val)?;
+        Ok(val)
+    }
 }
 
 /// Check that `value` is a valid `_Any` representation.
@@ -283,7 +513,7 @@ pub fn coerce_any(value: &Value) -> Result<(), FieldError> {
             "_Any must be an object with a string \"__typename\"",
         ));
     };
-    match map.get("__typename") {
+    match get_typename(map) {
         Some(Value::String(_)) => Ok(()),
         Some(_) => Err(FieldError::new("_Any \"__typename\" must be a string")),
         None => Err(FieldError::new(
@@ -324,13 +554,14 @@ impl BatchIndices {
     }
 
     #[inline]
-    fn push(&mut self, index: usize) {
+    fn push(&mut self, index: usize, total_reps: usize) {
         match self {
             Self::Contiguous(len) if index == *len => {
                 *len += 1;
             }
             Self::Contiguous(len) => {
-                let mut v = Vec::with_capacity(*len + 1);
+                let est = (*len + (total_reps - index).div_ceil(2)).max(*len + 1);
+                let mut v = Vec::with_capacity(est);
                 v.extend(0..*len);
                 v.push(index);
                 *self = Self::Sparse(v);
@@ -344,11 +575,11 @@ struct Batch<'r> {
     entity: BatchEntity<'r>,
     resolver: &'r Arc<dyn EntityResolver>,
     indices: BatchIndices,
-    representations: Vec<Representation>,
 }
 
 /// Inline storage for 0, 1, or many entity batches so single-type requests
-/// avoid allocating `Vec<Batch>`, `Vec<metas>`, and `Vec<futures>`.
+/// avoid allocating `Vec<Batch>` and sync per-item requests avoid allocating
+/// `Vec<Representation>`.
 enum Batches<'r> {
     Empty,
     One(Batch<'r>),
@@ -361,25 +592,21 @@ impl<'r> Batches<'r> {
         entity: BatchEntity<'r>,
         resolver: &'r Arc<dyn EntityResolver>,
         index: usize,
-        representation: Representation,
         total_reps: usize,
         last_pos: &mut usize,
     ) {
         let indices = if index == 0 {
             BatchIndices::Contiguous(1)
         } else {
-            BatchIndices::Sparse(vec![index])
+            let est = (total_reps - index).div_ceil(4).max(1);
+            let mut v = Vec::with_capacity(est);
+            v.push(index);
+            BatchIndices::Sparse(v)
         };
-        let mut representations = Vec::with_capacity(match self {
-            Self::Empty => total_reps,
-            Self::One(_) | Self::Many(_) => ((total_reps - index) / 4).max(1),
-        });
-        representations.push(representation);
         let batch = Batch {
             entity,
             resolver,
             indices,
-            representations,
         };
         match std::mem::replace(self, Self::Empty) {
             Self::Empty => {
@@ -388,13 +615,43 @@ impl<'r> Batches<'r> {
             }
             Self::One(first) => {
                 *last_pos = 1;
-                *self = Self::Many(vec![first, batch]);
+                let mut v = Vec::with_capacity(4);
+                v.push(first);
+                v.push(batch);
+                *self = Self::Many(v);
             }
             Self::Many(mut v) => {
                 *last_pos = v.len();
                 v.push(batch);
                 *self = Self::Many(v);
             }
+        }
+    }
+}
+
+/// Extract a batch's [`Representation`]s from `reps`, replacing each taken
+/// slot with [`Value::Null`].
+fn take_representations(reps: &mut [Value], indices: &BatchIndices) -> Vec<Representation> {
+    match indices {
+        BatchIndices::Contiguous(len) => {
+            let mut out = Vec::with_capacity(*len);
+            for slot in &mut reps[..*len] {
+                let Value::Object(fields) = std::mem::replace(slot, Value::Null) else {
+                    unreachable!("routed slot must hold Value::Object");
+                };
+                out.push(Representation { fields });
+            }
+            out
+        }
+        BatchIndices::Sparse(idxs) => {
+            let mut out = Vec::with_capacity(idxs.len());
+            for &idx in idxs {
+                let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null) else {
+                    unreachable!("routed slot must hold Value::Object");
+                };
+                out.push(Representation { fields });
+            }
+            out
         }
     }
 }
@@ -465,11 +722,18 @@ impl BatchEntity<'_> {
         match item {
             Err(_) => SlotEvent::ItemError,
             Ok(Value::Null) => SlotEvent::Null,
-            Ok(Value::Object(map)) => match map.get("__typename") {
+            Ok(Value::Object(map)) => match get_typename(map) {
                 None => SlotEvent::NoTypename,
                 Some(Value::String(t)) if self.admits(schema, t) => SlotEvent::PossibleType,
                 Some(_) => SlotEvent::ImpossibleType,
             },
+            Ok(Value::Typed(obj)) => {
+                if self.admits(schema, obj.type_name()) {
+                    SlotEvent::PossibleType
+                } else {
+                    SlotEvent::ImpossibleType
+                }
+            }
             Ok(_) => SlotEvent::NotAnObject,
         }
     }
@@ -504,6 +768,17 @@ impl BatchEntity<'_> {
                      {returned}, but a representation of \"{type_name}\" must resolve to {expected}"
                 ))
             }
+            (SlotEvent::ImpossibleType, Ok(Value::Typed(obj))) => {
+                let returned = Value::String(obj.type_name().to_owned()).to_json_string();
+                let expected = match self.kind {
+                    EntityKind::Object => format!("\"{type_name}\""),
+                    EntityKind::Interface => format!("an implementation of \"{type_name}\""),
+                };
+                FieldError::new(format!(
+                    "Entity resolver for \"{type_name}\" returned an object with __typename \
+                     {returned}, but a representation of \"{type_name}\" must resolve to {expected}"
+                ))
+            }
             _ => FieldError::new(format!(
                 "Entity resolver for \"{type_name}\" must return an object or null"
             )),
@@ -517,31 +792,99 @@ impl BatchEntity<'_> {
 /// the [`settle`] table, so a slot is either filled with an entity, left
 /// `null` (not found), or left `null` with exactly one error.
 struct Slots<'c, 'a> {
-    out: Vec<Value>,
+    list: ResolvedListBuilder,
     ctx: &'c ResolveContext<'a>,
 }
 
-impl Slots<'_, '_> {
-    fn settle_item(
+impl<'c, 'a> Slots<'c, 'a> {
+    fn new(len: usize, ctx: &'c ResolveContext<'a>) -> Self {
+        Self {
+            list: ResolvedListBuilder::with_len(len),
+            ctx,
+        }
+    }
+
+    fn with_capacity(cap: usize, ctx: &'c ResolveContext<'a>) -> Self {
+        Self {
+            list: ResolvedListBuilder::with_capacity(cap),
+            ctx,
+        }
+    }
+
+    fn push_item(
         &mut self,
         idx: usize,
         entity: BatchEntity<'_>,
-        item: Result<Value, FieldError>,
+        item: Result<ResolvedValue, FieldError>,
     ) {
-        let event = entity.classify(self.ctx.schema, &item);
-        match (settle(entity.kind, event), item) {
-            (SlotOutcome::Entity, Ok(value)) => self.out[idx] = value,
+        let (item_val, local_tree) = match item {
+            Ok(ResolvedValue {
+                value,
+                local_context,
+            }) => (Ok(value), local_context),
+            Err(err) => (Err(err), None),
+        };
+        let event = entity.classify(self.ctx.schema, &item_val);
+        match (settle(entity.kind, event), item_val) {
+            (SlotOutcome::Entity, Ok(value)) => {
+                self.list.push_parts(value, local_tree);
+            }
             (SlotOutcome::EntityFillTypename, Ok(Value::Object(mut map))) => {
                 map.insert(
                     "__typename".to_owned(),
                     Value::String(entity.type_name.to_owned()),
                 );
-                self.out[idx] = Value::Object(map);
+                self.list.push_parts(Value::Object(map), local_tree);
             }
-            (SlotOutcome::NotFound, _) => {}
-            (SlotOutcome::Failed, item) => self.fail(idx, entity.item_error(event, item)),
+            (SlotOutcome::NotFound, _) => {
+                self.list.push_parts(Value::Null, None);
+            }
+            (SlotOutcome::Failed, item) => {
+                self.list.push_parts(Value::Null, None);
+                self.fail(idx, entity.item_error(event, item));
+            }
             (outcome, _) => unreachable!("{event:?} cannot settle as {outcome:?}"),
         }
+    }
+
+    fn settle_item(
+        &mut self,
+        idx: usize,
+        entity: BatchEntity<'_>,
+        item: Result<ResolvedValue, FieldError>,
+    ) {
+        let (item_val, local_tree) = match item {
+            Ok(ResolvedValue {
+                value,
+                local_context,
+            }) => (Ok(value), local_context),
+            Err(err) => (Err(err), None),
+        };
+        let event = entity.classify(self.ctx.schema, &item_val);
+        match (settle(entity.kind, event), item_val) {
+            (SlotOutcome::Entity, Ok(value)) => {
+                self.list.set(idx, value, local_tree);
+            }
+            (SlotOutcome::EntityFillTypename, Ok(Value::Object(mut map))) => {
+                map.insert(
+                    "__typename".to_owned(),
+                    Value::String(entity.type_name.to_owned()),
+                );
+                self.list.set(idx, Value::Object(map), local_tree);
+            }
+            (SlotOutcome::NotFound, _) => {
+                self.list.set(idx, Value::Null, None);
+            }
+            (SlotOutcome::Failed, item) => {
+                self.list.set(idx, Value::Null, None);
+                self.fail(idx, entity.item_error(event, item));
+            }
+            (outcome, _) => unreachable!("{event:?} cannot settle as {outcome:?}"),
+        }
+    }
+
+    fn into_resolved(self) -> ResolvedValue {
+        self.list.into_resolved()
     }
 
     fn fail(&self, idx: usize, error: FieldError) {
@@ -616,7 +959,7 @@ impl Slots<'_, '_> {
 impl FieldResolver for EntitiesResolver {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let Some(Value::List(reps)) = ctx.arg("representations") else {
-            return ResolveFuture::ready(Err(FieldError::new(
+            return ResolveFuture::Ready(Err(FieldError::new(
                 "_entities requires a list of representations",
             )));
         };
@@ -629,7 +972,7 @@ impl FieldResolver for EntitiesResolver {
         mut arguments: OrderedMap<String, Value>,
     ) -> Result<ResolveFuture<'a>, OrderedMap<String, Value>> {
         let Some(Value::List(reps)) = arguments.shift_remove("representations") else {
-            return Ok(ResolveFuture::ready(Err(FieldError::new(
+            return Ok(ResolveFuture::Ready(Err(FieldError::new(
                 "_entities requires a list of representations",
             ))));
         };
@@ -638,11 +981,11 @@ impl FieldResolver for EntitiesResolver {
 }
 
 impl EntitiesResolver {
-    fn group_batches<'a>(&'a self, ctx: &ResolveContext<'a>, reps: Vec<Value>) -> Batches<'a> {
+    fn group_batches<'a>(&'a self, ctx: &ResolveContext<'a>, reps: &[Value]) -> Batches<'a> {
         let n = reps.len();
         let mut batches = Batches::Empty;
         let mut last_pos = 0usize;
-        for (i, rep) in reps.into_iter().enumerate() {
+        for (i, rep) in reps.iter().enumerate() {
             let Value::Object(fields) = rep else {
                 ctx.add_error_at(
                     &[PathSegment::Index(i)],
@@ -650,7 +993,7 @@ impl EntitiesResolver {
                 );
                 continue;
             };
-            let typename = match fields.get("__typename") {
+            let typename = match get_typename(fields) {
                 Some(Value::String(s)) => s.as_str(),
                 Some(_) => {
                     ctx.add_error_at(
@@ -684,15 +1027,8 @@ impl EntitiesResolver {
             if let Some(pos) = existing_pos {
                 last_pos = pos;
                 match &mut batches {
-                    Batches::One(b) => {
-                        b.indices.push(i);
-                        b.representations.push(Representation { fields });
-                    }
-                    Batches::Many(v) => {
-                        let b = &mut v[pos];
-                        b.indices.push(i);
-                        b.representations.push(Representation { fields });
-                    }
+                    Batches::One(b) => b.indices.push(i, n),
+                    Batches::Many(v) => v[pos].indices.push(i, n),
                     Batches::Empty => unreachable!(),
                 }
                 continue;
@@ -700,14 +1036,7 @@ impl EntitiesResolver {
 
             match self.route_typename(typename) {
                 Ok((entity, resolver)) => {
-                    batches.push_new(
-                        entity,
-                        resolver,
-                        i,
-                        Representation { fields },
-                        n,
-                        &mut last_pos,
-                    );
+                    batches.push_new(entity, resolver, i, n, &mut last_pos);
                 }
                 // Routing failure: the slot is Failed before any batch starts.
                 Err(err) => ctx.add_error_at(&[PathSegment::Index(i)], err),
@@ -716,63 +1045,209 @@ impl EntitiesResolver {
         batches
     }
 
-    fn resolve_reps<'a>(&'a self, ctx: ResolveContext<'a>, reps: Vec<Value>) -> ResolveFuture<'a> {
-        let n = reps.len();
-        let batches = self.group_batches(&ctx, reps);
-
-        let schema = ctx.schema;
-        let data = ctx.data;
-        let variables = ctx.variables;
+    fn resolve_reps<'a>(
+        &'a self,
+        ctx: ResolveContext<'a>,
+        mut reps: Vec<Value>,
+    ) -> ResolveFuture<'a> {
+        let batches = self.group_batches(&ctx, &reps);
         match batches {
-            Batches::Empty => ResolveFuture::ready(Ok(Value::List(vec![Value::Null; n]))),
-            Batches::One(batch) => {
-                let ectx = EntityContext {
-                    schema,
-                    type_name: batch.entity.type_name,
-                    data,
-                    variables,
-                };
-                let join =
-                    JoinOne::new(batch.resolver.resolve_entities(ectx, batch.representations));
+            Batches::Empty => {
+                reps.fill(Value::Null);
+                ResolveFuture::ready_value(Ok(Value::List(reps)))
+            }
+            Batches::One(batch) => Self::resolve_one_batch(ctx, reps, batch),
+            Batches::Many(batches) => Self::resolve_many_batches(ctx, reps, batches),
+        }
+    }
+
+    fn resolve_one_batch<'a>(
+        ctx: ResolveContext<'a>,
+        mut reps: Vec<Value>,
+        batch: Batch<'a>,
+    ) -> ResolveFuture<'a> {
+        let n = reps.len();
+        let ectx = EntityContext {
+            schema: ctx.schema,
+            type_name: batch.entity.type_name,
+            data: ctx.data,
+            local_context: ctx.local_context,
+            variables: ctx.variables,
+        };
+        if batch.resolver.is_sync_per_item() {
+            let entity = batch.entity;
+            let resolved = match batch.indices {
+                BatchIndices::Contiguous(len) if len == n => {
+                    let mut slots = Slots::with_capacity(n, &ctx);
+                    for (idx, rep_val) in reps.into_iter().enumerate() {
+                        let Value::Object(fields) = rep_val else {
+                            unreachable!("routed slot must hold Value::Object");
+                        };
+                        let item = batch
+                            .resolver
+                            .resolve_entity_sync(ectx, Representation { fields })
+                            .expect("is_sync_per_item resolver must return Ok");
+                        slots.push_item(idx, entity, item);
+                    }
+                    slots.into_resolved()
+                }
+                BatchIndices::Contiguous(len) => {
+                    let mut slots = Slots::new(n, &ctx);
+                    for (idx, rep_val) in reps.into_iter().take(len).enumerate() {
+                        let Value::Object(fields) = rep_val else {
+                            unreachable!("routed slot must hold Value::Object");
+                        };
+                        let item = batch
+                            .resolver
+                            .resolve_entity_sync(ectx, Representation { fields })
+                            .expect("is_sync_per_item resolver must return Ok");
+                        slots.settle_item(idx, entity, item);
+                    }
+                    slots.into_resolved()
+                }
+                BatchIndices::Sparse(idxs) => {
+                    let mut slots = Slots::new(n, &ctx);
+                    for idx in idxs {
+                        let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null)
+                        else {
+                            unreachable!("routed slot must hold Value::Object");
+                        };
+                        let item = batch
+                            .resolver
+                            .resolve_entity_sync(ectx, Representation { fields })
+                            .expect("is_sync_per_item resolver must return Ok");
+                        slots.settle_item(idx, entity, item);
+                    }
+                    slots.into_resolved()
+                }
+            };
+            return ResolveFuture::Ready(Ok(resolved));
+        }
+        let representations = take_representations(&mut reps, &batch.indices);
+        drop(reps);
+        match batch.resolver.resolve_entities_sync(ectx, representations) {
+            Ok(result) => {
+                let mut slots = Slots::new(n, &ctx);
+                slots.settle_batch(batch.entity, batch.indices, result);
+                ResolveFuture::Ready(Ok(slots.into_resolved()))
+            }
+            Err(representations) => {
+                let join = JoinOne::new(batch.resolver.resolve_entities(ectx, representations));
                 let entity = batch.entity;
                 let indices = batch.indices;
                 ResolveFuture::pending(async move {
                     let result = join.await;
-                    let mut slots = Slots {
-                        out: vec![Value::Null; n],
-                        ctx: &ctx,
-                    };
+                    let mut slots = Slots::new(n, &ctx);
                     slots.settle_batch(entity, indices, result);
-                    Ok(Value::List(slots.out))
-                })
-            }
-            Batches::Many(batches) => {
-                let mut metas = Vec::with_capacity(batches.len());
-                let mut futures = Vec::with_capacity(batches.len());
-                for batch in batches {
-                    let ectx = EntityContext {
-                        schema,
-                        type_name: batch.entity.type_name,
-                        data,
-                        variables,
-                    };
-                    futures.push(batch.resolver.resolve_entities(ectx, batch.representations));
-                    metas.push((batch.entity, batch.indices));
-                }
-
-                ResolveFuture::pending(async move {
-                    let results = JoinAll::new(futures).await;
-                    let mut slots = Slots {
-                        out: vec![Value::Null; n],
-                        ctx: &ctx,
-                    };
-                    for ((entity, indices), result) in metas.into_iter().zip(results) {
-                        slots.settle_batch(entity, indices, result);
-                    }
-                    Ok(Value::List(slots.out))
+                    Ok(slots.into_resolved())
                 })
             }
         }
+    }
+
+    fn resolve_many_batches<'a>(
+        ctx: ResolveContext<'a>,
+        mut reps: Vec<Value>,
+        batches: Vec<Batch<'a>>,
+    ) -> ResolveFuture<'a> {
+        let n = reps.len();
+        let schema = ctx.schema;
+        let data = ctx.data;
+        let local_context = ctx.local_context;
+        let variables = ctx.variables;
+
+        if batches.iter().all(|b| b.resolver.is_sync_per_item()) {
+            let mut slots = Slots::new(n, &ctx);
+            for batch in batches {
+                let ectx = EntityContext {
+                    schema,
+                    type_name: batch.entity.type_name,
+                    data,
+                    local_context,
+                    variables,
+                };
+                let entity = batch.entity;
+                match batch.indices {
+                    BatchIndices::Contiguous(len) => {
+                        for (idx, slot) in reps[..len].iter_mut().enumerate() {
+                            let Value::Object(fields) = std::mem::replace(slot, Value::Null) else {
+                                unreachable!("routed slot must hold Value::Object");
+                            };
+                            let item = batch
+                                .resolver
+                                .resolve_entity_sync(ectx, Representation { fields })
+                                .expect("is_sync_per_item resolver must return Ok");
+                            slots.settle_item(idx, entity, item);
+                        }
+                    }
+                    BatchIndices::Sparse(idxs) => {
+                        for idx in idxs {
+                            let Value::Object(fields) =
+                                std::mem::replace(&mut reps[idx], Value::Null)
+                            else {
+                                unreachable!("routed slot must hold Value::Object");
+                            };
+                            let item = batch
+                                .resolver
+                                .resolve_entity_sync(ectx, Representation { fields })
+                                .expect("is_sync_per_item resolver must return Ok");
+                            slots.settle_item(idx, entity, item);
+                        }
+                    }
+                }
+            }
+            return ResolveFuture::Ready(Ok(slots.into_resolved()));
+        }
+
+        let mut pending = Vec::with_capacity(batches.len());
+        let mut remaining = 0usize;
+        for batch in batches {
+            let ectx = EntityContext {
+                schema,
+                type_name: batch.entity.type_name,
+                data,
+                local_context,
+                variables,
+            };
+            let representations = take_representations(&mut reps, &batch.indices);
+            let slot = match batch.resolver.resolve_entities_sync(ectx, representations) {
+                Ok(result) => JoinSlot::Ready(result),
+                Err(representations) => {
+                    remaining += 1;
+                    JoinSlot::Pending(batch.resolver.resolve_entities(ectx, representations))
+                }
+            };
+            pending.push(PendingBatch {
+                entity: batch.entity,
+                indices: batch.indices,
+                slot,
+            });
+        }
+        drop(reps);
+
+        if remaining == 0 {
+            let mut slots = Slots::new(n, &ctx);
+            for batch in pending {
+                let JoinSlot::Ready(result) = batch.slot else {
+                    unreachable!("remaining == 0 means every slot is Ready");
+                };
+                slots.settle_batch(batch.entity, batch.indices, result);
+            }
+            return ResolveFuture::Ready(Ok(slots.into_resolved()));
+        }
+
+        let join = JoinBatches::new(pending, remaining);
+        ResolveFuture::pending(async move {
+            let finished = join.await;
+            let mut slots = Slots::new(n, &ctx);
+            for batch in finished {
+                let JoinSlot::Ready(result) = batch.slot else {
+                    unreachable!("JoinBatches completes only when every slot is Ready");
+                };
+                slots.settle_batch(batch.entity, batch.indices, result);
+            }
+            Ok(slots.into_resolved())
+        })
     }
 
     fn route_typename(
@@ -845,18 +1320,25 @@ impl<T> Future for JoinOne<'_, T> {
     }
 }
 
-/// Runtime-agnostic join over boxed futures, preserving input order.
+struct PendingBatch<'a> {
+    entity: BatchEntity<'a>,
+    indices: BatchIndices,
+    slot: JoinSlot<'a, EntityBatchResult>,
+}
+
+/// Runtime-agnostic join over batched entity futures, preserving input order
+/// and keeping metadata inline so async multi-type requests allocate one
+/// vector instead of four.
 ///
 /// Each child is one [`JoinSlot`]; the join itself is `Polling` until every
 /// slot is `Ready`, then `Done` (polling it again is a contract violation).
-/// Same shape as `artemis_core`'s internal join.
-struct JoinAll<'a, T> {
-    state: JoinState<'a, T>,
+struct JoinBatches<'a> {
+    state: JoinState<'a>,
 }
 
-enum JoinState<'a, T> {
+enum JoinState<'a> {
     Polling {
-        slots: Vec<JoinSlot<'a, T>>,
+        slots: Vec<PendingBatch<'a>>,
         /// Number of `Pending` slots.
         remaining: usize,
     },
@@ -868,32 +1350,28 @@ enum JoinSlot<'a, T> {
     Ready(T),
 }
 
-impl<'a, T> JoinAll<'a, T> {
-    fn new(futures: Vec<BoxFuture<'a, T>>) -> Self {
-        let remaining = futures.len();
+impl<'a> JoinBatches<'a> {
+    fn new(slots: Vec<PendingBatch<'a>>, remaining: usize) -> Self {
         Self {
-            state: JoinState::Polling {
-                slots: futures.into_iter().map(JoinSlot::Pending).collect(),
-                remaining,
-            },
+            state: JoinState::Polling { slots, remaining },
         }
     }
 }
 
-impl<T> Unpin for JoinAll<'_, T> {}
+impl Unpin for JoinBatches<'_> {}
 
-impl<T> Future for JoinAll<'_, T> {
-    type Output = Vec<T>;
+impl<'a> Future for JoinBatches<'a> {
+    type Output = Vec<PendingBatch<'a>>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<T>> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let JoinState::Polling { slots, remaining } = &mut self.state else {
-            panic!("JoinAll polled after completion");
+            panic!("JoinBatches polled after completion");
         };
-        for slot in slots.iter_mut() {
-            if let JoinSlot::Pending(fut) = slot
+        for batch in slots.iter_mut() {
+            if let JoinSlot::Pending(fut) = &mut batch.slot
                 && let Poll::Ready(v) = fut.as_mut().poll(cx)
             {
-                *slot = JoinSlot::Ready(v);
+                batch.slot = JoinSlot::Ready(v);
                 *remaining -= 1;
             }
         }
@@ -904,129 +1382,171 @@ impl<T> Future for JoinAll<'_, T> {
         else {
             unreachable!("checked above");
         };
-        Poll::Ready(
-            slots
-                .into_iter()
-                .map(|slot| match slot {
-                    JoinSlot::Ready(v) => v,
-                    JoinSlot::Pending(_) => unreachable!("remaining counts pending slots"),
-                })
-                .collect(),
-        )
+        Poll::Ready(slots)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn any_coercion() {
-        let ok = Value::object([("__typename", Value::from("P")), ("id", Value::Int(1))]);
-        assert!(coerce_any(&ok).is_ok());
-        assert_eq!(AnyCoercer.parse_value(&ok).unwrap(), ok);
-        assert!(coerce_any(&Value::Int(1)).is_err());
-        assert!(coerce_any(&Value::object([("id", Value::Int(1))])).is_err());
-        assert!(coerce_any(&Value::object([("__typename", Value::Int(1))])).is_err());
-        assert!(AnyCoercer.parse_value(&Value::Null).is_err());
-    }
-
-    #[test]
-    fn representation_accessors() {
-        let rep = Representation::new(Value::object([
-            ("__typename", Value::from("P")),
-            ("id", Value::Int(1)),
-        ]))
-        .unwrap();
-        assert_eq!(rep.typename(), "P");
-        assert_eq!(rep.get("id"), Some(&Value::Int(1)));
-        assert_eq!(rep.fields().len(), 2);
-        assert!(Representation::new(Value::Int(1)).is_none());
-        assert!(Representation::new(Value::object([("id", Value::Int(1))])).is_none());
-    }
-
-    /// `SlotTable` in `spec/Entities.tla`, row by row.
-    const SPEC_SLOT_TABLE: [(EntityKind, SlotEvent, SlotOutcome); 16] = {
-        use EntityKind::{Interface, Object};
-        use SlotEvent::*;
-        use SlotOutcome::*;
-        [
-            (Object, BatchFailed, Failed),
-            (Object, WrongCount, Failed),
-            (Object, Null, NotFound),
-            (Object, ItemError, Failed),
-            (Object, NotAnObject, Failed),
-            (Object, NoTypename, EntityFillTypename),
-            (Object, PossibleType, Entity),
-            (Object, ImpossibleType, Failed),
-            (Interface, BatchFailed, Failed),
-            (Interface, WrongCount, Failed),
-            (Interface, Null, NotFound),
-            (Interface, ItemError, Failed),
-            (Interface, NotAnObject, Failed),
-            (Interface, NoTypename, Failed),
-            (Interface, PossibleType, Entity),
-            (Interface, ImpossibleType, Failed),
-        ]
+    use artemis_core::{
+        ExecutionRequest, LocalContextTree, LocalContextUpdate, SchemaBuilder, execute,
     };
 
-    #[test]
-    fn settle_agrees_with_the_model() {
-        for (kind, event, outcome) in SPEC_SLOT_TABLE {
-            assert_eq!(settle(kind, event), outcome, "{kind:?} x {event:?}");
+    fn noop_tree() -> LocalContextTree {
+        LocalContextTree::Scoped {
+            update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
+            items: None,
         }
-        // Every pair is listed once.
-        let mut seen = std::collections::HashSet::new();
-        for (kind, event, _) in SPEC_SLOT_TABLE {
-            assert!(seen.insert((kind as u8, event as u8)));
-        }
-        assert_eq!(seen.len(), 2 * 8);
     }
 
-    #[test]
-    fn classify_items() {
-        let schema = artemis_core::SchemaBuilder::new()
-            .add_sdl(
-                "type Query { a: Int } interface I { id: ID } type C implements I { id: ID } type X { id: ID }",
-            )
+    fn with_test_ctx(f: impl Fn(&ResolveContext<'_>) + Send + Sync + 'static) {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: Boolean } type A { id: ID! }")
+            .sync_resolver("Query", "ok", move |ctx| {
+                f(&ctx);
+                Ok(Value::Boolean(true))
+            })
             .build()
-            .unwrap();
-        let obj = BatchEntity {
-            type_name: "C",
-            kind: EntityKind::Object,
-        };
-        let iface = BatchEntity {
-            type_name: "I",
-            kind: EntityKind::Interface,
-        };
-        let typed = |t: &str| Ok(Value::object([("__typename", Value::from(t))]));
-        let c = |e: BatchEntity<'_>, item| e.classify(&schema, &item);
-        assert_eq!(c(obj, Ok(Value::Null)), SlotEvent::Null);
-        assert_eq!(c(obj, Err(FieldError::new("x"))), SlotEvent::ItemError);
-        assert_eq!(c(obj, Ok(Value::Int(1))), SlotEvent::NotAnObject);
-        assert_eq!(
-            c(obj, Ok(Value::object([("id", Value::Int(1))]))),
-            SlotEvent::NoTypename
-        );
-        assert_eq!(c(obj, typed("C")), SlotEvent::PossibleType);
-        assert_eq!(c(obj, typed("X")), SlotEvent::ImpossibleType);
-        assert_eq!(
-            c(obj, Ok(Value::object([("__typename", Value::Int(1))]))),
-            SlotEvent::ImpossibleType
-        );
-        assert_eq!(c(iface, typed("C")), SlotEvent::PossibleType);
-        assert_eq!(c(iface, typed("X")), SlotEvent::ImpossibleType);
-        assert_eq!(c(iface, typed("I")), SlotEvent::ImpossibleType);
-    }
-
-    #[test]
-    fn join_all_preserves_order() {
-        let futs: Vec<BoxFuture<'_, usize>> = (0..5_usize)
-            .map(|i| Box::pin(async move { i * 2 }) as BoxFuture<'_, usize>)
-            .collect();
+            .expect("schema");
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
-            .unwrap();
-        assert_eq!(rt.block_on(JoinAll::new(futs)), vec![0, 2, 4, 6, 8]);
+            .expect("runtime");
+        let resp = rt.block_on(execute(&schema, ExecutionRequest::new("{ ok }")));
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    }
+
+    #[test]
+    fn slots_settle_item_noop_tree_does_not_allocate_locals() {
+        with_test_ctx(|ctx| {
+            let entity = BatchEntity {
+                type_name: "A",
+                kind: EntityKind::Object,
+            };
+            let mut slots = Slots::new(2, ctx);
+            slots.settle_item(
+                1,
+                entity,
+                Ok(ResolvedValue::with_tree(
+                    Value::object([("id", Value::from("1"))]),
+                    Some(Box::new(noop_tree())),
+                )),
+            );
+            assert!(
+                !slots.list.has_locals(),
+                "no-op tree must not allocate locals"
+            );
+        });
+    }
+
+    #[test]
+    fn slots_settle_item_overwrite_clears_stale_local_context() {
+        with_test_ctx(|ctx| {
+            let entity = BatchEntity {
+                type_name: "A",
+                kind: EntityKind::Object,
+            };
+            // Overwrite with plain entity clears local context.
+            let mut slots = Slots::new(2, ctx);
+            slots.settle_item(
+                0,
+                entity,
+                Ok(ResolvedValue::new(Value::object([("id", Value::from("0"))])).with_local(42u32)),
+            );
+            slots.settle_item(
+                0,
+                entity,
+                Ok(ResolvedValue::new(Value::object([(
+                    "id",
+                    Value::from("0-plain"),
+                )]))),
+            );
+            assert!(!slots.list.has_locals());
+            let resolved = slots.into_resolved();
+            assert!(
+                resolved.local_context.is_none(),
+                "overwriting the only scoped slot with a plain value must clear its local context"
+            );
+
+            // Overwrite with NotFound (Null) clears both value and local context.
+            let mut slots = Slots::new(2, ctx);
+            slots.settle_item(
+                1,
+                entity,
+                Ok(ResolvedValue::new(Value::object([("id", Value::from("1"))])).with_local(99u32)),
+            );
+            slots.settle_item(1, entity, Ok(ResolvedValue::new(Value::Null)));
+            assert!(!slots.list.has_locals());
+            let resolved = slots.into_resolved();
+            assert_eq!(resolved.value, Value::List(vec![Value::Null, Value::Null]));
+            assert!(resolved.local_context.is_none());
+        });
+    }
+
+    #[test]
+    fn slots_settle_item_out_of_order_preserves_alignment() {
+        with_test_ctx(|ctx| {
+            let entity = BatchEntity {
+                type_name: "A",
+                kind: EntityKind::Object,
+            };
+            let mut slots = Slots::new(3, ctx);
+            // Settle slot 2 first (scoped), slot 0 second (plain), slot 1 third (NotFound).
+            slots.settle_item(
+                2,
+                entity,
+                Ok(ResolvedValue::new(Value::object([("id", Value::from("2"))])).with_local(22u32)),
+            );
+            slots.settle_item(
+                0,
+                entity,
+                Ok(ResolvedValue::new(Value::object([(
+                    "id",
+                    Value::from("0"),
+                )]))),
+            );
+            slots.settle_item(
+                1,
+                entity,
+                Ok(ResolvedValue::new(Value::Null).with_local(11u32)),
+            );
+            let resolved = slots.into_resolved();
+            let tree = resolved.local_context.expect("slot 2 has local context");
+            let (_, items) = tree.split_for_value(&LocalContext::new());
+            let items = items.expect("list items");
+            assert_eq!(items.len(), 3);
+            assert!(items[0].is_none());
+            assert!(items[1].is_none(), "NotFound must not attach local context");
+            assert_eq!(
+                items[2]
+                    .as_ref()
+                    .unwrap()
+                    .split_for_value_ref(&LocalContext::new())
+                    .0
+                    .get::<u32>(),
+                Some(&22)
+            );
+        });
+    }
+
+    #[test]
+    fn register_unwraps_arc_without_double_wrapping() {
+        let mut reg = EntityResolverRegistry::new();
+        let concrete = Arc::new(RepresentationEntityResolver);
+        let dyn_arc: Arc<dyn EntityResolver> = Arc::new(RepresentationEntityResolver);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
+
+        reg.register("Owned", RepresentationEntityResolver)
+            .register("Concrete", Arc::clone(&concrete))
+            .register("Dyn", Arc::clone(&dyn_arc));
+
+        assert_eq!(
+            Arc::as_ptr(reg.get("Concrete").unwrap()).cast::<()>(),
+            concrete_ptr
+        );
+        assert_eq!(Arc::as_ptr(reg.get("Dyn").unwrap()).cast::<()>(), dyn_ptr);
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
     }
 }

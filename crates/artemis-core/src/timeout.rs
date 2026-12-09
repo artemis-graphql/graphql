@@ -97,6 +97,47 @@ pub fn is_timeout_response(response: &ExecutionResponse) -> bool {
 pub trait Timer: Send + Sync {
     /// Return a future that resolves after `duration` has elapsed.
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn Timer>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+impl<T: Timer> Timer for Arc<T> {
+    #[inline]
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        (**self).sleep(duration)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn Timer>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
+}
+
+impl Timer for Arc<dyn Timer> {
+    #[inline]
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        (**self).sleep(duration)
+    }
+
+    #[inline]
+    fn into_shared(self) -> Arc<dyn Timer>
+    where
+        Self: Sized + 'static,
+    {
+        self
+    }
 }
 
 /// Create a sleep future using `timer` if provided, or the built-in lazy `std`

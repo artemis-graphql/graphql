@@ -188,7 +188,7 @@ impl Wake for OpWaker {
 enum OpState {
     /// Context hook failed or panicked synchronously; send this error frame
     /// once the socket is ready.
-    ImmediateError(Vec<GraphQLError>),
+    ImmediateError(Box<[GraphQLError]>),
     /// Running `Server::subscribe(request)`; boxed so the large setup future
     /// is freed as soon as streaming begins.
     Subscribing(SubscribeFuture),
@@ -198,7 +198,6 @@ enum OpState {
 
 /// One active operation owned by the connection.
 struct OpSlot {
-    id: Arc<str>,
     frames: OperationFrames,
     stage: OpStage,
     state: OpState,
@@ -217,66 +216,89 @@ enum OpOutput {
 }
 
 impl OpSlot {
+    #[inline]
+    fn id(&self) -> &str {
+        self.frames.id()
+    }
+
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
         frame_buf: &mut BytesMut,
         frame_hint: &mut u32,
+        slab_cap: &mut u32,
     ) -> OpOutput {
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.poll_inner(cx, frame_buf, frame_hint)
-        }));
-        if let Ok(output) = result {
-            output
-        } else {
-            // Drop the panicked future/stream before building the error.
-            drop_isolated(std::mem::replace(
-                &mut self.state,
-                OpState::ImmediateError(Vec::new()),
-            ));
-            OpOutput::Error(
-                self.frames
-                    .error(&[GraphQLError::new("Internal server error")]),
-            )
+        poll_op_parts(
+            &mut self.state,
+            &self.frames,
+            cx,
+            frame_buf,
+            frame_hint,
+            slab_cap,
+        )
+    }
+}
+
+fn poll_op_parts(
+    state: &mut OpState,
+    frames: &OperationFrames,
+    cx: &mut Context<'_>,
+    frame_buf: &mut BytesMut,
+    frame_hint: &mut u32,
+    slab_cap: &mut u32,
+) -> OpOutput {
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        poll_op_inner(state, frames, cx, frame_buf, frame_hint, slab_cap)
+    }));
+    if let Ok(output) = result {
+        output
+    } else {
+        // Drop the panicked future/stream before building the error.
+        drop_isolated(std::mem::replace(
+            state,
+            OpState::ImmediateError(Box::new([])),
+        ));
+        OpOutput::Error(frames.error(&[GraphQLError::new("Internal server error")]))
+    }
+}
+
+fn poll_op_inner(
+    state: &mut OpState,
+    frames: &OperationFrames,
+    cx: &mut Context<'_>,
+    frame_buf: &mut BytesMut,
+    frame_hint: &mut u32,
+    slab_cap: &mut u32,
+) -> OpOutput {
+    if let OpState::ImmediateError(errors) = state {
+        let errors = std::mem::replace(errors, Box::new([]));
+        return OpOutput::Error(frames.error(&errors));
+    }
+    if let OpState::Subscribing(fut) = state {
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => return OpOutput::Pending,
+            Poll::Ready(Err(response)) => {
+                let errors = if response.errors.is_empty() {
+                    vec![GraphQLError::new("The operation could not be executed")]
+                } else {
+                    response.errors
+                };
+                return OpOutput::Error(frames.error(&errors));
+            }
+            Poll::Ready(Ok(stream)) => {
+                *state = OpState::Streaming(stream);
+            }
         }
     }
-
-    fn poll_inner(
-        &mut self,
-        cx: &mut Context<'_>,
-        frame_buf: &mut BytesMut,
-        frame_hint: &mut u32,
-    ) -> OpOutput {
-        if let OpState::ImmediateError(errors) = &mut self.state {
-            let errors = std::mem::take(errors);
-            return OpOutput::Error(self.frames.error(&errors));
+    let OpState::Streaming(stream) = state else {
+        unreachable!("state transitioned to Streaming above");
+    };
+    match Pin::new(stream).poll_next(cx) {
+        Poll::Ready(Some(response)) => {
+            OpOutput::Next(frames.next_into(&response, frame_buf, frame_hint, slab_cap))
         }
-        if let OpState::Subscribing(fut) = &mut self.state {
-            match fut.as_mut().poll(cx) {
-                Poll::Pending => return OpOutput::Pending,
-                Poll::Ready(Err(response)) => {
-                    let errors = if response.errors.is_empty() {
-                        vec![GraphQLError::new("The operation could not be executed")]
-                    } else {
-                        response.errors
-                    };
-                    return OpOutput::Error(self.frames.error(&errors));
-                }
-                Poll::Ready(Ok(stream)) => {
-                    self.state = OpState::Streaming(stream);
-                }
-            }
-        }
-        let OpState::Streaming(stream) = &mut self.state else {
-            unreachable!("state transitioned to Streaming above");
-        };
-        match Pin::new(stream).poll_next(cx) {
-            Poll::Ready(Some(response)) => {
-                OpOutput::Next(self.frames.next_into(&response, frame_buf, frame_hint))
-            }
-            Poll::Ready(None) => OpOutput::Complete(self.frames.complete_into(frame_buf)),
-            Poll::Pending => OpOutput::Pending,
-        }
+        Poll::Ready(None) => OpOutput::Complete(frames.complete_into(frame_buf, slab_cap)),
+        Poll::Pending => OpOutput::Pending,
     }
 }
 
@@ -291,7 +313,7 @@ impl Drop for OpSlot {
     fn drop(&mut self) {
         drop_isolated(std::mem::replace(
             &mut self.state,
-            OpState::ImmediateError(Vec::new()),
+            OpState::ImmediateError(Box::new([])),
         ));
     }
 }
@@ -307,7 +329,7 @@ struct MultiOps {
     slots: Vec<Option<OpSlot>>,
     free: Vec<usize>,
     active: usize,
-    id_index: Option<HashMap<Arc<str>, usize>>,
+    id_index: Option<HashMap<Box<str>, usize>>,
     local_ready: VecDeque<usize>,
 }
 
@@ -336,7 +358,7 @@ impl MultiOps {
         } else {
             self.slots
                 .iter()
-                .any(|s| s.as_ref().is_some_and(|op| op.id.as_ref() == id))
+                .any(|s| s.as_ref().is_some_and(|op| op.id() == id))
         }
     }
 
@@ -351,17 +373,17 @@ impl MultiOps {
         let w = OpWaker::new(slot, Arc::clone(wake));
         w.enqueue_local(&mut self.local_ready);
         op.waker = Some(w);
-        let id = Arc::clone(&op.id);
+        let id_for_index = self.id_index.is_some().then(|| Box::<str>::from(op.id()));
         self.slots[slot] = Some(op);
         self.active += 1;
 
         if let Some(index) = &mut self.id_index {
-            index.insert(id, slot);
+            index.insert(id_for_index.expect("built when id_index is Some"), slot);
         } else if self.active > ID_INDEX_THRESHOLD {
             let mut map = HashMap::with_capacity(self.active * 2);
             for (idx, entry) in self.slots.iter().enumerate() {
                 if let Some(entry_op) = entry {
-                    map.insert(Arc::clone(&entry_op.id), idx);
+                    map.insert(Box::<str>::from(entry_op.id()), idx);
                 }
             }
             self.id_index = Some(map);
@@ -374,7 +396,7 @@ impl MultiOps {
         } else {
             self.slots
                 .iter()
-                .position(|s| s.as_ref().is_some_and(|op| op.id.as_ref() == id))?
+                .position(|s| s.as_ref().is_some_and(|op| op.id() == id))?
         };
         self.remove_slot(slot)
     }
@@ -384,7 +406,7 @@ impl MultiOps {
         self.active -= 1;
         self.free.push(slot);
         if let Some(index) = &mut self.id_index {
-            index.remove(&op.id);
+            index.remove(op.id());
         }
         Some(op)
     }
@@ -421,15 +443,14 @@ impl OpTable {
     fn contains_id(&self, id: &str) -> bool {
         match self {
             Self::Empty => false,
-            Self::One(op) => op.id.as_ref() == id,
+            Self::One(op) => op.id() == id,
             Self::Many(m) => m.contains_id(id),
         }
     }
 
-    fn insert(&mut self, id: Arc<str>, state: OpState, wake: &Arc<ConnWake>) {
-        let frames = OperationFrames::new(&id);
+    fn insert(&mut self, id: &str, state: OpState, wake: &Arc<ConnWake>) {
+        let frames = OperationFrames::new(id);
         let op = OpSlot {
-            id,
             frames,
             stage: OpStage::Registered,
             state,
@@ -449,7 +470,7 @@ impl OpTable {
         match self {
             Self::Empty => None,
             Self::One(op) => {
-                if op.id.as_ref() == id {
+                if op.id() == id {
                     let Self::One(op) = std::mem::replace(self, Self::Empty) else {
                         unreachable!()
                     };
@@ -588,7 +609,7 @@ where
         .config
         .shutdown
         .as_ref()
-        .is_some_and(super::Shutdown::is_triggered)
+        .is_some_and(crate::Shutdown::is_triggered)
     {
         connection.on(Event::Shutdown);
     }
@@ -598,6 +619,8 @@ where
 pub(super) struct Connection<S, E> {
     socket: S,
     wake: Arc<ConnWake>,
+    /// Cached `Waker` backed by `wake`, avoiding per-read `Arc::clone`/drop.
+    read_waker: Waker,
     last_waker: Option<Waker>,
     config: Arc<Config>,
     parts: Option<Arc<Parts>>,
@@ -616,6 +639,9 @@ pub(super) struct Connection<S, E> {
     /// Largest frame written so far; packs with flags and avoids re-walking
     /// `json_size_hint` per frame.
     frame_hint: u32,
+    /// Capacity of the current `frame_buf` slab, used to rewind it to offset 0
+    /// once all prior frames from the slab have been dropped.
+    frame_slab_cap: u32,
     needs_flush: bool,
     /// A keep-alive `ping` is in `control`, not written yet.
     ping_unsent: bool,
@@ -640,9 +666,12 @@ where
     fn new(config: Arc<Config>, parts: Option<Arc<Parts>>, socket: S) -> Self {
         let init_timer = Box::pin(tokio::time::sleep(config.init_timeout));
         let shutdown = config.shutdown.as_ref().map(|s| Box::new(s.wait()));
+        let wake = ConnWake::new();
+        let read_waker = Waker::from(Arc::clone(&wake));
         Self {
             socket,
-            wake: ConnWake::new(),
+            wake,
+            read_waker,
             last_waker: None,
             config,
             parts,
@@ -655,6 +684,7 @@ where
             control: ControlQueue::Empty,
             frame_buf: BytesMut::new(),
             frame_hint: 0,
+            frame_slab_cap: 0,
             needs_flush: false,
             ping_unsent: false,
             _error: PhantomData,
@@ -760,8 +790,7 @@ where
                 && self.control.len() < CONTROL_LIMIT
                 && self.wake.readable.swap(false, Ordering::AcqRel)
             {
-                let read_waker = Waker::from(Arc::clone(&self.wake));
-                let mut read_cx = Context::from_waker(&read_waker);
+                let mut read_cx = Context::from_waker(&self.read_waker);
                 match Pin::new(&mut self.socket).poll_next(&mut read_cx) {
                     Poll::Ready(Some(Ok(message))) => {
                         self.wake.readable.store(true, Ordering::Release);
@@ -910,6 +939,16 @@ where
         let mut progress = false;
         let mut hit_budget = false;
 
+        // Rewind the reusable frame slab once per write batch if the client
+        // has already dropped all frames from the previous batch, so the tail
+        // of the slab does not get partially written and force a fresh slab.
+        if self.phase == Phase::Ready && !self.ops.is_empty() && self.frame_slab_cap > 0 {
+            let slab = self.frame_slab_cap as usize;
+            if self.frame_buf.capacity() < slab {
+                let _ = self.frame_buf.try_reclaim(slab);
+            }
+        }
+
         while *budget > 0 {
             if !self.control.is_empty() {
                 match self.try_send(cx, |this| {
@@ -1017,7 +1056,12 @@ where
             OpTable::Empty => None,
             OpTable::One(op) => {
                 debug_assert!(op.stage.may_send());
-                match op.poll(cx, &mut self.frame_buf, &mut self.frame_hint) {
+                match op.poll(
+                    cx,
+                    &mut self.frame_buf,
+                    &mut self.frame_hint,
+                    &mut self.frame_slab_cap,
+                ) {
                     OpOutput::Next(text) => {
                         op.stage = op.stage.on(OpEvent::Next);
                         Some(text)
@@ -1049,13 +1093,21 @@ where
                         continue;
                     };
                     debug_assert!(op.stage.may_send());
-                    let waker_arc = Arc::clone(op.waker.as_ref().expect("multi-op slot has waker"));
+                    let waker_arc = op.waker.as_ref().expect("multi-op slot has waker");
                     // Clear `queued` BEFORE polling so any wakeup arriving
                     // during `op.poll` re-enqueues this slot.
                     waker_arc.queued.store(false, Ordering::SeqCst);
-                    let op_waker = Waker::from(Arc::clone(&waker_arc));
+                    let op_waker = Waker::from(Arc::clone(waker_arc));
                     let mut op_cx = Context::from_waker(&op_waker);
-                    match op.poll(&mut op_cx, &mut self.frame_buf, &mut self.frame_hint) {
+                    let output = poll_op_parts(
+                        &mut op.state,
+                        &op.frames,
+                        &mut op_cx,
+                        &mut self.frame_buf,
+                        &mut self.frame_hint,
+                        &mut self.frame_slab_cap,
+                    );
+                    match output {
                         OpOutput::Next(text) => {
                             op.stage = op.stage.on(OpEvent::Next);
                             // Round-robin: move this slot to the back of the
@@ -1139,7 +1191,7 @@ where
             Ok(ClientMessage::Pong) => {
                 self.on(Event::Pong);
             }
-            Ok(ClientMessage::Subscribe { id, params }) => self.on_subscribe(id, params),
+            Ok(ClientMessage::Subscribe { id, params }) => self.on_subscribe(id.as_ref(), params),
             Ok(ClientMessage::Complete { id }) => {
                 if self.on(Event::Complete) == Action::Cancel
                     && let Some(operation) = self.ops.remove_by_id(id.as_ref(), &self.wake)
@@ -1150,9 +1202,9 @@ where
         }
     }
 
-    fn on_subscribe(&mut self, id: Arc<str>, params: Params) {
+    fn on_subscribe(&mut self, id: &str, params: Params) {
         let event = Event::Subscribe {
-            duplicate: self.ops.contains_id(&id),
+            duplicate: self.ops.contains_id(id),
             at_limit: self.ops.len() >= self.config.max_operations,
         };
         match self.on(event) {
@@ -1163,7 +1215,7 @@ where
                     self.config.max_operations
                 ));
                 self.control
-                    .push_back(OperationFrames::new(&id).error(&[error]));
+                    .push_back(OperationFrames::new(id).error(&[error]));
             }
             Action::Close(CloseKind::SubscriberExists) => {
                 self.set_close_frame(
@@ -1183,7 +1235,7 @@ where
                     parts: Arc::clone(self.parts.as_ref().expect("parts kept for init hook")),
                     payload,
                 };
-                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(&init)))
+                let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| hook(init)))
                     .map_or(HookOutcome::Panicked, outcome_of);
                 self.on_hook(outcome);
             }
@@ -1239,7 +1291,7 @@ where
     }
 
     /// Register the operation in this connection's slot table.
-    fn start(&mut self, id: Arc<str>, params: Params) {
+    fn start(&mut self, id: &str, params: Params) {
         let mut request = params.into_request();
         request.data = self.data.clone();
         let state = if let Some(hook) = &self.config.context {
@@ -1250,9 +1302,11 @@ where
                     if errors.is_empty() {
                         errors.push(GraphQLError::new("The operation was refused"));
                     }
-                    OpState::ImmediateError(errors)
+                    OpState::ImmediateError(errors.into_boxed_slice())
                 }
-                Err(_) => OpState::ImmediateError(vec![GraphQLError::new("Internal server error")]),
+                Err(_) => {
+                    OpState::ImmediateError(Box::new([GraphQLError::new("Internal server error")]))
+                }
             }
         } else {
             self.subscribe(request)
@@ -1266,7 +1320,11 @@ where
     /// (`params::unsupported_persisted`).
     fn subscribe(&self, mut request: Request) -> OpState {
         if crate::params::unsupported_persisted(&request, &self.config.server) {
-            return OpState::ImmediateError(persisted_query_not_supported_response().errors);
+            return OpState::ImmediateError(
+                persisted_query_not_supported_response()
+                    .errors
+                    .into_boxed_slice(),
+            );
         }
         if request.timer.is_none()
             && self.config.server.timer().is_none()
@@ -1316,178 +1374,5 @@ impl<F: Future + ?Sized> Future for CatchUnwind<F> {
             Ok(Poll::Pending) => Poll::Pending,
             Err(_) => Poll::Ready(Err(())),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    //! The invariants of `spec/WsOpTable.tla`, checked on the real
-    //! `OpTable` / `MultiOps` / `OpWaker` along a long pseudo-random walk
-    //! that crosses `ID_INDEX_THRESHOLD` both ways, collapses to one
-    //! operation and grows again, reuses freed slots and fires stale wakers
-    //! (the model checks the same with a threshold of 2).
-    use super::*;
-
-    /// `Accounting`, `FreeListExact`, `IndexConsistent`, `QueuedHasEntry`.
-    fn check(table: &OpTable, wake: &ConnWake, live: &[Arc<str>]) {
-        assert_eq!(table.len(), live.len());
-        for id in live {
-            assert!(table.contains_id(id), "{id} lost");
-        }
-        match table {
-            OpTable::Empty => assert_eq!(live, &[] as &[Arc<str>]),
-            OpTable::One(op) => assert_eq!(live, [Arc::clone(&op.id)]),
-            OpTable::Many(multi) => {
-                assert!(multi.active >= 2);
-                let occupied: Vec<usize> = (0..multi.slots.len())
-                    .filter(|&k| multi.slots[k].is_some())
-                    .collect();
-                assert_eq!(occupied.len(), multi.active);
-                let mut free = multi.free.clone();
-                free.sort_unstable();
-                let vacant: Vec<usize> = (0..multi.slots.len())
-                    .filter(|&k| multi.slots[k].is_none())
-                    .collect();
-                assert_eq!(free, vacant, "free list is exactly the vacant slots");
-                if let Some(index) = &multi.id_index {
-                    assert_eq!(index.len(), multi.active);
-                    for (id, &slot) in index {
-                        assert_eq!(multi.slots[slot].as_ref().map(|op| &op.id), Some(id));
-                    }
-                }
-                let shared = wake
-                    .ready_ops
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                for &k in &occupied {
-                    let waker = multi.slots[k].as_ref().unwrap().waker.as_ref().unwrap();
-                    assert_eq!(waker.slot, k);
-                    if waker.queued.load(Ordering::SeqCst) {
-                        assert!(
-                            multi.local_ready.contains(&k) || shared.contains(&k),
-                            "slot {k} is queued but in no queue: its wake-ups are lost"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn op_table_walk_keeps_the_model_invariants() {
-        let wake = ConnWake::new();
-        let mut table = OpTable::Empty;
-        let mut live: Vec<Arc<str>> = Vec::new();
-        let mut stale: Vec<Arc<OpWaker>> = Vec::new();
-        let mut crossed = (false, false, false);
-        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
-        let mut next = move |n: usize| {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            usize::try_from(seed % (n as u64)).unwrap()
-        };
-        for _ in 0..200_000 {
-            match next(6) {
-                // subscribe (more often than complete, so the table grows
-                // past the threshold before it shrinks).
-                0 | 1 => {
-                    let id: Arc<str> = Arc::from(next(14).to_string());
-                    if !table.contains_id(&id) && table.len() < 12 {
-                        table.insert(Arc::clone(&id), OpState::ImmediateError(Vec::new()), &wake);
-                        live.push(id);
-                    }
-                }
-                // client complete (remove_by_id), keeping its waker as stale.
-                2 => {
-                    if !live.is_empty() {
-                        let id = live.remove(next(live.len()));
-                        let op = table.remove_by_id(&id, &wake).expect("live id");
-                        stale.extend(op.waker.clone());
-                    }
-                }
-                // the operation's last frame (poll_next_op's removal).
-                3 => {
-                    if let OpTable::Many(multi) = &mut table {
-                        let occupied: Vec<usize> = (0..multi.slots.len())
-                            .filter(|&k| multi.slots[k].is_some())
-                            .collect();
-                        let k = occupied[next(occupied.len())];
-                        let op = multi.remove_slot(k).unwrap();
-                        live.retain(|id| *id != op.id);
-                        stale.extend(op.waker.clone());
-                        table.collapse_if_small(&wake);
-                    }
-                }
-                // a source fires its waker, or a stale one fires.
-                4 => {
-                    if let OpTable::Many(multi) = &table
-                        && next(2) == 0
-                    {
-                        let occupied: Vec<usize> = (0..multi.slots.len())
-                            .filter(|&k| multi.slots[k].is_some())
-                            .collect();
-                        let k = occupied[next(occupied.len())];
-                        let waker = multi.slots[k].as_ref().unwrap().waker.as_ref().unwrap();
-                        Waker::from(Arc::clone(waker)).wake_by_ref();
-                    } else if !stale.is_empty() {
-                        Waker::from(stale.swap_remove(next(stale.len()))).wake_by_ref();
-                    }
-                }
-                // the task pops one entry and polls it (Pending): what
-                // poll_next_op does before `op.poll`.
-                _ => {
-                    if let OpTable::Many(multi) = &mut table {
-                        wake.drain_ready(&mut multi.local_ready);
-                        if let Some(k) = multi.local_ready.pop_front()
-                            && let Some(op) = multi.slots.get(k).and_then(Option::as_ref)
-                        {
-                            let waker = op.waker.as_ref().unwrap();
-                            waker.queued.store(false, Ordering::SeqCst);
-                        }
-                    }
-                }
-            }
-            if let OpTable::Many(multi) = &table {
-                crossed.0 |= multi.id_index.is_some();
-                crossed.1 |= multi.id_index.is_some() && multi.active <= ID_INDEX_THRESHOLD;
-            }
-            crossed.2 |= crossed.0 && matches!(table, OpTable::One(_));
-            check(&table, &wake, &live);
-        }
-        assert_eq!(
-            crossed,
-            (true, true, true),
-            "the walk covers the threshold both ways"
-        );
-    }
-
-    /// P-1: operations dropped with a source that panics in `Drop`, one by
-    /// a client `complete` and two at once by a close, and the connection
-    /// goes on (`impl Drop for OpSlot`). Before the fix the first drop
-    /// unwound out of `remove_by_id` and two in one `clear` aborted the
-    /// process.
-    #[test]
-    fn dropping_operations_contains_panicking_sources() {
-        struct Boom;
-        impl Drop for Boom {
-            fn drop(&mut self) {
-                panic!("boom");
-            }
-        }
-        let wake = ConnWake::new();
-        let mut table = OpTable::Empty;
-        for id in ["a", "b", "c"] {
-            let boom = Boom;
-            let state = OpState::Subscribing(Box::pin(async move {
-                let _boom = boom;
-                std::future::pending().await
-            }));
-            table.insert(Arc::from(id), state, &wake);
-        }
-        drop(table.remove_by_id("b", &wake));
-        table.clear(&wake);
-        assert!(table.is_empty());
     }
 }

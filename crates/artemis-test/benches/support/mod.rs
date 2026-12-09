@@ -39,7 +39,7 @@ pub fn server() -> Server {
              type Subscription { count(to: Int!): Int! }",
         )
         .incremental_delivery(true)
-        .list_stream("Query", "products", |ctx| {
+        .query("products", |ctx| {
             let n: i64 = ctx.arg("n")?;
             Ok(stream::iter((0..n).map(|i| {
                 Value::object([
@@ -67,7 +67,7 @@ pub fn federation_server() -> Server {
         .query("product", |_| Ok(Value::Null))
         .query("deprecatedProduct", |_| Ok(Value::Null))
         .resolver("User", "averageProductsCreatedPerYear", |ctx| {
-            let obj = ctx.parent().as_object();
+            let obj = ctx.parent_value().as_object();
             let total = obj
                 .and_then(|o| o.get("totalProductsCreated"))
                 .and_then(Value::as_i64);
@@ -79,7 +79,7 @@ pub fn federation_server() -> Server {
                 _ => Value::Null,
             })
         })
-        .entity_fn("Product", |_ctx, rep| {
+        .entity("Product", |_ctx, rep| {
             let mut fields = rep.into_fields();
             if !fields.contains_key("id") {
                 let id = fields
@@ -90,10 +90,10 @@ pub fn federation_server() -> Server {
             }
             Ok(Value::Object(fields))
         })
-        .entity_fn("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
-        .entity_fn("User", |_ctx, rep| Ok(rep.into_value()))
-        .entity_fn("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
-        .entity_fn("Inventory", |_ctx, rep| Ok(rep.into_value()))
+        .entity("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
+        .entity("User", |_ctx, rep| Ok(rep.into_value()))
+        .entity("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
+        .entity("Inventory", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .expect("valid federation server")
 }

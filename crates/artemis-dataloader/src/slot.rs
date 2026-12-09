@@ -321,7 +321,7 @@ pub struct LoadFuture<V, E> {
 }
 
 enum LoadFutureInner<V, E> {
-    Ready(Option<Result<Option<V>, E>>),
+    Ready(Result<Option<V>, E>),
     Pending {
         batch: Arc<Batch<V, E>>,
         slot_idx: u32,
@@ -331,12 +331,14 @@ enum LoadFutureInner<V, E> {
 }
 
 impl<V, E> LoadFuture<V, E> {
+    #[inline]
     pub(crate) fn ready(result: Result<Option<V>, E>) -> Self {
         Self {
-            inner: LoadFutureInner::Ready(Some(result)),
+            inner: LoadFutureInner::Ready(result),
         }
     }
 
+    #[inline]
     pub(crate) fn pending(batch: Arc<Batch<V, E>>, slot_idx: u32) -> Self {
         Self {
             inner: LoadFutureInner::Pending {
@@ -350,6 +352,39 @@ impl<V, E> LoadFuture<V, E> {
 
 impl<V, E> Unpin for LoadFuture<V, E> {}
 
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn polled_after_completion() -> ! {
+    panic!("LoadFuture polled after completion")
+}
+
+#[cold]
+#[inline(never)]
+fn poll_pending_slow<V: Clone, E: Clone>(
+    batch: &Batch<V, E>,
+    slot_idx: u32,
+    waiter: &mut Waiter,
+    cx: &mut Context<'_>,
+) -> Option<Result<Option<V>, E>> {
+    let mut guard = batch
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Publish that a waiter is entering before re-checking outcomes.
+    batch.mark_has_waiters();
+
+    if let Some(out) = batch.try_read_fast(slot_idx) {
+        drop(guard);
+        waiter.settle(batch, slot_idx, WaiterEvent::Finish);
+        return Some(out);
+    }
+
+    waiter.park(&mut guard, slot_idx, cx.waker());
+    None
+}
+
 impl<V, E> Future for LoadFuture<V, E>
 where
     V: Clone,
@@ -357,12 +392,16 @@ where
 {
     type Output = Result<Option<V>, E>;
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         match &mut this.inner {
-            LoadFutureInner::Ready(opt) => {
-                let res = opt.take().expect("LoadFuture polled after completion");
-                this.inner = LoadFutureInner::Completed;
+            LoadFutureInner::Ready(_) => {
+                let LoadFutureInner::Ready(res) =
+                    std::mem::replace(&mut this.inner, LoadFutureInner::Completed)
+                else {
+                    unreachable!("matched Ready above");
+                };
                 Poll::Ready(res)
             }
             LoadFutureInner::Pending {
@@ -377,27 +416,14 @@ where
                     return Poll::Ready(out);
                 }
 
-                let mut guard = batch
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-                // Publish that a waiter is entering before re-checking outcomes.
-                batch.mark_has_waiters();
-
-                if let Some(out) = batch.try_read_fast(*slot_idx) {
-                    drop(guard);
-                    waiter.settle(batch, *slot_idx, WaiterEvent::Finish);
+                if let Some(out) = poll_pending_slow(batch, *slot_idx, waiter, cx) {
                     this.inner = LoadFutureInner::Completed;
                     return Poll::Ready(out);
                 }
 
-                waiter.park(&mut guard, *slot_idx, cx.waker());
                 Poll::Pending
             }
-            LoadFutureInner::Completed => {
-                panic!("LoadFuture polled after completion");
-            }
+            LoadFutureInner::Completed => polled_after_completion(),
         }
     }
 }
@@ -457,6 +483,17 @@ impl Waiter {
     /// on `slot_idx`. Must be called without the batch lock held.
     #[inline]
     fn settle<V, E>(&mut self, batch: &Batch<V, E>, slot_idx: u32, event: WaiterEvent) {
+        // Fast path: `UNREGISTERED_SETTLE_IS_NOOP` checks at compile time that
+        // `Unregistered` on `Finish` or `Drop` is always `(Unregistered, Nothing)`.
+        if matches!(*self, Self::Unregistered) {
+            return;
+        }
+        self.settle_registered(batch, slot_idx, event);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_registered<V, E>(&mut self, batch: &Batch<V, E>, slot_idx: u32, event: WaiterEvent) {
         let (_, effect) = waiter_transition(self.phase(batch, slot_idx), event);
         match effect {
             WaiterEffect::Nothing => {}
@@ -470,6 +507,19 @@ impl Waiter {
         *self = Self::Unregistered;
     }
 }
+
+/// `waiter_transition(Unregistered, Finish | Drop)` is `(Unregistered, Nothing)`,
+/// which is what lets [`Waiter::settle`] return immediately when unregistered.
+const _: () = {
+    let events = [WaiterEvent::Finish, WaiterEvent::Drop];
+    let mut i = 0;
+    while i < events.len() {
+        let (next, effect) = waiter_transition(WaiterPhase::Unregistered, events[i]);
+        assert!(matches!(next, WaiterPhase::Unregistered));
+        assert!(matches!(effect, WaiterEffect::Nothing));
+        i += 1;
+    }
+};
 
 /// `waiter_transition(phase, Park)` is `Register` from every phase, which is
 /// what lets [`Waiter::park`] skip computing the phase.
@@ -522,6 +572,7 @@ impl SlotWaiter {
 }
 
 impl<V, E> Drop for LoadFuture<V, E> {
+    #[inline]
     fn drop(&mut self) {
         if let LoadFutureInner::Pending {
             batch,
@@ -657,6 +708,7 @@ impl<K, V, E> LoadManyFuture<K, V, E> {
 }
 
 impl<K, V, E> Drop for LoadManyFuture<K, V, E> {
+    #[inline]
     fn drop(&mut self) {
         match &mut self.pending {
             LoadManyPending::SingleContiguous { batch, waiter, .. }
@@ -1064,6 +1116,7 @@ impl<V, E> LoadManyOrderedFuture<V, E> {
 }
 
 impl<V, E> Drop for LoadManyOrderedFuture<V, E> {
+    #[inline]
     fn drop(&mut self) {
         match &mut self.state {
             LoadManyOrderedState::SingleContiguous { batch, waiter, .. }

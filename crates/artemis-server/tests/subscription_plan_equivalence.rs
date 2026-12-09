@@ -29,7 +29,8 @@ fn rt() -> tokio::runtime::Runtime {
 #[derive(Clone)]
 struct Names;
 
-impl BatchLoader<i64> for Names {
+impl BatchLoader for Names {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -109,7 +110,7 @@ fn server(
     let mut builder = Server::builder()
         .sdl(SDL)
         .query("hello", |_| Ok("world"))
-        .scalar_fn("Money", money_serialize, |v: &Value| Ok(v.clone()))
+        .scalar("Money", money_serialize, |v: &Value| Ok(v.clone()))
         .directive("upper", Upper)
         .subscription("postAdded", |_| Ok(stream::iter(events())))
         .subscription("maybePost", |_| Ok(stream::iter(events())))
@@ -122,7 +123,7 @@ fn server(
             ]))
         });
     if loaders {
-        builder = builder.batch_loader(Names);
+        builder = builder.loader(Names);
     }
     extra(builder).build().expect("server")
 }
@@ -220,10 +221,10 @@ fn masked_scalar_errors_are_identical() {
 fn field_resolvers_and_instrumentation_use_the_executor() {
     // A nested field resolver.
     let server = server(true, |b| {
-        b.resolver_async("Post", "title", |ctx| {
-            let loader = ctx.loader::<i64, Names>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
+        b.resolver("Post", "title", |ctx| {
+            let loader = ctx.loader::<Names>()?;
+            let id = ctx.parent_field::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id).await?.unwrap_or(Value::Null)) })
         })
     });
     assert!(!differential(&server, || Request::new(
@@ -268,7 +269,7 @@ fn federation_subgraph_selections_compile() {
             "#,
         )
         .query("post", |_| Ok(Value::Null))
-        .entity_fn("Post", |_ctx, _representation| Ok(None::<Value>))
+        .entity("Post", |_ctx, _representation| Ok(None::<Value>))
         .subscription("postAdded", |_| {
             Ok(stream::iter(vec![
                 Value::object([("id", Value::Int(1)), ("title", Value::from("t"))]),
@@ -291,7 +292,8 @@ struct Recorded {
     batches: Arc<Mutex<Vec<Vec<i64>>>>,
 }
 
-impl BatchLoader<i64> for Recorded {
+impl BatchLoader for Recorded {
+    type Key = i64;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -317,7 +319,7 @@ impl BatchLoader<i64> for Recorded {
 /// A source that loads each event through a loader taken from the
 /// subscribe resolver's `Ctx`.
 struct LoadEach {
-    loader: DataLoader<i64, Recorded>,
+    loader: DataLoader<Recorded>,
     keys: VecDeque<i64>,
     pending: Option<LoadFuture<Value, FieldError>>,
 }
@@ -379,10 +381,10 @@ fn source_loads_are_dispatched_on_both_paths() {
         let server = Server::builder()
             .sdl("type Query { ok: Boolean } type Tick { n: Int! label: String } type Subscription { ticks: Tick! }")
             .query("ok", |_| Ok(true))
-            .batch_loader(loader.clone())
+            .loader(loader.clone())
             .subscription("ticks", |ctx| {
                 Ok(LoadEach {
-                    loader: ctx.loader::<i64, Recorded>()?,
+                    loader: ctx.loader::<Recorded>()?,
                     keys: VecDeque::from([1, 2]),
                     pending: None,
                 })

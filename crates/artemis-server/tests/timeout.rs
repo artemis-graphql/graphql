@@ -43,7 +43,7 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_millis(30)))
-        .query_async("slow", move |_| {
+        .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
                 let _flag = flag;
@@ -85,7 +85,7 @@ async fn custom_timer_supports_tokio_timer_and_drops_all_siblings() {
         .sdl("type Query { a: String! b: String! }")
         .timeout(Some(Duration::from_millis(30)))
         .timer(TokioTimer)
-        .query_async("a", move |_| {
+        .query("a", move |_| {
             let guard = DropCounter(Arc::clone(&d1));
             async move {
                 let _guard = guard;
@@ -93,7 +93,7 @@ async fn custom_timer_supports_tokio_timer_and_drops_all_siblings() {
                 Ok("a")
             }
         })
-        .query_async("b", move |_| {
+        .query("b", move |_| {
             let guard = DropCounter(Arc::clone(&d2));
             async move {
                 let _guard = guard;
@@ -145,7 +145,7 @@ async fn serial_mutation_aborts_before_starting_subsequent_fields() {
         .sdl("type Query { ok: Boolean } type Mutation { m1: Int! m2: Int! }")
         .timeout(Some(Duration::from_millis(25)))
         .query("ok", |_| Ok(true))
-        .mutation_async("m1", |_| async {
+        .mutation("m1", |_| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
             Ok(1)
         })
@@ -208,14 +208,15 @@ struct SlowBatchLoader {
     calls: Arc<AtomicUsize>,
 }
 
-impl BatchLoader<i64> for SlowBatchLoader {
+impl BatchLoader for SlowBatchLoader {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
 
     fn load(
         &self,
-        _keys: &[i64],
-    ) -> impl Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send {
+        _keys: &[Self::Key],
+    ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let flag = DropFlag(Arc::clone(&self.dropped));
         async move {
@@ -238,15 +239,15 @@ async fn dataloader_batch_is_aborted_mid_flight_on_timeout() {
     let server = Server::builder()
         .sdl("type Query { books: [Book!]! } type Book { id: Int! author: String }")
         .timeout(Some(Duration::from_millis(30)))
-        .batch_loader(loader)
+        .loader(loader)
         .query("books", |_| {
             Ok((1..=5_i64)
                 .map(|id| Value::object([("id", Value::Int(id))]))
                 .collect::<Vec<_>>())
         })
-        .resolver_async("Book", "author", |ctx| {
-            let loader = ctx.loader::<i64, SlowBatchLoader>();
-            let id = ctx.parent_as::<i64>("id");
+        .resolver("Book", "author", |ctx| {
+            let loader = ctx.loader::<SlowBatchLoader>();
+            let id = ctx.parent_field::<i64>("id");
             async move { Ok(loader?.load(id?).await?.unwrap_or(Value::Null)) }
         })
         .build()
@@ -276,7 +277,7 @@ async fn federation_entities_abort_async_and_sync_on_timeout() {
         .sdl(sdl)
         .timeout(Some(Duration::from_millis(30)))
         .query("ok", |_| Ok(true))
-        .entity_fn_async("Slow", move |ctx, rep| {
+        .entity("Slow", move |ctx, rep| {
             assert!(ctx.deadline().is_some());
             assert!(ctx.remaining_timeout().is_some());
             let flag = DropFlag(Arc::clone(&d));
@@ -287,7 +288,7 @@ async fn federation_entities_abort_async_and_sync_on_timeout() {
                 Ok(Value::Null)
             }
         })
-        .entity_fn("SyncSlow", move |_ctx, rep| {
+        .entity("SyncSlow", move |_ctx, rep| {
             sc.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(20));
             let id = rep.get("id").cloned().unwrap_or(Value::Null);
@@ -344,7 +345,7 @@ async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
     let server = Server::builder()
         .sdl("type Query { work: String! }")
         .timeout(Some(Duration::from_millis(30)))
-        .query_async("work", move |ctx| {
+        .query("work", move |ctx| {
             let cancel = ctx.cancellation().expect("cancellation present").clone();
             assert!(ctx.deadline().is_some());
             assert!(ctx.remaining_timeout().is_some_and(|d| !d.is_zero()));
@@ -381,7 +382,7 @@ async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
     let server = Server::builder()
         .sdl("type Query { work: String! }")
         .timeout(Some(Duration::from_secs(30)))
-        .query_async("work", move |ctx| {
+        .query("work", move |ctx| {
             let cancel = ctx.cancellation().unwrap().clone();
             let da = Arc::clone(&da);
             let s = Arc::clone(&s);
@@ -474,7 +475,7 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_timeout() {
             events: Arc::clone(&events),
         })
         .instrumentation(FieldTimingInstrumentation::new(true))
-        .query_async("slowAsync", |_| async {
+        .query("slowAsync", |_| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok(1)
         })
@@ -531,7 +532,7 @@ async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_secs(30)))
         .automatic_persisted_queries(ApqConfig::default())
-        .query_async("slow", move |_| {
+        .query("slow", move |_| {
             r.store(true, Ordering::SeqCst);
             async {
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -584,7 +585,7 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
         .incremental_delivery(true)
         .timeout(Some(Duration::from_millis(35)))
         .query("fast", |_| Ok("now"))
-        .query_async("slow", move |_| {
+        .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&dd));
             async move {
                 let _flag = flag;
@@ -592,7 +593,7 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
                 Ok("later")
             }
         })
-        .list_stream("Query", "nums", move |_| {
+        .query("nums", move |_| {
             Ok(HangingItemStream {
                 emitted: false,
                 _flag: DropFlag(Arc::clone(&sd)),
@@ -665,7 +666,7 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
         .sdl("type Query { ok: Boolean } type Subscription { hangSetup: Int! ticks: Tick! } type Tick { id: Int! detail: String! }")
         .timeout(Some(Duration::from_millis(35)))
         .query("ok", |_| Ok(true))
-        .subscription_async("hangSetup", move |_| {
+        .subscription("hangSetup", move |_| {
             let flag = DropFlag(Arc::clone(&ssd));
             async move {
                 let _flag = flag;
@@ -678,11 +679,11 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
             Ok(ChannelStream(rx))
         })
         .subscription_event("ticks", |ctx| {
-            let id = ctx.parent().as_i64().unwrap();
+            let id = ctx.parent_value().as_i64().unwrap();
             Ok(Value::object([("id", Value::Int(id))]))
         })
-        .resolver_async("Tick", "detail", move |ctx| {
-            let id = ctx.parent_as::<i64>("id").unwrap();
+        .resolver("Tick", "detail", move |ctx| {
+            let id = ctx.parent_field::<i64>("id").unwrap();
             let flag = DropFlag(Arc::clone(&erd));
             async move {
                 if id == 2 {

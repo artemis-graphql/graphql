@@ -1,0 +1,47 @@
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
+  --> tests/ui/implicit_states.rs:30:21
+   |
+30 | fn product_key(ctx: EntityCtx<'_>, rep: Representation, sku: String) -> String {
+   |                     ^^^^^^^^^^^^^
+
+error: an #[entity_key] function borrows the representation: take `&Representation`
+  --> tests/ui/implicit_states.rs:30:41
+   |
+30 | fn product_key(ctx: EntityCtx<'_>, rep: Representation, sku: String) -> String {
+   |                                         ^^^^^^^^^^^^^^
+
+error: the context is taken by another parameter: a function takes `Ctx<'_>` by value once, or `&Ctx<'_>` any number of times
+  --> tests/ui/implicit_states.rs:36:33
+   |
+36 | fn two_contexts(a: &Ctx<'_>, b: Ctx<'_>) -> i32 {
+   |                                 ^^^^^^^
+
+error: name the entity type: #[entity(Product, batch)] (`batch` is a keyword, not a type)
+  --> tests/ui/implicit_states.rs:42:10
+   |
+42 | async fn products(skus: Vec<String>) -> Vec<Value> {
+   |          ^^^^^^^^
+
+error: the field is named twice: keep either the string or `name = "..."`
+  --> tests/ui/implicit_states.rs:47:14
+   |
+47 | #[query("a", name = "b")]
+   |              ^^^^
+
+error: unknown argument `nmae` for #[query] (did you mean `name`?); expected one of: `name`
+  --> tests/ui/implicit_states.rs:57:13
+   |
+57 |     #[query(nmae = "x")]
+   |             ^^^^
+
+error: unknown argument `nmae` for #[graphql] on an input field (did you mean `name`?); expected one of: `name`, `default`
+  --> tests/ui/implicit_states.rs:66:15
+   |
+66 |     #[graphql(nmae = "x")]
+   |               ^^^^
+
+error: `RED` is already the GraphQL name of variant `Red`
+  --> tests/ui/implicit_states.rs:78:22
+   |
+78 |     #[graphql(name = "RED")]
+   |                      ^^^^^

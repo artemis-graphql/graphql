@@ -280,12 +280,41 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
     /// Insert a key-value pair. If the key already exists, its value is replaced
     /// in place (preserving its original insertion position) and the old value is
     /// returned.
+    #[allow(clippy::cast_possible_truncation)]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        if let Some(pos) = self.find_index(&key) {
-            return Some(std::mem::replace(&mut self.entries[pos].1, value));
+        match &mut self.index {
+            MapIndex::Linear => {
+                if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+                    return Some(std::mem::replace(&mut self.entries[pos].1, value));
+                }
+                self.entries.push((key, value));
+                if self.entries.len() > INDEX_THRESHOLD {
+                    self.rebuild_index();
+                }
+                None
+            }
+            MapIndex::Hashed(table) => {
+                let h = hash_key(&key);
+                let mut slot = (h as usize) & table.mask;
+                loop {
+                    let (slot_h, idx) = table.slots[slot];
+                    if idx == EMPTY_SLOT {
+                        let pos = self.entries.len();
+                        self.entries.push((key, value));
+                        if table.needs_grow(self.entries.len()) {
+                            self.rebuild_index();
+                        } else {
+                            table.slots[slot] = (h, pos);
+                        }
+                        return None;
+                    }
+                    if slot_h == h && self.entries[idx].0 == key {
+                        return Some(std::mem::replace(&mut self.entries[idx].1, value));
+                    }
+                    slot = (slot + 1) & table.mask;
+                }
+            }
         }
-        self.push_unique(key, value);
-        None
     }
 
     /// Append a key-value pair when the caller already knows `key` is not

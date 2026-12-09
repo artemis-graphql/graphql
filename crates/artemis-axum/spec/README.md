@@ -116,7 +116,7 @@ streaming transports. "§" is the
     `an_apq_retry_under_multipart_is_labelled_graphql_response_json`.
 
   Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 41 × 30 `(Stage, Event)` pairs, 105 defined),
+  (all 41 × 31 `(Stage, Event)` pairs, 108 defined),
   `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`,
   `Cache-Control` included) and
   `lifecycle::tests::outcome_agrees_with_the_three_scans_on_every_error_sequence`
@@ -150,7 +150,9 @@ streaming transports. "§" is the
     extractor leaves such a GET in `DecodingQuery` and
     `GraphQLRequest::execute` finishes the check with the server (`405`,
     `Allow: POST`, the rejection's body). A handler that executes
-    `GraphQLRequest::into_parts` itself bypasses it (documented there).
+    `GraphQLRequest::into_parts` itself skips that check, but the request
+    it gets still carries the operation guard below, so the server refuses
+    the mutation (documented there).
 - WebSocket `subscribe` (P-3): the unsupported answer was decided before
   the connection's context hook, so a refusing hook (authentication) was
   hidden behind `PERSISTED_QUERY_NOT_SUPPORTED` over WebSocket while HTTP
@@ -158,28 +160,45 @@ streaming transports. "§" is the
   function. `WsConnection.tla` abstracts message contents and the hook's
   verdict, so it is unchanged; reproduced by
   `ws::the_context_hook_runs_before_the_unsupported_answer_over_websocket`.
-- [`HttpRequestOpenEnv.cfg`](HttpRequestOpenEnv.cfg) (`OpenEnv = TRUE`):
-  the store may change between a GET's check and execution, and a custom
-  resolver may resolve a GET to a mutation. `NoMutationOverSafeMethod`
-  fails (5 steps); open, the fix belongs to `artemis-server`:
+- [`HttpRequestOpenEnv.cfg`](HttpRequestOpenEnv.cfg) (`OpenEnv = TRUE`,
+  `Guard = TRUE`): the store may change between a GET's check and
+  execution, and a custom resolver may resolve a GET to a mutation. Two
+  ways a persisted mutation ran over GET, which no check in the transport
+  can close (the server chooses the document after the transport's last
+  look):
   - O-1: the check peeks the APQ cache when the GET is decoded; the server
     resolves the hash again when it executes. A hash registered in between
     (by a concurrent POST; deterministically, while an async context hook
-    awaits) is a mutation executed over GET. The same for a custom
-    `OperationStore` whose entry changes. Reproduced by
-    `a_mutation_registered_between_the_check_and_execution_is_not_run_over_get`
-    (`#[ignore]`d).
+    awaits) was a mutation executed over GET. The same for a custom
+    `OperationStore` whose entry changes.
   - O-2: a custom `REQUEST`-phase instrumentation that resolves
-    `documentId` itself (what `Server::handles_persisted_requests`
-    advertises) is opaque to the transport, which can only peek the
-    built-in store. Reproduced by
-    `a_custom_resolver_does_not_run_a_mutation_over_get` (`#[ignore]`d).
-  No check in the transport can close either: the document is chosen by
-  the server after the transport's last look. It needs an execution-time
-  guard: the request tells the server which operation types it may run
-  (for instance a `Request` flag set by the transport for GET and HEAD),
-  and the executor refuses a mutation after operation selection, with an
-  error code the transport maps to `405` and `Allow: POST`.
+    `documentId` itself is opaque to the transport, which can only peek
+    the built-in store.
+
+  Fixed with an execution-time guard (`Guard`): the transport marks a GET
+  or HEAD request with `Request::allowed_operations` (every type but
+  `mutation`; the service again after the context hook, the extractor in
+  `from_request`), and `artemis-core` refuses a selected operation of
+  another type in `prepare_operation_parts`, before validation (so a
+  refused APQ registration registers nothing), with the request error
+  `OPERATION_NOT_ALLOWED`. The transport classifies that response
+  (`Event::Refused`) and answers exactly as the decode-time check does:
+  `405`, `Allow: POST`, the same body and media type, for a single
+  response, an event stream (before any event) and multipart alike
+  (`Reply::Rejected(Failure::MutationOverGet)`). Subscriptions over GET
+  still stream. New rules `LateRefusalIsTheEarlyOne`,
+  `RefusedOnlyOverSafeMethod`; new probes `ProbeLateRefusal` (and
+  `…Extractor`, `…Head`, `…Stream`, `…Multipart`, `…Custom`) and
+  `ProbeSubscriptionStreamsOverGet`, each reached. 2,138,154 distinct
+  states, no violation. Reproduced and pinned by `tests/persisted_states.rs`
+  `a_mutation_registered_between_the_check_and_execution_is_not_run_over_get`
+  and `a_custom_resolver_does_not_run_a_mutation_over_get` (no longer
+  `#[ignore]`d) and `tests/get_mutation_guard.rs` (every delivery, GET and
+  HEAD, the extractor and `into_parts`, a replacing context hook, a forced
+  interleaving of a registering POST with a GET and an unforced race).
+- [`asis/HttpRequestOpenEnvAsIs.cfg`](asis/HttpRequestOpenEnvAsIs.cfg)
+  (`Guard = FALSE`): the code before the guard. `NoMutationOverSafeMethod`
+  fails in 5 steps.
 - Transports compared (persisted requests). The four entry points decode
   the same members; what each does with them:
 
@@ -482,7 +501,12 @@ done
 for inv in NoMutationOverSafeMethod EmptyQueryIsRequestError NotSupportedOnlyForIdentifiers; do
   npx --yes tla@0.0.11 -config "$PWD/asis/HttpRequestPersistedAsIs.cfg" -inv $inv HttpRequest.tla | grep "is violated"
 done
-npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" HttpRequest.tla | grep "is violated"  # O-1, O-2
+npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" HttpRequest.tla | grep -E "violated|distinct states found"  # none
+for p in ProbeLateRefusal ProbeLateRefusalExtractor ProbeLateRefusalHead ProbeLateRefusalStream \
+         ProbeLateRefusalMultipart ProbeLateRefusalCustom ProbeSubscriptionStreamsOverGet; do  # each: 1
+  printf '%s ' $p; npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" -inv $p HttpRequest.tla | grep -c "is violated"
+done
+npx --yes tla@0.0.11 -config "$PWD/asis/HttpRequestOpenEnvAsIs.cfg" HttpRequest.tla | grep "is violated"  # O-1, O-2
 npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
@@ -528,7 +552,7 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `ShutdownEnds` (`SseResponseAsIs`, and `MultipartBodyAsIs.cfg`). Distinct states: `HttpRequest.tla`
 1,879,594 (262,000 before the persisted-operation dimensions; about a
 minute; the as-is configuration 1,876,122 without its three rules,
-`HttpRequestOpenEnv.cfg` 2,201,018 without `NoMutationOverSafeMethod`; the
+`HttpRequestOpenEnv.cfg` 2,138,154; the
 probes are in their own configuration because a probe found at depth 2
 would stop the run before the rules are checked), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
 `WsConnection.tla` 4,691, `WsDriver.tla` 153,768 (as-is
@@ -642,7 +666,7 @@ probe. The others take seconds.
   `WsDriver.tla` therefore lets a hook stay pending forever (no fairness on
   `HookDone`): a connection whose hook never answers stays in
   `initialising`, answering pings, until the client leaves. Accepted (the
-  hook is the application's code); `on_connection_init_async` documents
+  hook is the application's code); `on_connection_init` documents
   bounding it with `tokio::time::timeout`. The timer is now dropped when
   `connection_init` arrives rather than kept unpolled.
 - **The server's own close frame is flushed, not acknowledged**: the

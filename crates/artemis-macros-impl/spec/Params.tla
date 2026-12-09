@@ -1,54 +1,65 @@
 ------------------------------- MODULE Params -------------------------------
 \* Parameter classification and the generated call (src/func.rs `parse`,
-\* `role`, `Site::admits`, `Uses::take`). The as-is table is
-\* asis/ParamsAsIs.tla.
+\* `role`, `Site::admits`, `Uses::take`, and `src/item.rs`
+\* `plan_registration`). The pre-PR-#24 as-is table is asis/ParamsAsIs.tla.
 \*
-\* One row per (site, first parameter, second parameter), where a parameter
-\* is a helper attribute (or none) and a type form. `Classify` is `role`
-\* (unchanged); a classified parameter is then kept only if the site's
-\* generated call passes it (`Admit`, `Site::admits`) and it does not use
-\* the context or representation another parameter moves, or move one
-\* another parameter uses (`Take`, `Uses::take`, applied in parameter
-\* order). A batch takes exactly one keys parameter (`registration_call`,
-\* src/item.rs). The generated call is `body` for the resolver, single
-\* and batch sites and `entity_loader_closure` for the dataloader-backed
-\* site, as before. The subscription site (`#[subscription]`, a subscribe
-\* resolver) classifies like a resolver but has no parent value: its call
-\* passes every resolver role except `Parent`. The stream site (`stream` on
-\* `#[query]` / `#[mutation]` / `#[resolver]`, an async-list resolver
-\* registered with `ServerBuilder::list_stream*`) is a resolver whose
-\* function returns a stream of the list's items: it runs on the list
-\* field's parent, so its call passes every resolver role, `Parent`
-\* included.
+\* One row per (site, is_async, first parameter, second parameter), where a
+\* parameter is a helper attribute (or none) and a type form. `Classify` is
+\* `role`; a classified parameter is then kept only if the site's generated
+\* call passes it (`Admit`, `Site::admits`) and it does not use the context
+\* or representation another parameter moves, or move one another parameter
+\* uses (`Take`, `Uses::take`, applied in parameter order). A batch takes
+\* exactly one keys parameter and a dataloader-backed entity cannot be async
+\* (`plan_registration`, src/item.rs).
+\*
+\* `#[local]` reads a subtree-scoped local context value (`Role::Local`, the
+\* same six forms as `#[data]`) or, for `LocalContext` / `&LocalContext`
+\* (with or without `#[local]`), the full `LocalContext` map itself
+\* (`Role::LocalContext`). Wrapped `LocalContext` forms under `#[local]`
+\* (`Option<&LocalContext>`, `Option<LocalContext>`, `Arc<LocalContext>`,
+\* `Option<Arc<LocalContext>>`) are rejected so they never silently look up
+\* a `LocalContext` entry nested inside `LocalContext`. Extractions of
+\* `Role::Local` and `Role::LocalContext` borrow `ctx` into locals before
+\* any by-value `Ctx` move, so their `Use` is `None`.
 \*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
-\* site x helper x type), func::tests::uses_agree_with_the_model (every
-\* state x use) and func::tests::pairs_agree_with_the_model (every row).
+\* site x is_async x helper x type), func::tests::uses_agree_with_the_model
+\* (every state x use) and func::tests::pairs_agree_with_the_model (every
+\* row).
 \*
-\* `async` only adds rejections (borrows) and is left out; rustc type
-\* errors on a role's own extraction (e.g. `#[arg] x: Ctx<'_>`, which has
-\* no `FromValue`) are spanned on the parameter's type and not modelled.
+\* rustc type errors on a role's own extraction (e.g. `#[arg] x: Ctx<'_>`,
+\* which has no `FromValue`) are spanned on the parameter's type and not
+\* modelled.
 EXTENDS Integers, Sequences, FiniteSets
 
 Sites == {"resolver", "subscription", "stream", "single", "batch", "loader"}
-Helpers == {"none", "arg", "key", "data", "loader", "parent", "ctx"}
+Helpers == {"none", "arg", "key", "data", "local", "loader", "parent", "ctx"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
-\* DL `DataLoader<K, L>`, VecK `Vec<K>`, Plain `T`, RefPlain `&T`.
-Types == {"CtxV", "CtxR", "ECtx", "RepV", "RepR", "VecRep", "DL", "VecK", "Plain", "RefPlain"}
-Refs == {"CtxR", "RepR", "RefPlain"}
+\* DL `DataLoader<K, L>`, VecK `Vec<K>`, Plain `T`, RefPlain `&T`,
+\* OptRefPlain `Option<&T>`, LCtxV `LocalContext`, LCtxR `&LocalContext`,
+\* OptLCtxR `Option<&LocalContext>`, ArcLCtx `Arc<LocalContext>` (also
+\* represents `Option<LocalContext>` and `Option<Arc<LocalContext>>`).
+Types == {
+    "CtxV", "CtxR", "ECtx", "RepV", "RepR", "VecRep", "DL", "VecK",
+    "Plain", "RefPlain", "OptRefPlain",
+    "LCtxV", "LCtxR", "OptLCtxR", "ArcLCtx"
+}
+Refs == {"CtxR", "RepR", "RefPlain", "LCtxR"}
+DataRefs == Refs \cup {"OptRefPlain", "OptLCtxR"}
+WrappedLCtx == {"OptLCtxR", "ArcLCtx"}
 Params == Helpers \X Types
 
-VARIABLES site, p1, p2, r1, r2, accepted
+VARIABLES site, is_async, p1, p2, r1, r2, accepted
 
-vars == <<site, p1, p2, r1, r2, accepted>>
+vars == <<site, is_async, p1, p2, r1, r2, accepted>>
 
 IsEntity(s) == s \notin {"resolver", "subscription", "stream"}
 
 \* `context`.
-Context(s, t) ==
-    IF t \in {"CtxV", "CtxR"} THEN (IF IsEntity(s) THEN "err" ELSE t)
-    ELSE IF t = "ECtx" THEN (IF IsEntity(s) THEN "ECtx" ELSE "err")
+Context(s, a, t) ==
+    IF t \in {"CtxV", "CtxR"} THEN (IF IsEntity(s) \/ a THEN "err" ELSE t)
+    ELSE IF t = "ECtx" THEN (IF ~IsEntity(s) \/ a THEN "err" ELSE "ECtx")
     ELSE "err"
 
 \* `input` (the closure): references are rejected.
@@ -56,33 +67,47 @@ Input(t) == IF t \in Refs THEN "err" ELSE "Input"
 \* `batch_input`: the keys must be a `Vec`.
 BatchInput(t) == IF t \in {"VecK", "VecRep"} THEN "Input" ELSE "err"
 
-Classify(s, h, t) ==
+Classify(s, a, h, t) ==
     IF s = "loader" /\ h \notin {"none", "key"} THEN "err"
     ELSE CASE h \in {"arg", "key"} ->
                 IF (h = "arg" /\ IsEntity(s)) \/ (h = "key" /\ ~IsEntity(s)) THEN "err"
                 ELSE IF s = "batch" THEN BatchInput(t) ELSE Input(t)
-           [] h = "data" -> "Data"
+           [] h = "data" ->
+                IF a /\ t \in DataRefs THEN "err"
+                ELSE IF t \in DataRefs THEN "DataRef" ELSE "DataOwned"
+           [] h = "local" ->
+                IF t \in {"LCtxV", "LCtxR"} THEN (IF a /\ t = "LCtxR" THEN "err" ELSE t)
+                ELSE IF t \in WrappedLCtx THEN "err"
+                ELSE IF a /\ t \in DataRefs THEN "err"
+                ELSE IF t \in DataRefs THEN "LocalRef" ELSE "LocalOwned"
            [] h = "loader" -> IF t = "DL" THEN "Loader" ELSE "err"
-           [] h = "parent" -> IF IsEntity(s) THEN "err" ELSE "Parent"
-           [] h = "ctx" -> Context(s, t)
+           [] h = "parent" ->
+                IF IsEntity(s) THEN "err"
+                ELSE IF t \in Refs THEN "ParentRef" ELSE "ParentOwned"
+           [] h = "ctx" -> Context(s, a, t)
            [] h = "none" ->
-                IF t \in {"CtxV", "CtxR", "ECtx"} THEN Context(s, t)
+                IF t \in {"CtxV", "CtxR", "ECtx"} THEN Context(s, a, t)
+                ELSE IF t \in {"LCtxV", "LCtxR"} THEN (IF a /\ t = "LCtxR" THEN "err" ELSE t)
                 ELSE IF t = "DL" THEN "Loader"
                 ELSE IF IsEntity(s) /\ t \in {"RepV", "RepR"}
-                     THEN (IF s = "batch" THEN "err" ELSE t)
+                     THEN (IF s = "batch" \/ (a /\ t = "RepR") THEN "err" ELSE t)
                 ELSE IF s = "batch" /\ t = "VecRep" THEN "Reps"
                 ELSE IF s = "batch" THEN BatchInput(t)
                 ELSE Input(t)
 
 Keys(a, b) == (IF a \in {"Input", "Reps"} THEN 1 ELSE 0) + (IF b \in {"Input", "Reps"} THEN 1 ELSE 0)
 
-\* registration_call: a batch takes exactly one keys parameter.
-SiteOk(s, a, b) == s /= "batch" \/ Keys(a, b) = 1
+\* `plan_registration`: a batch takes exactly one keys parameter; a loader
+\* entity cannot be async.
+SiteOk(s, a, r_a, r_b) == (s /= "batch" \/ Keys(r_a, r_b) = 1) /\ (s /= "loader" \/ ~a)
 
 \* Site::admits: a dataloader-backed entity's key closure only receives
 \* key fields; a subscribe resolver has no parent value.
-Admit(s, r) == IF r = "err" \/ (s = "loader" /\ r /= "Input")
-                  \/ (s = "subscription" /\ r = "Parent") THEN "err" ELSE r
+Admit(s, r) ==
+    IF r = "err"
+       \/ (s = "loader" /\ r /= "Input")
+       \/ (s = "subscription" /\ r \in {"ParentRef", "ParentOwned"})
+    THEN "err" ELSE r
 
 \* Use::of and Uses::take: the uses so far are, per value, "none",
 \* "borrowed" or "moved"; a value is moved only if unused, and used only
@@ -105,13 +130,16 @@ U1 == IF Kept1 = "err" THEN NoUses ELSE Take(NoUses, Kept1)
 Kept2 == LET a == Admit(site, r2) IN
          IF a = "err" \/ Conflicts(Take(U1, a)) THEN "err" ELSE a
 
-Accept(s, a, b) == a /= "err" /\ b /= "err" /\ SiteOk(s, a, b)
+Accept(s, a, k1, k2) == k1 /= "err" /\ k2 /= "err" /\ SiteOk(s, a, k1, k2)
 
 Init ==
-    /\ site \in Sites /\ p1 \in Params /\ p2 \in Params
-    /\ r1 = Classify(site, p1[1], p1[2])
-    /\ r2 = Classify(site, p2[1], p2[2])
-    /\ accepted = Accept(site, Kept1, Kept2)
+    /\ site \in Sites
+    /\ is_async \in {FALSE, TRUE}
+    /\ p1 \in Params
+    /\ p2 \in Params
+    /\ r1 = Classify(site, is_async, p1[1], p1[2])
+    /\ r2 = Classify(site, is_async, p2[1], p2[2])
+    /\ accepted = Accept(site, is_async, Kept1, Kept2)
 
 Next == UNCHANGED vars
 Spec == Init /\ [][Next]_vars
@@ -119,9 +147,30 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* The roles the generated call passes as arguments at each site.
 Supplied(s) ==
-    IF s = "loader" THEN {"Input"}
-    ELSE IF s = "subscription" THEN {"Input", "CtxV", "CtxR", "Data", "Loader"}
-    ELSE {"Input", "CtxV", "CtxR", "ECtx", "RepV", "RepR", "Reps", "Data", "Loader", "Parent"}
+    CASE s = "loader" -> {"Input"}
+      [] s = "subscription" -> {
+            "Input", "CtxV", "CtxR",
+            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
+         }
+      [] s \in {"resolver", "stream"} -> {
+            "Input", "CtxV", "CtxR",
+            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR",
+            "Loader", "ParentRef", "ParentOwned"
+         }
+      [] s = "single" -> {
+            "Input", "ECtx", "RepV", "RepR",
+            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
+         }
+      [] s = "batch" -> {
+            "Input", "ECtx", "Reps",
+            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
+         }
+
+\* Roles that borrow from the request context and cannot cross an async
+\* `'static` future boundary. Typed `#[parent] p: &T` extracts an owned
+\* `Arc<T>` in async functions and borrows from it inside `async move`, so
+\* `ParentRef` (for non-`Value` types without a field name) is valid in async.
+BorrowingRoles == {"CtxV", "CtxR", "ECtx", "RepR", "LCtxR", "DataRef", "LocalRef"}
 
 \* Uses of the closure's context / representation(s) in the call. A
 \* by-value use moves a non-Copy value (`Ctx`, `Representation`,
@@ -136,19 +185,41 @@ EveryParamSupplied == accepted => (r1 \in Supplied(site) /\ r2 \in Supplied(site
 \* A moved value is used by no other parameter (else the generated call
 \* does not borrow-check, with the error on the macro).
 MovedAtMostOnce == accepted => (Moves(r1) \cap UsesOf(r2) = {} /\ Moves(r2) \cap UsesOf(r1) = {})
+\* An async function returns a `'static` future, so no accepted parameter
+\* may borrow from the request context.
+NoBorrowInAsync == (accepted /\ is_async) => (r1 \notin BorrowingRoles /\ r2 \notin BorrowingRoles)
+\* Wrapped `LocalContext` forms under `#[local]` are never accepted as a
+\* nested `Role::Local` lookup.
+LocalContextNotNestedInLocal ==
+    accepted => (~(p1[1] = "local" /\ p1[2] \in WrappedLCtx) /\ ~(p2[1] = "local" /\ p2[2] \in WrappedLCtx))
+\* `LocalContext` / `&LocalContext` behave identically with or without
+\* `#[local]` at every site and async mode.
+LocalContextHelperMatchesBare ==
+    \A t \in {"LCtxV", "LCtxR"} :
+        Admit(site, Classify(site, is_async, "local", t)) = Admit(site, Classify(site, is_async, "none", t))
 
 Probe(s) == ~(accepted /\ site = s)
+ProbeTwoBorrows == ~(accepted /\ r1 = "CtxR" /\ r2 = "CtxR")
+ProbeCtxMoveAndLocalRef == ~(accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "LocalRef")
+ProbeCtxMoveAndLCtxRef == ~(accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "LCtxR")
+ProbeRepAndInput == ~(accepted /\ r1 = "RepV" /\ r2 = "Input")
+ProbeLoaderTwoKeys == ~(accepted /\ site = "loader" /\ r1 = "Input" /\ r2 = "Input")
+ProbeLocalSync == ~(accepted /\ ~is_async /\ r1 = "LocalRef" /\ r2 = "LCtxR")
+ProbeLocalAsync == ~(accepted /\ is_async /\ r1 = "LocalOwned" /\ r2 = "LCtxV")
+ProbeSubscriptionLocal == ~(accepted /\ site = "subscription" /\ is_async /\ r1 = "LocalOwned" /\ r2 = "LCtxV")
+ProbeBatchLocal == ~(accepted /\ site = "batch" /\ r1 = "LCtxV" /\ r2 = "Input")
+ProbeStreamParent == ~(accepted /\ site = "stream" /\ r1 \in {"ParentRef", "ParentOwned"})
+ProbeRejectedSubscriptionParent == ~(site = "subscription" /\ r1 \in {"ParentRef", "ParentOwned"} /\ ~accepted)
+ProbeRejectedLoaderCtx == ~(site = "loader" /\ ~is_async /\ r1 = "ECtx" /\ r2 = "Input" /\ ~accepted)
+ProbeRejectedLoaderLCtx == ~(site = "loader" /\ ~is_async /\ r1 = "LCtxV" /\ r2 = "Input" /\ ~accepted)
+ProbeRejectedDoubleMove == ~(r1 = "CtxR" /\ r2 = "CtxV" /\ ~accepted /\ Kept1 /= "err")
+ProbeRejectedAsyncLocalRef == ~(is_async /\ p1[1] = "local" /\ p1[2] = "OptRefPlain" /\ ~accepted)
+ProbeRejectedAsyncLCtxRef == ~(is_async /\ p1[1] = "none" /\ p1[2] = "LCtxR" /\ ~accepted)
+ProbeRejectedWrappedLCtx == ~(~is_async /\ p1[1] = "local" /\ p1[2] = "ArcLCtx" /\ ~accepted)
 ProbeResolver == Probe("resolver")
 ProbeSubscription == Probe("subscription")
 ProbeStream == Probe("stream")
-ProbeStreamParent == ~(accepted /\ site = "stream" /\ r1 = "Parent")
 ProbeSingle == Probe("single")
 ProbeBatch == Probe("batch")
 ProbeLoader == Probe("loader")
-ProbeTwoBorrows == ~(accepted /\ r1 = "CtxR" /\ r2 = "CtxR")
-ProbeRepAndInput == ~(accepted /\ r1 = "RepV" /\ r2 = "Input")
-ProbeLoaderTwoKeys == ~(accepted /\ site = "loader" /\ r1 = "Input" /\ r2 = "Input")
-ProbeRejectedLoaderCtx == ~(site = "loader" /\ r1 = "ECtx" /\ r2 = "Input" /\ ~accepted)
-ProbeRejectedSubscriptionParent == ~(site = "subscription" /\ r1 = "Parent" /\ ~accepted)
-ProbeRejectedDoubleMove == ~(r1 = "CtxR" /\ r2 = "CtxV" /\ ~accepted /\ Kept1 /= "err")
 =============================================================================

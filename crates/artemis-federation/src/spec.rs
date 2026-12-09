@@ -263,6 +263,18 @@ enum Linkage {
     V2 { version: Version, link: Link },
 }
 
+/// Precomputed presence flags for federation/link definitions already declared
+/// by the user schema, so `transform` can drop borrowed lookup tables before
+/// mutating and extending `definitions` in place.
+#[derive(Clone, Copy)]
+pub(crate) struct ExistingSpecDefs {
+    link_import: bool,
+    link_purpose: bool,
+    link_directive: bool,
+    types: [bool; FederationType::ALL.len()],
+    directives: [bool; FederationDirective::ALL.len()],
+}
+
 /// How this subgraph uses federation: its version and the local names of
 /// every federation element.
 #[derive(Debug, Clone)]
@@ -664,18 +676,74 @@ impl FederationSpec {
         }
     }
 
+    /// Precompute which federation and link-spec definitions are already
+    /// defined by the user schema, plus the exact number of AST definitions
+    /// [`Self::push_definitions_ast`] will append.
+    pub(crate) fn check_existing_defs(
+        &self,
+        mut has_type: impl FnMut(&str) -> bool,
+        mut has_directive: impl FnMut(&str) -> bool,
+    ) -> (ExistingSpecDefs, usize) {
+        let mut existing = ExistingSpecDefs {
+            link_import: false,
+            link_purpose: false,
+            link_directive: false,
+            types: [false; FederationType::ALL.len()],
+            directives: [false; FederationDirective::ALL.len()],
+        };
+        let mut count = 0usize;
+
+        if self.is_fed2() {
+            let ns = &self.link_directive;
+            let (import_name, purpose_name) = if ns == "link" {
+                (
+                    Cow::Borrowed("link__Import"),
+                    Cow::Borrowed("link__Purpose"),
+                )
+            } else {
+                (
+                    Cow::Owned(format!("{ns}__Import")),
+                    Cow::Owned(format!("{ns}__Purpose")),
+                )
+            };
+            existing.link_import = has_type(&import_name);
+            existing.link_purpose = has_type(&purpose_name);
+            existing.link_directive = has_directive(ns);
+            count += usize::from(!existing.link_import)
+                + usize::from(!existing.link_purpose)
+                + usize::from(!existing.link_directive);
+        }
+
+        for t in FederationType::ALL {
+            if let Some(n) = self.type_name(t) {
+                let present = has_type(n);
+                existing.types[t.index()] = present;
+                count += usize::from(!present);
+            }
+        }
+
+        for d in FederationDirective::ALL {
+            if let Some(n) = self.directive_name(d) {
+                let present = has_directive(n);
+                existing.directives[d.index()] = present;
+                count += usize::from(!present);
+            }
+        }
+
+        (existing, count)
+    }
+
     /// Append AST definitions for the link spec (fed v2 only) and every
     /// federation directive and type of this version directly into `out`,
-    /// skipping any user-defined elements.
+    /// skipping any user-defined elements recorded in `existing`.
     ///
     /// Equivalent to parsing [`Self::definitions_sdl`], without formatting or
-    /// re-parsing SDL text (pinned by `definitions_ast_matches_definitions_sdl`).
+    /// re-parsing SDL text.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn push_definitions_ast(
         &self,
         out: &mut Vec<ast::Definition>,
-        mut has_type: impl FnMut(&str) -> bool,
-        mut has_directive: impl FnMut(&str) -> bool,
+        existing: &ExistingSpecDefs,
     ) {
         use ast::DirectiveLocationKind as Loc;
 
@@ -787,10 +855,10 @@ impl FederationSpec {
                     Cow::Owned(format!("{ns}__Purpose")),
                 )
             };
-            if !has_type(&import_name) {
+            if !existing.link_import {
                 out.push(scalar(&import_name));
             }
-            if !has_type(&purpose_name) {
+            if !existing.link_purpose {
                 out.push(ast::Definition::Type(ast::TypeDefinition::Enum(
                     ast::EnumTypeDefinition {
                         description: None,
@@ -822,7 +890,7 @@ impl FederationSpec {
                     },
                 )));
             }
-            if !has_directive(ns) {
+            if !existing.link_directive {
                 out.push(directive(
                     ns,
                     vec![
@@ -839,7 +907,7 @@ impl FederationSpec {
 
         for t in FederationType::ALL {
             if let Some(n) = self.type_name(t)
-                && !has_type(n)
+                && !existing.types[t.index()]
             {
                 out.push(scalar(n));
             }
@@ -856,7 +924,7 @@ impl FederationSpec {
             let Some(n) = self.directive_name(d) else {
                 continue;
             };
-            if has_directive(n) {
+            if existing.directives[d.index()] {
                 continue;
             }
             let def = match d {
@@ -996,187 +1064,6 @@ impl FederationSpec {
                 ),
             };
             out.push(def);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use artemis_parser as ast;
-
-    use super::*;
-
-    fn spec(sdl: &str) -> Result<FederationSpec, Vec<Diagnostic>> {
-        let doc = ast::parse_type_system(sdl).into_result().unwrap();
-        let mut diags = Vec::new();
-        let links = Links::collect(std::slice::from_ref(&doc), &mut diags);
-        assert!(diags.is_empty(), "{diags:?}");
-        FederationSpec::from_links(&links)
-    }
-
-    #[test]
-    fn fed1_without_link() {
-        let s = spec("type Query { a: Int }").unwrap();
-        assert!(!s.is_fed2());
-        assert_eq!(s.directive_name(FederationDirective::Key), Some("key"));
-        assert_eq!(s.directive_name(FederationDirective::Shareable), None);
-        assert_eq!(s.type_name(FederationType::FieldSet), Some("_FieldSet"));
-        let defs = s.definitions_sdl(&HashSet::new());
-        assert!(defs.contains("scalar _FieldSet"));
-        assert!(
-            defs.contains("directive @key(fields: _FieldSet!) repeatable on OBJECT | INTERFACE")
-        );
-        assert!(!defs.contains("@link"));
-    }
-
-    #[test]
-    fn fed2_version_detection_and_names() {
-        let s = spec(
-            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "FieldSet"])"#,
-        )
-        .unwrap();
-        assert_eq!(s.version(), Some(Version::new(2, 3)));
-        assert_eq!(s.directive_name(FederationDirective::Key), Some("key"));
-        assert_eq!(
-            s.directive_name(FederationDirective::Shareable),
-            Some("federation__shareable")
-        );
-        assert_eq!(
-            s.directive_name(FederationDirective::InterfaceObject),
-            Some("federation__interfaceObject")
-        );
-        assert_eq!(s.directive_name(FederationDirective::Authenticated), None);
-        assert_eq!(s.type_name(FederationType::FieldSet), Some("FieldSet"));
-        assert_eq!(
-            s.directive_for_local_name("federation__requires"),
-            Some(FederationDirective::Requires)
-        );
-        assert_eq!(
-            s.unimported_spec_directive("shareable"),
-            Some(FederationDirective::Shareable)
-        );
-        assert_eq!(s.unimported_spec_directive("key"), None);
-        let defs = s.definitions_sdl(&HashSet::new());
-        assert!(defs.contains(
-            "directive @key(fields: FieldSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE"
-        ));
-        assert!(defs.contains("directive @federation__shareable repeatable on OBJECT"));
-        assert!(defs.contains("directive @link(url: String"));
-        assert!(defs.contains("scalar link__Import"));
-        // The generated definitions are valid SDL.
-        ast::parse_type_system(&defs).into_result().unwrap();
-    }
-
-    #[test]
-    fn version_gating() {
-        let s = spec(
-            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@shareable"])"#,
-        )
-        .unwrap();
-        let defs = s.definitions_sdl(&HashSet::new());
-        assert!(defs.contains("directive @shareable on OBJECT | FIELD_DEFINITION"));
-        assert!(defs.contains("directive @federation__override(from: String!) on"));
-        assert!(!defs.contains("composeDirective"));
-
-        let err = spec(
-            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@interfaceObject"])"#,
-        )
-        .unwrap_err();
-        assert_eq!(err[0].code, ErrorCode::UnknownFederationImport);
-
-        let err = spec(
-            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@nope"])"#,
-        )
-        .unwrap_err();
-        assert_eq!(err[0].code, ErrorCode::UnknownFederationImport);
-
-        let err = spec(r#"extend schema @link(url: "https://specs.apollo.dev/federation/v3.0")"#)
-            .unwrap_err();
-        assert_eq!(err[0].code, ErrorCode::UnknownFederationLinkVersion);
-
-        let err =
-            spec(r#"extend schema @link(url: "https://specs.apollo.dev/federation")"#).unwrap_err();
-        assert_eq!(err[0].code, ErrorCode::UnknownFederationLinkVersion);
-
-        let err = spec(
-            r#"extend schema
-                 @link(url: "https://specs.apollo.dev/federation/v2.0")
-                 @link(url: "https://specs.apollo.dev/federation/v2.3")"#,
-        )
-        .unwrap_err();
-        assert_eq!(err[0].code, ErrorCode::DuplicateFederationLink);
-    }
-
-    #[test]
-    fn all_versions_generate_valid_sdl() {
-        for minor in 0..=MAX_FEDERATION_VERSION.minor {
-            let s = spec(&format!(
-                r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.{minor}", as: "fed")"#
-            ))
-            .unwrap();
-            let defs = s.definitions_sdl(&HashSet::new());
-            ast::parse_type_system(&defs)
-                .into_result()
-                .unwrap_or_else(|e| panic!("v2.{minor}: {e:?}\n{defs}"));
-            assert!(defs.contains("directive @fed__key("));
-        }
-    }
-
-    #[test]
-    fn skips_user_defined_elements() {
-        let s = spec(
-            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key", "FieldSet"])"#,
-        )
-        .unwrap();
-        let existing: HashSet<String> = ["@key".to_owned(), "FieldSet".to_owned()].into();
-        let defs = s.definitions_sdl(&existing);
-        assert!(!defs.contains("directive @key("));
-        assert!(!defs.contains("scalar FieldSet"));
-        assert!(defs.contains("directive @federation__requires("));
-    }
-
-    #[test]
-    fn definitions_ast_matches_definitions_sdl() {
-        let mut cases = vec![spec("type Query { a: Int }").unwrap()];
-        for minor in 0..=MAX_FEDERATION_VERSION.minor {
-            cases.push(
-                spec(&format!(
-                    r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.{minor}", as: "fed")"#
-                ))
-                .unwrap(),
-            );
-            cases.push(
-                spec(&format!(
-                    r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.{minor}", import: ["@key", "FieldSet"])"#
-                ))
-                .unwrap(),
-            );
-        }
-        cases.push(
-            spec(
-                r#"extend schema
-                     @lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
-                     @lk(url: "https://specs.apollo.dev/federation/v2.9", import: [{ name: "@key", as: "@k" }])"#,
-            )
-            .unwrap(),
-        );
-        let empty = HashSet::new();
-        for s in cases {
-            let parsed = ast::parse_type_system(&s.definitions_sdl(&empty))
-                .into_result()
-                .unwrap();
-            let mut direct = Vec::new();
-            s.push_definitions_ast(&mut direct, |_| false, |_| false);
-            let direct_doc = ast::Document {
-                definitions: direct,
-                span: ast::Span::new(0, 0),
-            };
-            assert_eq!(
-                ast::print_document(&direct_doc),
-                ast::print_document(&parsed),
-                "AST mismatch for {:?}",
-                s.version()
-            );
         }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "artemis-macros-impl"
-description = "Expansion logic of artemis-macros over proc_macro2 token streams (resolvers, entities, derives, compile-time SDL checks); an implementation detail of artemis-macros"
+description = "Shared proc_macro2 expansion logic for Artemis proc-macro crates (used by artemis-schema-first, and soon artemis-code-first-macros); lockstep implementation detail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

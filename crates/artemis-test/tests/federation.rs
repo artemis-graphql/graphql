@@ -25,7 +25,7 @@ fn tester() -> Tester {
     let server = Server::builder()
         .sdl(SDL)
         .query("top", |_| Ok(Value::Null))
-        .entity_fn("Product", |_ctx, rep| {
+        .entity("Product", |_ctx, rep| {
             let sku = rep.get("sku").and_then(Value::as_str).map(str::to_owned);
             let upc = rep.get("upc").and_then(Value::as_str).map(str::to_owned);
             Ok(match (sku, upc) {

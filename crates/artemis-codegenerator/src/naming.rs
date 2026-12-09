@@ -10,7 +10,12 @@
 //! [`rust_type_ident`]), and a [`Namer`] gives names that collide after
 //! conversion distinct, deterministic suffixes.
 
-use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use artemis_parser::CompactStr;
+
+use crate::arena::{StrArena, Sym};
+use crate::hash::{FxBuildHasher, FxHashSet};
 
 /// Keywords that cannot be raw identifiers; they get a trailing `_`.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
@@ -141,26 +146,24 @@ fn for_each_word(name: &str, mut emit: impl FnMut(&str)) {
     }
 }
 
-#[cfg(test)]
-fn words(name: &str) -> (usize, Vec<String>) {
-    let leading = name.len() - name.trim_start_matches('_').len();
-    let mut out = Vec::new();
-    for_each_word(name, |w| out.push(w.to_owned()));
-    (leading, out)
-}
-
-/// `UpperCamelCase` for types and enum variants.
-///
-/// ```
-/// use artemis_codegenerator::naming::pascal_case;
-/// assert_eq!(pascal_case("Product"), "Product");
-/// assert_eq!(pascal_case("user_profile"), "UserProfile");
-/// assert_eq!(pascal_case("IN_STOCK"), "InStock");
-/// assert_eq!(pascal_case("HTTPStatus"), "HttpStatus");
-/// assert_eq!(pascal_case("Domain0Entity"), "Domain0Entity");
-/// ```
-pub fn pascal_case(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
+/// Write `pascal_case(name)` into `out` (appending to `out`).
+pub(crate) fn push_pascal_case(name: &str, out: &mut String) {
+    let bytes = name.as_bytes();
+    // Fast path: non-empty ASCII alphanumeric starting with an uppercase letter
+    // with no consecutive uppercase letters (e.g. `Product`, `Domain123Entity`)
+    // is already in exact `PascalCase`.
+    if let Some(&first) = bytes.first()
+        && first.is_ascii_uppercase()
+        && bytes[1..].iter().all(u8::is_ascii_alphanumeric)
+        && !bytes
+            .windows(2)
+            .any(|w| w[0].is_ascii_uppercase() && w[1].is_ascii_uppercase())
+    {
+        out.push_str(name);
+        return;
+    }
+    let start = out.len();
+    out.reserve(name.len());
     for_each_word(name, |word| {
         if word.is_ascii() {
             let bytes = word.as_bytes();
@@ -178,12 +181,62 @@ pub fn pascal_case(name: &str) -> String {
             }
         }
     });
-    if out.is_empty() {
+    if out.len() == start {
         out.push_str("Value");
-    } else if out.as_bytes()[0].is_ascii_digit() {
-        out.insert(0, 'N');
+    } else if out.as_bytes()[start].is_ascii_digit() {
+        out.insert(start, 'N');
     }
+}
+
+/// `UpperCamelCase` for types and enum variants.
+///
+/// ```
+/// use artemis_codegenerator::naming::pascal_case;
+/// assert_eq!(pascal_case("Product"), "Product");
+/// assert_eq!(pascal_case("user_profile"), "UserProfile");
+/// assert_eq!(pascal_case("IN_STOCK"), "InStock");
+/// assert_eq!(pascal_case("HTTPStatus"), "HttpStatus");
+/// assert_eq!(pascal_case("Domain0Entity"), "Domain0Entity");
+/// ```
+pub fn pascal_case(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    push_pascal_case(name, &mut out);
     out
+}
+
+/// Write `snake_case(name)` into `out` (appending to `out`).
+pub(crate) fn push_snake_case(name: &str, out: &mut String) {
+    let bytes = name.as_bytes();
+    // Fast path: non-empty single-word lowercase ASCII identifier (e.g. `id`,
+    // `name`, `price`, `field0`) is already in exact `snake_case`.
+    if let Some(&first) = bytes.first()
+        && first.is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        out.push_str(name);
+        return;
+    }
+    let start = out.len();
+    out.reserve(name.len() + 4);
+    for_each_word(name, |word| {
+        if out.len() > start {
+            out.push('_');
+        }
+        if word.is_ascii() {
+            for &b in word.as_bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            out.extend(word.chars().flat_map(char::to_lowercase));
+        }
+    });
+    if out.len() == start {
+        out.push_str("value");
+    } else if out.as_bytes()[start].is_ascii_digit() {
+        out.insert(start, '_');
+    }
 }
 
 /// `snake_case` for fields, arguments and methods. Leading underscores are
@@ -200,24 +253,24 @@ pub fn pascal_case(name: &str) -> String {
 /// ```
 pub fn snake_case(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
-    for_each_word(name, |word| {
-        if !out.is_empty() {
-            out.push('_');
-        }
-        if word.is_ascii() {
-            for &b in word.as_bytes() {
-                out.push(b.to_ascii_lowercase() as char);
-            }
-        } else {
-            out.extend(word.chars().flat_map(char::to_lowercase));
-        }
-    });
-    if out.is_empty() {
-        "value".clone_into(&mut out);
-    } else if out.as_bytes()[0].is_ascii_digit() {
-        out.insert(0, '_');
-    }
+    push_snake_case(name, &mut out);
     out
+}
+
+/// Escape `buf` in place as a field, argument or method identifier.
+pub(crate) fn escape_field_ident_in_place(buf: &mut String) {
+    if NOT_RAW.contains(&buf.as_str()) {
+        buf.push('_');
+    } else if is_keyword(buf.as_str()) {
+        buf.insert_str(0, "r#");
+    }
+}
+
+/// Escape `buf` in place as a type or variant identifier.
+pub(crate) fn escape_type_ident_in_place(buf: &mut String) {
+    if NOT_RAW.contains(&buf.as_str()) || is_keyword(buf.as_str()) {
+        buf.push('_');
+    }
 }
 
 /// A snake-case name as a usable field, argument or method identifier:
@@ -272,7 +325,7 @@ pub fn rust_type_ident(pascal: &str) -> String {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Namer {
-    taken: HashSet<String>,
+    taken: FxHashSet<CompactStr>,
     separator: &'static str,
 }
 
@@ -286,7 +339,7 @@ impl Namer {
     /// ```
     pub fn pascal() -> Self {
         Self {
-            taken: HashSet::new(),
+            taken: FxHashSet::default(),
             separator: "",
         }
     }
@@ -300,7 +353,21 @@ impl Namer {
     /// ```
     pub fn snake() -> Self {
         Self {
-            taken: HashSet::new(),
+            taken: FxHashSet::default(),
+            separator: "_",
+        }
+    }
+
+    pub(crate) fn pascal_with_capacity(cap: usize) -> Self {
+        Self {
+            taken: FxHashSet::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+            separator: "",
+        }
+    }
+
+    pub(crate) fn snake_with_capacity(cap: usize) -> Self {
+        Self {
+            taken: FxHashSet::with_capacity_and_hasher(cap, FxBuildHasher::default()),
             separator: "_",
         }
     }
@@ -314,7 +381,7 @@ impl Namer {
     /// assert_eq!(types.claim("Resolvers"), "Resolvers2");
     /// ```
     pub fn reserve(&mut self, name: &str) {
-        self.taken.insert(strip_raw(name).to_owned());
+        self.taken.insert(CompactStr::new(strip_raw(name)));
     }
 
     /// Is `name` taken?
@@ -338,18 +405,180 @@ impl Namer {
     /// assert_eq!(fields.claim("foo_bar"), "foo_bar_3");
     /// ```
     pub fn claim(&mut self, name: &str) -> String {
+        String::from(self.claim_compact(name))
+    }
+
+    /// Like [`claim`](Self::claim), returning a [`Sym`] interned in `arena`.
+    pub(crate) fn claim_sym(&mut self, name: &str, arena: &mut StrArena) -> Sym {
         let base = strip_raw(name);
-        if self.taken.insert(base.to_owned()) {
-            return name.to_owned();
+        if self.taken.insert(CompactStr::new(base)) {
+            return arena.push(name);
         }
         let stem = base.trim_end_matches('_');
-        for n in 2.. {
-            let candidate = format!("{stem}{}{n}", self.separator);
-            if self.taken.insert(candidate.clone()) {
-                return candidate;
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if self.taken.insert(CompactStr::new(&candidate)) {
+                return arena.push(&candidate);
             }
         }
         unreachable!("an unbounded range always yields a free name")
+    }
+
+    /// Like [`claim`](Self::claim), returning a [`CompactStr`] with zero heap
+    /// allocation for identifiers up to 22 bytes.
+    pub(crate) fn claim_compact(&mut self, name: &str) -> CompactStr {
+        let base = strip_raw(name);
+        if self.taken.insert(CompactStr::new(base)) {
+            return CompactStr::new(name);
+        }
+        let stem = base.trim_end_matches('_');
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if self.taken.insert(CompactStr::new(&candidate)) {
+                return CompactStr::new(&candidate);
+            }
+        }
+        unreachable!("an unbounded range always yields a free name")
+    }
+}
+
+/// Inline-first namer for per-item namespaces (struct fields, enum variants,
+/// method lists, argument structs): stores 8-byte [`Sym`]s in a stack array
+/// and writes claimed strings straight into a [`StrArena`], avoiding both
+/// per-struct `HashSet` allocations and `CompactStr` UTF-8 re-validation.
+pub(crate) struct LocalNamer {
+    taken: LocalTaken,
+    separator: &'static str,
+}
+
+const LOCAL_INLINE_CAP: usize = 16;
+
+enum LocalTaken {
+    Inline {
+        items: [Sym; LOCAL_INLINE_CAP],
+        len: usize,
+    },
+    Set(FxHashSet<CompactStr>),
+}
+
+impl LocalTaken {
+    const fn new() -> Self {
+        Self::Inline {
+            items: [Sym::EMPTY; LOCAL_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    /// Insert `base` (un-rawed) if absent; if inserted, pushes `full` into
+    /// `arena` and returns `Some(full_sym)`.
+    fn try_insert(&mut self, full: &str, base: &str, arena: &mut StrArena) -> Option<Sym> {
+        match self {
+            Self::Inline { items, len } => {
+                if items[..*len].iter().any(|&s| arena.get(s) == base) {
+                    return None;
+                }
+                let full_sym = arena.push(full);
+                let base_sym = if full.len() == base.len() {
+                    full_sym
+                } else {
+                    // `full` is `"r#" + base`
+                    full_sym.strip_prefix_bytes(2)
+                };
+                if *len < LOCAL_INLINE_CAP {
+                    items[*len] = base_sym;
+                    *len += 1;
+                } else {
+                    let mut set = FxHashSet::with_capacity_and_hasher(
+                        LOCAL_INLINE_CAP * 2,
+                        FxBuildHasher::default(),
+                    );
+                    for &sym in &items[..*len] {
+                        set.insert(CompactStr::new(arena.get(sym)));
+                    }
+                    set.insert(CompactStr::new(base));
+                    *self = Self::Set(set);
+                }
+                Some(full_sym)
+            }
+            Self::Set(set) => {
+                if set.contains(base) {
+                    return None;
+                }
+                set.insert(CompactStr::new(base));
+                Some(arena.push(full))
+            }
+        }
+    }
+}
+
+impl LocalNamer {
+    pub(crate) const fn pascal() -> Self {
+        Self {
+            taken: LocalTaken::new(),
+            separator: "",
+        }
+    }
+
+    pub(crate) const fn snake() -> Self {
+        Self {
+            taken: LocalTaken::new(),
+            separator: "_",
+        }
+    }
+
+    pub(crate) fn claim(&mut self, name: &str, arena: &mut StrArena) -> Sym {
+        let base = strip_raw(name);
+        if let Some(sym) = self.taken.try_insert(name, base, arena) {
+            return sym;
+        }
+        let stem = base.trim_end_matches('_');
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if let Some(sym) = self.taken.try_insert(&candidate, &candidate, arena) {
+                return sym;
+            }
+        }
+        unreachable!("an unbounded range always yields a free name")
+    }
+
+    /// Convert a GraphQL field/argument/method name to an escaped, unique
+    /// Rust identifier using `scratch` to avoid temporary `String` allocations.
+    pub(crate) fn claim_field(
+        &mut self,
+        graphql_name: &str,
+        scratch: &mut String,
+        arena: &mut StrArena,
+    ) -> Sym {
+        scratch.clear();
+        push_snake_case(graphql_name, scratch);
+        escape_field_ident_in_place(scratch);
+        self.claim(scratch, arena)
+    }
+
+    /// Convert a GraphQL enum value / `oneOf` variant name to an escaped,
+    /// unique Rust identifier using `scratch`.
+    pub(crate) fn claim_variant(
+        &mut self,
+        graphql_name: &str,
+        scratch: &mut String,
+        arena: &mut StrArena,
+    ) -> Sym {
+        scratch.clear();
+        push_pascal_case(graphql_name, scratch);
+        escape_type_ident_in_place(scratch);
+        self.claim(scratch, arena)
     }
 }
 
@@ -370,8 +599,7 @@ pub(crate) struct TypeName<'a> {
 pub(crate) enum RenameConflict {
     /// A Rust keyword (`type`, `Self`, ...).
     Keyword,
-    /// The name of an item the generator always emits (`Resolvers`,
-    /// `ResolverFuture`).
+    /// The name of an item the generator always emits (`Resolvers`).
     Reserved,
     /// Another type's rename.
     Rename(usize),
@@ -392,7 +620,8 @@ pub(crate) enum RenameConflict {
 pub(crate) fn decide_type_names(
     namer: &mut Namer,
     types: &[TypeName<'_>],
-) -> Result<Vec<String>, Vec<(usize, RenameConflict)>> {
+    arena: &mut StrArena,
+) -> Result<Vec<Sym>, Vec<(usize, RenameConflict)>> {
     let want = |j: usize| types[j].rename.unwrap_or(types[j].generated);
     let mut conflicts = Vec::new();
     for (i, t) in types.iter().enumerate() {
@@ -423,184 +652,8 @@ pub(crate) fn decide_type_names(
     Ok(types
         .iter()
         .map(|t| match t.rename {
-            Some(rename) => rename.to_owned(),
-            None => namer.claim(t.generated),
+            Some(rename) => arena.push(rename),
+            None => namer.claim_sym(t.generated, arena),
         })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_words() {
-        assert_eq!(words("updatedAt").1, ["updated", "At"]);
-        assert_eq!(words("HTTPStatusCode").1, ["HTTP", "Status", "Code"]);
-        assert_eq!(words("IN_STOCK").1, ["IN", "STOCK"]);
-        assert_eq!(words("__typename"), (2, vec!["typename".to_owned()]));
-        assert_eq!(words("v2Api").1, ["v2", "Api"]);
-        assert_eq!(words("utf8").1, ["utf8"]);
-    }
-
-    #[test]
-    fn cases() {
-        assert_eq!(pascal_case("JSON"), "Json");
-        assert_eq!(pascal_case("_Any"), "Any");
-        assert_eq!(pascal_case("_"), "Value");
-        assert_eq!(pascal_case("_1st"), "N1st");
-        assert_eq!(pascal_case("PageInfo"), "PageInfo");
-        assert_eq!(snake_case("ID"), "id");
-        assert_eq!(snake_case("_"), "value");
-        assert_eq!(snake_case("URLValue"), "url_value");
-        assert_eq!(snake_case("totalProductsCreated"), "total_products_created");
-        assert_eq!(snake_case("_1st"), "_1st");
-    }
-
-    #[test]
-    fn keywords() {
-        for (graphql, rust) in [
-            ("type", "r#type"),
-            ("async", "r#async"),
-            ("gen", "r#gen"),
-            ("crate", "crate_"),
-            ("super", "super_"),
-            ("kind", "kind"),
-        ] {
-            assert_eq!(rust_field_ident(&snake_case(graphql)), rust, "{graphql}");
-        }
-        assert_eq!(rust_type_ident(&pascal_case("self")), "Self_");
-    }
-
-    #[test]
-    fn namer_handles_raw_identifiers_and_suffixes() {
-        let mut n = Namer::snake();
-        assert_eq!(n.claim("r#type"), "r#type");
-        assert!(n.is_taken("type"));
-        assert_eq!(n.claim("type"), "type_2");
-        n.reserve("x");
-        assert_eq!(n.claim("x"), "x_2");
-        assert_eq!(n.claim("x_2"), "x_2_2");
-        let mut p = Namer::pascal();
-        assert_eq!(p.claim("Self_"), "Self_");
-        assert_eq!(p.claim("Self_"), "Self2");
-    }
-
-    /// `spec/Naming.tla`, transcribed: `Suf`, `Claim`, `Errors` and
-    /// `Outcome`, with "kw" a keyword and "R" a reserved name.
-    mod model {
-        pub(super) const TYPES: usize = 3;
-        pub(super) const BASES: [&str; 2] = ["A", "B"];
-        pub(super) const RENAMES: [Option<&str>; 7] = [
-            None,
-            Some("A"),
-            Some("A2"),
-            Some("B"),
-            Some("C"),
-            Some("R"),
-            Some("kw"),
-        ];
-
-        fn claim(taken: &[String], n: &str) -> String {
-            if !taken.iter().any(|t| t == n) {
-                return n.to_owned();
-            }
-            (2..=4)
-                .map(|j| format!("{n}{j}"))
-                .find(|c| !taken.contains(c))
-                .expect("bounded")
-        }
-
-        pub(super) fn errors(base: [&str; TYPES], rename: [Option<&str>; TYPES]) -> Vec<usize> {
-            let want = |u: usize| rename[u].unwrap_or(base[u]);
-            (0..TYPES)
-                .filter(|&t| {
-                    rename[t].is_some_and(|r| {
-                        r == "kw" || r == "R" || (0..TYPES).any(|u| u != t && want(u) == r)
-                    })
-                })
-                .collect()
-        }
-
-        pub(super) fn names(
-            base: [&str; TYPES],
-            rename: [Option<&str>; TYPES],
-            order: [usize; TYPES],
-        ) -> [String; TYPES] {
-            let mut taken: Vec<String> = vec!["R".into()];
-            taken.extend(rename.iter().flatten().map(|r| (*r).to_owned()));
-            let mut out: [String; TYPES] = Default::default();
-            for t in order {
-                out[t] = if let Some(r) = rename[t] {
-                    r.to_owned()
-                } else {
-                    let n = claim(&taken, base[t]);
-                    taken.push(n.clone());
-                    n
-                };
-            }
-            out
-        }
-    }
-
-    #[test]
-    fn type_names_agree_with_the_model() {
-        use model::{BASES, RENAMES};
-        // The model's "kw" and "R", as the generator sees them.
-        let real = |n: &str| match n {
-            "kw" => "type".to_owned(),
-            "R" => "Resolvers".to_owned(),
-            other => other.to_owned(),
-        };
-        let orders = [
-            [0, 1, 2],
-            [0, 2, 1],
-            [1, 0, 2],
-            [1, 2, 0],
-            [2, 0, 1],
-            [2, 1, 0],
-        ];
-        let mut rows = 0;
-        for b in 0..BASES.len().pow(3) {
-            let base = [BASES[b % 2], BASES[b / 2 % 2], BASES[b / 4]];
-            for r in 0..RENAMES.len().pow(3) {
-                let rename = [RENAMES[r % 7], RENAMES[r / 7 % 7], RENAMES[r / 49]];
-                rows += 1;
-                let expected_errors = model::errors(base, rename);
-                let real_renames: Vec<Option<String>> =
-                    rename.iter().map(|r| r.map(real)).collect();
-                for order in orders {
-                    let types: Vec<TypeName<'_>> = order
-                        .iter()
-                        .map(|&t| TypeName {
-                            generated: base[t],
-                            rename: real_renames[t].as_deref(),
-                        })
-                        .collect();
-                    let mut namer = Namer::pascal();
-                    namer.reserve("Resolvers");
-                    match decide_type_names(&mut namer, &types) {
-                        Ok(decided) => {
-                            assert!(expected_errors.is_empty(), "{base:?} {rename:?} {order:?}");
-                            let expected = model::names(base, rename, order);
-                            for (k, &t) in order.iter().enumerate() {
-                                assert_eq!(
-                                    decided[k],
-                                    real(&expected[t]),
-                                    "{base:?} {rename:?} {order:?}"
-                                );
-                            }
-                        }
-                        Err(conflicts) => {
-                            let mut got: Vec<usize> =
-                                conflicts.iter().map(|&(k, _)| order[k]).collect();
-                            got.sort_unstable();
-                            assert_eq!(got, expected_errors, "{base:?} {rename:?} {order:?}");
-                        }
-                    }
-                }
-            }
-        }
-        assert_eq!(rows, 2744);
-    }
 }

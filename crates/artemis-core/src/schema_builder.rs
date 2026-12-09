@@ -288,6 +288,27 @@ impl SchemaBuilder {
         self
     }
 
+    /// Register a synchronous field resolver closure returning [`crate::ResolvedValue`]
+    /// (with optional local-context updates) for `type_name.field_name`.
+    pub fn sync_scoped_resolver<F>(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(
+                crate::resolver::ResolveContext<'_>,
+            ) -> Result<crate::local_context::ResolvedValue, crate::error::FieldError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.resolvers
+            .register_sync_scoped(type_name, field_name, f);
+        self
+    }
+
     /// Register an async field resolver closure for `type_name.field_name`.
     pub fn async_resolver<F, Fut>(
         mut self,
@@ -300,6 +321,26 @@ impl SchemaBuilder {
         Fut: std::future::Future<Output = Result<Value, crate::error::FieldError>> + Send + 'static,
     {
         self.resolvers.register_async(type_name, field_name, f);
+        self
+    }
+
+    /// Register an async field resolver closure returning [`crate::ResolvedValue`]
+    /// (with optional local-context updates) for `type_name.field_name`.
+    pub fn async_scoped_resolver<F, Fut>(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(crate::resolver::ResolveContext<'_>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<
+                Output = Result<crate::local_context::ResolvedValue, crate::error::FieldError>,
+            > + Send
+            + 'static,
+    {
+        self.resolvers
+            .register_async_scoped(type_name, field_name, f);
         self
     }
 

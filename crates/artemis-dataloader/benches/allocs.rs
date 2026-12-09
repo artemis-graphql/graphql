@@ -48,7 +48,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
 #[derive(Clone, Copy, Default)]
 struct IdentityLoader;
 
-impl BatchLoader<u64> for IdentityLoader {
+impl BatchLoader for IdentityLoader {
+    type Key = u64;
     type Value = u64;
     type Error = ();
 
@@ -143,9 +144,9 @@ fn main() {
             .with_named("a", DataLoader::new(IdentityLoader))
             .with_named("b", DataLoader::new(IdentityLoader))
             .with_named("c", DataLoader::new(IdentityLoader));
-        let la = registry.get_named::<u64, IdentityLoader>("a").unwrap();
-        let lb = registry.get_named::<u64, IdentityLoader>("b").unwrap();
-        let lc = registry.get_named::<u64, IdentityLoader>("c").unwrap();
+        let la = registry.get_named::<IdentityLoader>("a").unwrap();
+        let lb = registry.get_named::<IdentityLoader>("b").unwrap();
+        let lc = registry.get_named::<IdentityLoader>("c").unwrap();
 
         let mut futs = Vec::with_capacity(1_000);
         for (i, &k) in medium_keys.iter().enumerate() {

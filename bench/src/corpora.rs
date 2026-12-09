@@ -681,15 +681,6 @@ pub mod json {
         out
     }
 
-    /// A whole POST body (`query`, `operationName` and a
-    /// [`large_variables`] object of `count` items).
-    pub fn large_request(count: usize) -> String {
-        format!(
-            r#"{{"query":"mutation Import($input: [ItemInput!]!) {{ import(input: $input) {{ count }} }}","operationName":"Import","variables":{}}}"#,
-            large_variables(count)
-        )
-    }
-
     /// An array of `count` strings of 40–200 bytes: mostly ASCII prose,
     /// every fourth with escapes (`\"`, `\n`, `\\`, `\u00e9`, a surrogate
     /// pair) and every fifth with raw multi-byte UTF-8.

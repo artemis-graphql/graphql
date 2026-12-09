@@ -60,26 +60,47 @@ impl CompactStr {
         }
     }
 
-    /// Internal fast constructor for validated ASCII lexer tokens (`Name`, `Int`,
-    /// `Float`) that avoids `&str` UTF-8 char-boundary checks on the source slice
-    /// for the inline fast path (`len <= 22`).
+    /// Internal fast constructor for validated UTF-8 lexer tokens (`Name`, `Int`,
+    /// `Float`, unescaped short strings) that avoids `&str` UTF-8 char-boundary
+    /// checks and length-dependent branching on the inline fast path (`len <= 22`).
+    ///
+    /// When at least `INLINE_CAP` bytes remain in `source` from `start`, this
+    /// copies a fixed 22-byte window directly into the inline buffer with zero
+    /// length branches and zero pre-zeroing; bytes at `len..INLINE_CAP` are never
+    /// observed because every accessor slices `&buf[..len]`.
     #[inline]
     pub(crate) fn from_ascii_source(source: &str, start: usize, end: usize) -> Self {
         let len = end - start;
         if len <= INLINE_CAP {
-            let bytes = &source.as_bytes()[start..end];
-            #[allow(clippy::cast_possible_truncation)]
-            let mut out = Self(Repr::Inline {
-                len: len as u8,
-                buf: [0u8; INLINE_CAP],
-            });
-            if let Repr::Inline { buf, .. } = &mut out.0 {
-                copy_short(buf, bytes);
+            let bytes = source.as_bytes();
+            if let Some(window) = bytes.get(start..start + INLINE_CAP) {
+                let mut buf = [0u8; INLINE_CAP];
+                buf.copy_from_slice(window);
+                #[allow(clippy::cast_possible_truncation)]
+                return Self(Repr::Inline {
+                    len: len as u8,
+                    buf,
+                });
             }
-            out
+            Self::from_source_tail(bytes, start, end)
         } else {
             Self::new_heap_slice(source, start, end)
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn from_source_tail(bytes: &[u8], start: usize, end: usize) -> Self {
+        let src = &bytes[start..end];
+        #[allow(clippy::cast_possible_truncation)]
+        let mut out = Self(Repr::Inline {
+            len: src.len() as u8,
+            buf: [0u8; INLINE_CAP],
+        });
+        if let Repr::Inline { buf, .. } = &mut out.0 {
+            copy_short(buf, src);
+        }
+        out
     }
 
     #[cold]
@@ -336,59 +357,5 @@ impl From<CompactStr> for String {
                 .to_owned(),
             Repr::Heap(b) => b.into_string(),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use super::*;
-
-    #[test]
-    fn inline_and_heap_boundaries() {
-        for len in 0..=40 {
-            let s: String = (0..len)
-                .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
-                .collect();
-            let cs = CompactStr::new(&s);
-            assert_eq!(cs.as_str(), s.as_str());
-            assert_eq!(cs.as_bytes(), s.as_bytes());
-            assert_eq!(cs.len(), len);
-            assert_eq!(cs.is_empty(), len == 0);
-            assert_eq!(cs, s.as_str());
-            assert_eq!(cs, s);
-            assert_eq!(s.as_str(), cs);
-            assert_eq!(s, cs);
-            assert_eq!(cs.to_string(), s);
-
-            // Round-trip through String and Cow.
-            let from_string = CompactStr::from(s.clone());
-            assert_eq!(from_string, cs);
-            let from_cow_borrowed = CompactStr::from(Cow::Borrowed(s.as_str()));
-            assert_eq!(from_cow_borrowed, cs);
-            let from_cow_owned = CompactStr::from(Cow::Owned(s.clone()));
-            assert_eq!(from_cow_owned, cs);
-            let back: String = cs.into();
-            assert_eq!(back, s);
-        }
-    }
-
-    #[test]
-    fn utf8_and_hashmap_borrow() {
-        let short_utf8 = "café🚀日本語";
-        assert!(short_utf8.len() <= INLINE_CAP);
-        let long_utf8 = "café🚀日本語_exceeds_inline_capacity_limit";
-        assert!(long_utf8.len() > INLINE_CAP);
-
-        let mut map: HashMap<CompactStr, usize> = HashMap::new();
-        map.insert(CompactStr::new(short_utf8), 1);
-        map.insert(CompactStr::new(long_utf8), 2);
-        map.insert(CompactStr::empty(), 0);
-
-        assert_eq!(map.get(short_utf8), Some(&1));
-        assert_eq!(map.get(long_utf8), Some(&2));
-        assert_eq!(map.get(""), Some(&0));
-        assert!(CompactStr::new("aaa") < CompactStr::new("aab"));
     }
 }

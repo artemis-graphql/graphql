@@ -1,10 +1,108 @@
 //! Runtime GraphQL value representation and JSON serialization helpers (decoding lives in [`crate::json`]).
 
+use std::any::Any;
 use std::fmt;
+use std::sync::Arc;
 
 use artemis_parser as ast;
 
 use crate::map::OrderedMap;
+
+/// A single field value read from a [`TypedObject`] by GraphQL field name.
+///
+/// Scalar leaves borrow directly from the struct (`Str`, `Enum`, `Int`,
+/// `Float`, `Boolean`, `Null`) with zero intermediate allocations.
+#[derive(Debug)]
+pub enum ObjectField<'a> {
+    /// GraphQL `null`.
+    Null,
+    /// GraphQL `Boolean`.
+    Boolean(bool),
+    /// GraphQL `Int` (or 64-bit integer scalar).
+    Int(i64),
+    /// GraphQL `Float`.
+    Float(f64),
+    /// Borrowed GraphQL `String` / `ID` / string scalar.
+    Str(&'a str),
+    /// Borrowed GraphQL `Enum` value name.
+    Enum(&'a str),
+    /// Borrowed nested [`Value`].
+    Value(&'a Value),
+    /// Materialized owned [`Value`] (for lists, nested objects, etc.).
+    Owned(Value),
+}
+
+impl ObjectField<'_> {
+    /// Convert this field into an owned [`Value`].
+    #[inline]
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Boolean(b) => Value::Boolean(b),
+            Self::Int(i) => Value::Int(i),
+            Self::Float(f) => Value::Float(f),
+            Self::Str(s) => Value::String(s.to_owned()),
+            Self::Enum(e) => Value::Enum(e.to_owned()),
+            Self::Value(v) => v.clone(),
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+/// A typed Rust object carried directly inside [`Value::Typed`].
+///
+/// Carrying the domain struct directly in an `Arc<dyn TypedObject>` lets the
+/// executor resolve default GraphQL fields without allocating an intermediate
+/// `OrderedMap<String, Value>`, lets child resolvers borrow `&T` or `Arc<T>`
+/// in O(1) via downcasting, and guarantees `#[graphql(internal)]` /
+/// `#[graphql(skip)]` fields never reach a response.
+pub trait TypedObject: Any + Send + Sync {
+    /// Concrete GraphQL object type name (used for `__typename`, federation
+    /// `_entities`, and default abstract type resolution).
+    fn type_name(&self) -> &'static str;
+
+    /// Read a visible GraphQL field by name, returning `None` if this object
+    /// has no visible field of that name.
+    fn field(&self, name: &str) -> Option<ObjectField<'_>>;
+
+    /// Move a visible GraphQL field out of `self` when the executor owns the
+    /// sole `Arc` reference (`Arc::get_mut`), avoiding cloning `String` /
+    /// `Vec` / `Value` fields into the response map.
+    ///
+    /// Defaults to calling [`TypedObject::field`] and converting to an owned
+    /// [`Value`].
+    #[inline]
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        self.field(name).map(ObjectField::into_value)
+    }
+
+    /// Materialize every visible GraphQL field into an [`OrderedMap`] (used
+    /// for fallback JSON rendering, `PartialEq`, and `Debug`).
+    fn to_value_object(&self) -> OrderedMap<String, Value>;
+
+    /// Clone `self` into a fresh `Arc<dyn TypedObject>` when the concrete type
+    /// implements `Clone`, preserving typed identity and internal fields on
+    /// nested objects. Defaults to `None`.
+    #[inline]
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        None
+    }
+
+    /// Upcast to `&dyn Any` for O(1) concrete-type downcasting (`&T`).
+    fn as_any(&self) -> &(dyn Any + Send + Sync);
+
+    /// Upcast `Arc<Self>` to `Arc<dyn Any + Send + Sync>` for O(1) `Arc<T>`
+    /// downcasting without cloning `T`.
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
+}
+
+impl fmt::Debug for dyn TypedObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple(self.type_name())
+            .field(&self.to_value_object())
+            .finish()
+    }
+}
 
 /// A dynamically typed GraphQL runtime value (used for inputs, variables,
 /// resolver return values, and execution responses).
@@ -27,7 +125,13 @@ pub enum Value {
     List(Vec<Value>),
     /// GraphQL object / input object / response map preserving field insertion order.
     Object(OrderedMap<String, Value>),
+    /// Typed Rust object carried directly without intermediate map/key allocations.
+    Typed(Arc<dyn TypedObject>),
 }
+
+const _: () = assert!(
+    std::mem::size_of::<Arc<dyn TypedObject>>() <= std::mem::size_of::<OrderedMap<String, Value>>()
+);
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
@@ -39,6 +143,12 @@ impl PartialEq for Value {
             (Self::String(a), Self::String(b)) | (Self::Enum(a), Self::Enum(b)) => a == b,
             (Self::List(a), Self::List(b)) => a == b,
             (Self::Object(a), Self::Object(b)) => a == b,
+            (Self::Typed(a), Self::Typed(b)) => {
+                Arc::ptr_eq(a, b) || a.to_value_object() == b.to_value_object()
+            }
+            (Self::Typed(a), Self::Object(b)) | (Self::Object(b), Self::Typed(a)) => {
+                a.to_value_object() == *b
+            }
             _ => false,
         }
     }
@@ -162,6 +272,47 @@ impl Value {
         }
     }
 
+    /// Return the underlying [`TypedObject`] if [`Value::Typed`].
+    #[inline]
+    pub const fn as_typed(&self) -> Option<&Arc<dyn TypedObject>> {
+        match self {
+            Self::Typed(obj) => Some(obj),
+            _ => None,
+        }
+    }
+
+    /// Downcast a [`Value::Typed`] to `&T` in O(1) without allocating.
+    #[inline]
+    pub fn downcast_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        match self {
+            Self::Typed(obj) => obj.as_any().downcast_ref::<T>(),
+            _ => None,
+        }
+    }
+
+    /// Downcast a [`Value::Typed`] to a cloned `Arc<T>` in O(1) without
+    /// cloning `T`.
+    #[inline]
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        match self {
+            Self::Typed(obj) if obj.as_any().is::<T>() => {
+                Arc::clone(obj).into_any_arc().downcast::<T>().ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Read a visible object field by name from either [`Value::Object`] or
+    /// [`Value::Typed`].
+    #[inline]
+    pub fn get_field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match self {
+            Self::Object(map) => map.get(name).map(ObjectField::Value),
+            Self::Typed(obj) => obj.field(name),
+            _ => None,
+        }
+    }
+
     /// Convert a constant AST [`ast::Value`] into a runtime [`Value`].
     ///
     /// Returns `None` if the AST value contains a variable reference or an
@@ -232,6 +383,15 @@ impl Value {
                 }
             }
             Self::Object(map) => {
+                let entries = map.as_slice();
+                let mut total = 2 + entries.len().saturating_sub(1);
+                for (k, v) in entries {
+                    total += k.len() + 3 + v.estimate_json_size();
+                }
+                total
+            }
+            Self::Typed(obj) => {
+                let map = obj.to_value_object();
                 let entries = map.as_slice();
                 let mut total = 2 + entries.len().saturating_sub(1);
                 for (k, v) in entries {
@@ -963,6 +1123,20 @@ impl<O: JsonOut> JsonSink<O> {
                 }
                 self.push_ascii(b'}');
             }
+            Value::Typed(obj) => {
+                let map = obj.to_value_object();
+                self.push_ascii(b'{');
+                let slice = map.as_slice();
+                if let Some(((k0, v0), rest)) = slice.split_first() {
+                    self.write_json_key_colon(k0);
+                    self.write_value(v0);
+                    for (k, v) in rest {
+                        self.write_json_comma_key_colon(k);
+                        self.write_value(v);
+                    }
+                }
+                self.push_ascii(b'}');
+            }
         }
     }
 }
@@ -1009,6 +1183,19 @@ fn write_const_value(value: &Value, out: &mut String) {
             out.push(']');
         }
         Value::Object(map) => {
+            out.push('{');
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(k);
+                out.push_str(": ");
+                write_const_value(v, out);
+            }
+            out.push('}');
+        }
+        Value::Typed(obj) => {
+            let map = obj.to_value_object();
             out.push('{');
             for (i, (k, v)) in map.iter().enumerate() {
                 if i > 0 {

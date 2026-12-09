@@ -242,10 +242,10 @@ fn explicit_root_type_names_are_followed() {
 fn type_resolvers() {
     let err = build_err(
         library()
-            .type_resolver_fn("Book", |_, _, _| None)
-            .type_resolver_fn("Nodes", |_, _, _| None)
-            .type_resolver_fn("SearchResult", |_, _, _| Some("Book".to_owned()))
-            .type_resolver_fn("SearchResult", |_, _, _| Some("Book".to_owned())),
+            .type_resolver("Book", |_, _, _| None)
+            .type_resolver("Nodes", |_, _, _| None)
+            .type_resolver("SearchResult", |_, _, _| Some("Book".to_owned()))
+            .type_resolver("SearchResult", |_, _, _| Some("Book".to_owned())),
     );
     assert_eq!(
         problems(&err),
@@ -257,7 +257,7 @@ fn type_resolvers() {
     );
 }
 
-#[allow(clippy::unnecessary_wraps)] // must match the scalar_fn signature
+#[allow(clippy::unnecessary_wraps)] // must match the scalar signature
 fn identity(v: &Value) -> Result<Value, artemis_server::Error> {
     Ok(v.clone())
 }
@@ -266,11 +266,11 @@ fn identity(v: &Value) -> Result<Value, artemis_server::Error> {
 fn scalars() {
     let err = build_err(
         library()
-            .scalar_fn("Date", identity, identity)
-            .scalar_fn("Date", identity, identity)
-            .scalar_fn("String", identity, identity)
-            .scalar_fn("Genre", identity, identity)
-            .scalar_fn("Dat", identity, identity),
+            .scalar("Date", identity, identity)
+            .scalar("Date", identity, identity)
+            .scalar("String", identity, identity)
+            .scalar("Genre", identity, identity)
+            .scalar("Dat", identity, identity),
     );
     assert_eq!(
         problems(&err),
@@ -299,7 +299,7 @@ fn scalars() {
     );
     library()
         .requirements(strict)
-        .scalar_fn("Date", identity, identity)
+        .scalar("Date", identity, identity)
         .build()
         .expect("implemented");
 }
@@ -357,7 +357,8 @@ const SUBGRAPH: &str = r#"
 #[derive(Clone)]
 struct UserLoader;
 
-impl BatchLoader<String> for UserLoader {
+impl BatchLoader for UserLoader {
+    type Key = String;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -382,13 +383,11 @@ fn subgraph() -> ServerBuilder {
 fn entity_resolvers() {
     let err = build_err(
         subgraph()
-            .entity_fn("User", |_, rep| Ok(rep.into_value()))
-            .entity_fn("User", |_, rep| Ok(rep.into_value()))
-            .entity_fn("Review", |_, rep| Ok(rep.into_value()))
-            .entity_fn("Query", |_, rep| Ok(rep.into_value()))
-            .entity_loader::<String, UserLoader>("Usr", |rep| {
-                rep.get("id").and_then(Value::as_str).map(str::to_owned)
-            }),
+            .entity("User", |_, rep| Ok(rep.into_value()))
+            .entity("User", |_, rep| Ok(rep.into_value()))
+            .entity("Review", |_, rep| Ok(rep.into_value()))
+            .entity("Query", |_, rep| Ok(rep.into_value()))
+            .entity_loader::<UserLoader>("Usr", "id"),
     );
     assert_eq!(
         problems(&err),
@@ -410,14 +409,93 @@ fn entity_resolvers() {
     );
 
     let server = subgraph()
-        .loader(|| DataLoader::new(UserLoader))
-        .entity_loader::<String, UserLoader>("User", |rep| {
-            rep.get("id").and_then(Value::as_str).map(str::to_owned)
-        })
+        .loader_factory(|| DataLoader::new(UserLoader))
+        .entity_loader::<UserLoader>("User", "id")
         .entity_from_representation("Product")
         .build()
         .expect("every resolvable entity has a resolver");
     assert!(server.is_federated());
+}
+
+#[test]
+fn entity_loader_rejects_non_key_field() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean }
+        type Product @key(fields: "sku") @key(fields: "id legacy") @key(fields: "externalId", resolvable: false) {
+            sku: ID!
+            id: ID!
+            legacy: String!
+            externalId: ID!
+            name: String!
+        }
+        type User @key(fields: "id") { id: ID! email: String! }
+    "#;
+
+    // Non-key field that exists on the type, plus a typo of a key field.
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("ok", |_| Ok(true))
+            .loader(UserLoader)
+            .loader_factory_named("users", || DataLoader::new(UserLoader))
+            .entity_loader::<UserLoader>("Product", "name")
+            .entity_loader_named::<UserLoader>("User", "users", "di"),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::NotAnEntityKey, Some("Product.name".to_owned())),
+            (C::NotAnEntityKey, Some("User.di".to_owned())),
+        ]
+    );
+    let product_msg = &err.diagnostics[0].message;
+    assert!(
+        product_msg.contains("\"Product\"")
+            && product_msg.contains("\"name\"")
+            && product_msg.contains(r#"@key(fields: "sku")"#)
+            && product_msg.contains(r#"@key(fields: "id legacy")"#),
+        "{product_msg}"
+    );
+    let user_msg = &err.diagnostics[1].message;
+    assert!(
+        user_msg.contains("\"User\"")
+            && user_msg.contains("\"di\"")
+            && user_msg.contains(r#"@key(fields: "id")"#)
+            && user_msg.contains(r#"Did you mean "id"?"#),
+        "{user_msg}"
+    );
+
+    // A field that only appears in a `resolvable: false` @key is rejected too.
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("ok", |_| Ok(true))
+            .loader(UserLoader)
+            .entity_loader::<UserLoader>("Product", "externalId")
+            .entity_from_representation("User"),
+    );
+    assert_eq!(
+        problems(&err),
+        [(C::NotAnEntityKey, Some("Product.externalId".to_owned()))]
+    );
+    let msg = &err.diagnostics[0].message;
+    assert!(
+        msg.contains("resolvable @key")
+            && msg.contains("\"externalId\"")
+            && msg.contains(r#"@key(fields: "sku")"#),
+        "{msg}"
+    );
+
+    // Any top-level field of a resolvable @key is accepted.
+    Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .loader(UserLoader)
+        .entity_loader::<UserLoader>("Product", "sku")
+        .entity_loader::<UserLoader>("User", "id")
+        .build()
+        .expect("valid key fields build");
 }
 
 #[test]
@@ -486,10 +564,10 @@ fn duplicate_loaders_app_data_and_error_mappers() {
 
     let err = build_err(
         library()
-            .loader(|| DataLoader::new(UserLoader))
-            .batch_loader(UserLoader)
-            .loader_named("a", || DataLoader::new(UserLoader))
-            .loader_named("a", || DataLoader::new(UserLoader))
+            .loader_factory(|| DataLoader::new(UserLoader))
+            .loader(UserLoader)
+            .loader_factory_named("a", || DataLoader::new(UserLoader))
+            .loader_factory_named("a", || DataLoader::new(UserLoader))
             .app_data(1_u8)
             .app_data(2_u8)
             .error_mapper(|_: &MyError| FieldError::new("x"))
@@ -519,7 +597,7 @@ fn every_problem_is_reported_in_one_build() {
             .resolver("Query", "zzz", |_| Ok(1))
             .resolver("Query", "c", |_| Ok(1))
             .resolver("Query", "c", |_| Ok(2))
-            .scalar_fn("Int", identity, identity)
+            .scalar("Int", identity, identity)
             .directive("nope", |_: &artemis_server::DirectiveSite<'_>, r| Ok(r))
             .app_data(1_u8)
             .app_data(1_u8),

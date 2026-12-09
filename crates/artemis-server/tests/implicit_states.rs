@@ -17,7 +17,8 @@ use common::{build_err, json, problems};
 #[derive(Clone)]
 struct Users;
 
-impl BatchLoader<String> for Users {
+impl BatchLoader for Users {
+    type Key = String;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -35,7 +36,8 @@ impl BatchLoader<String> for Users {
 #[derive(Clone)]
 struct Accounts;
 
-impl BatchLoader<String> for Accounts {
+impl BatchLoader for Accounts {
+    type Key = String;
     type Value = Value;
     type Error = FieldError;
     fn load(
@@ -44,10 +46,6 @@ impl BatchLoader<String> for Accounts {
     ) -> impl Future<Output = Result<HashMap<String, Value>, FieldError>> + Send {
         std::future::ready(Ok(HashMap::new()))
     }
-}
-
-fn user_id(rep: &artemis_server::Representation) -> Option<String> {
-    rep.get("id").and_then(Value::as_str).map(str::to_owned)
 }
 
 /// `NoNoiseOnIncompleteSdl`: an SDL file that cannot be read leaves the
@@ -194,8 +192,8 @@ fn a_named_entity_loader_is_verified_with_its_types() {
         Server::builder()
             .sdl(SUBGRAPH)
             .query("a", |_| Ok(1))
-            .loader_named("users", || DataLoader::new(Accounts))
-            .entity_loader_named::<String, Users>("User", "users", user_id),
+            .loader_factory_named("users", || DataLoader::new(Accounts))
+            .entity_loader_named::<Users>("User", "users", "id"),
     );
     assert_eq!(
         problems(&err),
@@ -210,8 +208,8 @@ fn a_named_entity_loader_is_verified_with_its_types() {
     let server = Server::builder()
         .sdl(SUBGRAPH)
         .query("a", |_| Ok(1))
-        .loader_named("users", || DataLoader::new(Users))
-        .entity_loader_named::<String, Users>("User", "users", user_id)
+        .loader_factory_named("users", || DataLoader::new(Users))
+        .entity_loader_named::<Users>("User", "users", "id")
         .build()
         .expect("the named loader has the entity resolver's types");
     assert_eq!(
@@ -220,5 +218,22 @@ fn a_named_entity_loader_is_verified_with_its_types() {
             r#"{ _entities(representations: [{__typename: "User", id: "7"}]) { ... on User { id } } }"#
         ),
         r#"{"data":{"_entities":[{"id":"7"}]}}"#
+    );
+
+    let server_with_key = Server::builder()
+        .sdl(SUBGRAPH)
+        .query("a", |_| Ok(1))
+        .loader_factory_named("users", || DataLoader::new(Users))
+        .entity_loader_named_with_key::<Users>("User", "users", |rep| {
+            rep.get("id").and_then(Value::as_str).map(str::to_owned)
+        })
+        .build()
+        .expect("named entity loader with custom key closure builds");
+    assert_eq!(
+        json(
+            &server_with_key,
+            r#"{ _entities(representations: [{__typename: "User", id: "9"}]) { ... on User { id } } }"#
+        ),
+        r#"{"data":{"_entities":[{"id":"9"}]}}"#
     );
 }

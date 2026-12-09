@@ -43,9 +43,8 @@
 //!
 //! ```
 //! use artemis_axum::GraphQL;
-//! use artemis_server::{Request, Server};
+//! use artemis_server::Server;
 //! use axum::Router;
-//! use axum::http::request::Parts;
 //! use tower::ServiceExt;
 //!
 //! struct Locale(String);
@@ -53,7 +52,7 @@
 //! let server = Server::builder()
 //!     .sdl("type Query { greeting: String! }")
 //!     .query("greeting", |ctx| {
-//!         Ok(match ctx.data::<Locale>().map(|l| l.0.as_str()) {
+//!         Ok(match ctx.data_opt::<Locale>().map(|l| l.0.as_str()) {
 //!             Some("fr") => "Bonjour",
 //!             _ => "Hello",
 //!         })
@@ -61,7 +60,7 @@
 //!     .build()
 //!     .expect("valid server");
 //!
-//! let graphql = GraphQL::new(server).context(|parts: &Parts, request: Request| {
+//! let graphql = GraphQL::new(server).context(|parts, request| {
 //!     let locale = parts.headers.get("accept-language").and_then(|v| v.to_str().ok());
 //!     Ok(request.data(Locale(locale.unwrap_or("en").to_owned())))
 //! });
@@ -175,6 +174,7 @@ mod extract;
 mod format;
 #[cfg(feature = "graphiql")]
 pub mod graphiql;
+mod hook;
 mod lifecycle;
 mod multipart;
 mod params;
@@ -191,6 +191,7 @@ pub mod ws;
 
 pub use extract::{GraphQLRequest, federated_trace_request};
 pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};
+pub use hook::{ContextOutput, marker};
 pub use rejection::GraphQLRejection;
 pub use response::GraphQLResponse;
 #[cfg(feature = "sse")]

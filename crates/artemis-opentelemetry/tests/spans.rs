@@ -126,7 +126,7 @@ where
             ])
         })
         .resolver("Item", "computed", |ctx| {
-            let id: i64 = ctx.parent_as("id")?;
+            let id: i64 = ctx.parent_field("id")?;
             Ok(format!("item-{id}"))
         })
         .mutation("renameUser", |ctx| {
@@ -353,7 +353,7 @@ async fn cancelled_query_and_subscription_close_all_open_spans() {
 
     let server = Server::builder()
         .sdl("type Query { hang: String! } type Subscription { forever: Int! }")
-        .query_async("hang", move |_| {
+        .query("hang", move |_| {
             let entered = Arc::clone(&entered_clone);
             let gate = Arc::clone(&gate_clone);
             async move {
@@ -408,10 +408,10 @@ async fn incoming_traceparent_and_resolver_outbound_span_propagation_through_axu
 
     let server = Server::builder()
         .sdl("type Query { callDownstream: String! }")
-        .query_async("callDownstream", move |ctx| {
+        .query("callDownstream", move |ctx| {
             let tracer = outbound_tracer.clone();
             let req_trace_id = ctx
-                .data::<RequestTraceContext>()
+                .data_opt::<RequestTraceContext>()
                 .map(|c| c.span_context().trace_id().to_string());
             async move {
                 // Inside the async resolver, `current_context()` and
@@ -642,7 +642,7 @@ async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
         })
         .resolver("Nested", "computed", |ctx| {
             let label = ctx
-                .parent()
+                .parent_value()
                 .as_object()
                 .and_then(|o| o.get("label"))
                 .and_then(Value::as_str)
@@ -707,7 +707,7 @@ async fn noop_tracer_skips_field_work_and_exposes_request_trace_context() {
         .sdl("type Query { ping: String! }")
         .query("ping", move |ctx| {
             if ctx
-                .data::<artemis_opentelemetry::RequestTraceContext>()
+                .data_opt::<artemis_opentelemetry::RequestTraceContext>()
                 .is_some()
             {
                 saw_flag.store(true, Ordering::SeqCst);
@@ -733,7 +733,7 @@ async fn timeout_marks_request_and_execute_spans_cancelled() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_millis(25)))
-        .query_async("slow", |_| async {
+        .query("slow", |_| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok("never")
         })

@@ -11,21 +11,23 @@
 //! Compare with `artemis_example_subgraph::server`:
 //!
 //! - the build script generates [`schema`] from `schema/inventory.graphql`:
-//!   a struct per object type (`schema::Product`, `schema::Warehouse`,
-//!   `schema::Viewer`), an argument struct per field with arguments
+//!   type aliases binding `schema::Product`, `schema::Warehouse`, and
+//!   `schema::Viewer` directly to the shared domain structs (via
+//!   `Config::map_type`), an argument struct per field with arguments
 //!   (`schema::QueryProductArgs`), the `Product` entity key
 //!   (`schema::ProductKey`), and a resolver trait per type that needs code
 //!   (`schema::QueryResolvers`, `schema::MutationResolvers`,
 //!   `schema::SubscriptionResolvers`, `schema::ProductResolvers`,
 //!   `schema::ProductEntity`);
 //! - [`InventoryResolvers`] implements those traits with typed arguments,
-//!   parents and results: leaving a method out, or giving it the wrong
-//!   signature, does not compile;
+//!   typed parents (`&Product` via `Ctx::parent::<Product>()`), and domain
+//!   results — no converter functions or field-by-field copies: leaving a
+//!   method out, or giving it the wrong signature, does not compile;
 //! - `schema::register` adds the SDL, the `DateTime` coercion and every
 //!   resolver in one [`Registration`](artemis_server::Registration);
-//! - `SubscriptionResolvers::stock_changed` returns the store's changes as
-//!   a typed `EventStream<schema::Product>`, and `QueryResolvers::products`
-//!   (`Config::list_stream`) the stream of its items.
+//! - `SubscriptionResolvers::stock_changed` returns the store's changes as an
+//!   unboxed stream of `Product`s, and `QueryResolvers::products`
+//!   (`Config::list_stream`) returns the stream of its items directly.
 //!
 //! The transports (GraphQL over HTTP and SSE at `/graphql`, WebSocket at
 //! `/graphql/ws`) are the hand-written example's [`routes`].
@@ -34,59 +36,22 @@
 
 use std::sync::Arc;
 
-use artemis_axum::ws::Shutdown;
-use artemis_server::{
-    Ctx, EntityCtx, Error, EventStream, FromValue, IntoValue, Server, Value, codes,
-};
+use artemis_axum::Shutdown;
+use artemis_server::stream::{Stream, iter};
+use artemis_server::{Ctx, EntityCtx, Error, Server, StreamItem, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
-    Inventory, InventoryError, ProductLoader, SCHEMA, USER_HEADER, Viewer, WarehouseLoader, routes,
-    serve_with,
+    DateTime, Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer,
+    Warehouse, WarehouseLoader, routes, serve_with,
 };
 
 include!(concat!(env!("OUT_DIR"), "/artemis_schema.rs"));
 
 use schema::{
-    MutationRestockArgs, Product, ProductKey, ProductRef, QueryProductArgs, QueryProductsArgs,
-    ResolverFuture, SubscriptionStockChangedArgs, Warehouse,
+    MutationRestockArgs, ProductKey, QueryProductArgs, QueryProductsArgs,
+    SubscriptionStockChangedArgs,
 };
-
-/// An instant, in seconds since the Unix epoch: the Rust type of the
-/// `DateTime` scalar (`Config::scalar` in `build.rs`). Its conversions are
-/// to and from the scalar's internal value (an `Int`); the registered
-/// coercion turns that into RFC 3339 on the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DateTime(pub i64);
-
-impl FromValue for DateTime {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        i64::from_value(value).map(Self)
-    }
-}
-
-impl IntoValue for DateTime {
-    fn into_value(self) -> Value {
-        Value::Int(self.0)
-    }
-}
-
-/// A store record as the generated `Product`.
-fn product(record: &artemis_example_subgraph::Product) -> Product {
-    Product {
-        sku: record.sku.clone(),
-        name: record.name.clone(),
-        stock: i32::try_from(record.stock).unwrap_or(i32::MAX),
-        updated_at: DateTime(record.updated_at),
-        warehouse_code: record.warehouse.clone(),
-    }
-}
-
-/// A product as the shared product loader returns it (a `Value`), as the
-/// generated `Product`.
-fn loaded_product(value: Option<&Value>) -> Result<Option<Product>, Error> {
-    value.map(Product::from_value).transpose()
-}
 
 /// The subgraph's resolvers.
 pub struct InventoryResolvers;
@@ -94,9 +59,12 @@ pub struct InventoryResolvers;
 impl schema::QueryResolvers for InventoryResolvers {
     /// Through this request's product loader, so `_entities` and `product`
     /// share one batch and cache.
-    fn product(&self, ctx: &Ctx<'_>, args: QueryProductArgs) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { loaded_product(loader?.load(args.sku).await?.as_ref()) })
+    async fn product(
+        &self,
+        ctx: &Ctx<'_>,
+        args: QueryProductArgs,
+    ) -> Result<Option<Product>, Error> {
+        Ok(ctx.loader::<ProductLoader>()?.load(args.sku).await?)
     }
 
     /// An async list (`Config::list_stream`): the stream of its items.
@@ -104,81 +72,63 @@ impl schema::QueryResolvers for InventoryResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: QueryProductsArgs,
-    ) -> Result<EventStream<Product>, Error> {
-        let first = match args.first {
-            None => 10,
-            Some(n) => usize::try_from(n).map_err(|_| {
-                Error::new("argument \"first\": expected non-negative Int, found Int")
-                    .with_code(codes::BAD_USER_INPUT)
-            })?,
-        };
-        let inventory = ctx.try_data::<Inventory>()?;
-        let products = inventory.list(first, args.updated_since.map(|d| d.0));
-        let items: Vec<_> = products.iter().map(|p| Ok(product(p))).collect();
-        Ok(Box::pin(artemis_server::stream::iter(items)))
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
+        let products = ctx
+            .data::<Inventory>()?
+            .list(args.first.unwrap_or(10), args.updated_since);
+        Ok(iter(products))
     }
 
-    fn me(&self, ctx: &Ctx<'_>) -> Result<Option<schema::Viewer>, Error> {
-        Ok(ctx
-            .data::<Viewer>()
-            .map(|v| schema::Viewer { id: v.id.clone() }))
+    fn me(&self, ctx: &Ctx<'_>) -> Result<Option<Viewer>, Error> {
+        Ok(ctx.data_opt::<Viewer>().cloned())
     }
 }
 
 impl schema::MutationResolvers for InventoryResolvers {
     fn restock(&self, ctx: &Ctx<'_>, args: MutationRestockArgs) -> Result<Product, Error> {
-        if ctx.data::<Viewer>().is_none() {
+        if ctx.data_opt::<Viewer>().is_none() {
             return Err(
                 Error::new(format!("restocking requires the {USER_HEADER} header"))
                     .with_code(codes::UNAUTHENTICATED),
             );
         }
-        let record = ctx
-            .try_data::<Inventory>()?
-            .restock(&args.sku, i64::from(args.quantity))?;
-        Ok(product(&record))
+        Ok(ctx.data::<Inventory>()?.restock(&args.sku, args.quantity)?)
     }
 }
 
 impl schema::SubscriptionResolvers for InventoryResolvers {
-    /// The store's stock changes, as generated `Product`s.
+    /// The store's stock changes as shared `Product`s.
     fn stock_changed(
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionStockChangedArgs,
-    ) -> Result<EventStream<Product>, Error> {
-        let changes = ctx
-            .try_data::<Inventory>()?
-            .stock_changes(args.sku, |record| Ok(product(record)));
-        Ok(Box::pin(changes))
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
+        Ok(ctx
+            .data::<Inventory>()?
+            .stock_changes(args.sku, Product::clone))
     }
 }
 
 impl schema::ProductResolvers for InventoryResolvers {
     /// A product's warehouse, batched per level by the warehouse loader;
-    /// the parent carries the warehouse code (`Config::extra_field`).
-    fn warehouse(&self, ctx: &Ctx<'_>, parent: ProductRef<'_>) -> ResolverFuture<Warehouse> {
-        let loader = ctx.loader::<String, WarehouseLoader>();
-        let code = parent.warehouse_code().map(str::to_owned);
-        Box::pin(async move {
-            let code = code?;
-            let warehouse = loader?.load(code.clone()).await?;
-            let warehouse = warehouse
-                .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))?;
-            Warehouse::from_value(&warehouse)
-        })
+    /// receives `&Product` via the typed-parent fast path (`Ctx::parent`).
+    async fn warehouse(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<Warehouse, Error> {
+        let code = &parent.warehouse;
+        ctx.loader::<WarehouseLoader>()?
+            .load(code.clone())
+            .await?
+            .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
     }
 }
 
 impl schema::ProductEntity for InventoryResolvers {
     /// `Product` entities by SKU, through the product loader.
-    fn resolve_reference(
+    async fn resolve_reference(
         &self,
         ctx: &EntityCtx<'_>,
         key: ProductKey,
-    ) -> ResolverFuture<Option<Product>> {
-        let loader = ctx.loader::<String, ProductLoader>();
-        Box::pin(async move { loaded_product(loader?.load(key.sku).await?.as_ref()) })
+    ) -> Result<Option<Product>, Error> {
+        Ok(ctx.loader::<ProductLoader>()?.load(key.sku).await?)
     }
 }
 
@@ -188,8 +138,8 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .batch_loader(ProductLoader(Arc::clone(inventory)))
-        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
+        .loader(ProductLoader(Arc::clone(inventory)))
+        .loader(WarehouseLoader(Arc::clone(inventory)))
         .map_error::<InventoryError>()
         .register(schema::register(InventoryResolvers))
         .build()

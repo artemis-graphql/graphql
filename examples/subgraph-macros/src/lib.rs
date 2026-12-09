@@ -1,5 +1,5 @@
 //! The example inventory subgraph of `artemis-example-subgraph`, with its
-//! registrations written with `artemis-macros` instead of by hand.
+//! registrations written with `artemis-schema-first` instead of by hand.
 //!
 //! Everything except the registrations — the store, the dataloaders, the
 //! domain error, the `DateTime` coercion and the SDL — is shared with the
@@ -10,8 +10,9 @@
 //! Compare [`server`] with `artemis_example_subgraph::server`:
 //!
 //! - resolver functions take typed GraphQL arguments, injected data
-//!   (`#[data]`), dataloaders and parent fields (`#[parent("...")]`) as
-//!   parameters instead of pulling them out of a `Ctx`;
+//!   (`#[data]`), dataloaders and typed parents (`#[parent] product: &Product`)
+//!   as parameters instead of pulling them out of a `Ctx`, and return domain
+//!   structs deriving [`SimpleObject`](artemis_schema_first::SimpleObject);
 //! - `#[resolvers]` turns the impl block into one
 //!   [`Registration`](artemis_server::Registration), registered with
 //!   `ServerBuilder::register`;
@@ -31,36 +32,32 @@
 
 use std::sync::Arc;
 
-use artemis_axum::ws::Shutdown;
+use artemis_axum::Shutdown;
 use artemis_dataloader::DataLoader;
-use artemis_example_subgraph::datetime;
+use artemis_schema_first::resolvers;
 use artemis_server::stream::{Iter, Stream, iter};
-use artemis_server::{Error, Scalar, Server, Value, codes, resolvers};
+use artemis_server::{Error, Id, Server, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
-    Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer,
-    WarehouseLoader, routes, serve_with,
+    DateTime, Inventory, InventoryError, Product, ProductLoader, SCHEMA, USER_HEADER, Viewer,
+    Warehouse, WarehouseLoader, routes, serve_with,
 };
-
-/// An instant, in seconds since the Unix epoch; RFC 3339 on the wire.
-#[derive(Scalar, Debug, Clone, Copy, PartialEq, Eq)]
-#[graphql(serialize = datetime::serialize, parse = datetime::parse_value)]
-pub struct DateTime(pub i64);
 
 /// The subgraph's resolvers.
 pub struct InventoryResolvers;
 
 #[resolvers]
+#[entity(Product, key = "sku", loader = ProductLoader)]
 impl InventoryResolvers {
     /// A product by SKU, through this request's product loader (so
     /// `_entities` and `product` share one batch and cache).
     #[query]
     async fn product(
-        sku: String,
-        products: DataLoader<String, ProductLoader>,
-    ) -> Result<Option<Value>, Error> {
-        Ok(products.load(sku).await?)
+        sku: Id,
+        products: DataLoader<ProductLoader>,
+    ) -> Result<Option<Product>, Error> {
+        Ok(products.load(sku.into_inner()).await?)
     }
 
     /// Products in SKU order, as an async list: with `@stream` each is
@@ -70,59 +67,54 @@ impl InventoryResolvers {
         first: Option<usize>,
         updated_since: Option<DateTime>,
         #[data] inventory: &Inventory,
-    ) -> Iter<std::vec::IntoIter<Value>> {
-        let products = inventory.list(first.unwrap_or(10), updated_since.map(|d| d.0));
-        iter(products.iter().map(Product::to_value).collect::<Vec<_>>())
+    ) -> Iter<std::vec::IntoIter<Product>> {
+        iter(inventory.list(first.unwrap_or(10), updated_since))
     }
 
     /// The caller, if the request names one.
     #[query]
-    fn me(#[data] viewer: Option<&Viewer>) -> Option<Value> {
-        viewer.map(|v| Value::object([("id", Value::from(v.id.as_str()))]))
+    fn me(#[data] viewer: Option<&Viewer>) -> Option<Viewer> {
+        viewer.cloned()
     }
 
     /// Add stock; requires a caller.
     #[mutation]
     fn restock(
-        sku: String,
+        sku: Id,
         quantity: i64,
         #[data] viewer: Option<&Viewer>,
         #[data] inventory: &Inventory,
-    ) -> Result<Value, Error> {
+    ) -> Result<Product, Error> {
         if viewer.is_none() {
             return Err(
                 Error::new(format!("restocking requires the {USER_HEADER} header"))
                     .with_code(codes::UNAUTHENTICATED),
             );
         }
-        Ok(inventory.restock(&sku, quantity)?.to_value())
+        Ok(inventory.restock(&sku, quantity)?)
     }
 
     /// Each product as `restock` changes it (only `sku`'s when given).
     #[subscription]
     fn stock_changed(
-        sku: Option<String>,
+        sku: Option<Id>,
         #[data] inventory: &Inventory,
-    ) -> impl Stream<Item = Value> + Send + use<> {
-        inventory.stock_changes(sku, Product::to_value)
+    ) -> impl Stream<Item = Product> + Send + use<> {
+        inventory.stock_changes(sku.map(Id::into_inner), Product::clone)
     }
 
     /// A product's warehouse, batched per level by the warehouse loader.
     #[resolver(Product)]
     async fn warehouse(
-        #[parent("warehouseCode")] code: String,
-        warehouses: DataLoader<String, WarehouseLoader>,
-    ) -> Result<Value, Error> {
+        #[parent] product: &Product,
+        warehouses: DataLoader<WarehouseLoader>,
+    ) -> Result<Warehouse, Error> {
         warehouses
-            .load(code.clone())
+            .load(product.warehouse.clone())
             .await?
-            .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
-    }
-
-    /// `Product` entities: the `sku` key is the product loader's key.
-    #[entity(Product, loader = ProductLoader)]
-    fn product_reference(sku: String) -> String {
-        sku
+            .ok_or_else(|| {
+                Error::internal_message(format!("warehouse {} is missing", product.warehouse))
+            })
     }
 }
 
@@ -133,8 +125,8 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .batch_loader(ProductLoader(Arc::clone(inventory)))
-        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
+        .loader(ProductLoader(Arc::clone(inventory)))
+        .loader(WarehouseLoader(Arc::clone(inventory)))
         .map_error::<InventoryError>()
         .register((DateTime::register_scalar, InventoryResolvers))
         .build()

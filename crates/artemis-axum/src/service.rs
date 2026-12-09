@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use artemis_core::{TimeoutFuture, resolve_timeout};
+use artemis_core::{TimeoutBudget, TimeoutFuture, Timer, resolve_timeout};
 use artemis_server::{
     Request, Server, persisted_query_not_supported_response, request_timeout_response,
 };
@@ -23,6 +23,7 @@ use crate::extract::{
     GetParams, body_event, decode_get, early_rejection, federated_trace_request, finish_decoding,
     query_event,
 };
+use crate::hook::{ContextOutput, marker};
 use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, negotiate};
 use crate::params;
 use crate::rejection::GraphQLRejection;
@@ -39,11 +40,12 @@ pub const DEFAULT_SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::fro
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
-type SyncContextFn = dyn Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync;
-type AsyncContextFn = dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
+pub(crate) type SyncContextFn = dyn Fn(Parts, Request) -> Result<Request, Response> + Send + Sync;
+pub(crate) type AsyncContextFn =
+    dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
 
 #[derive(Clone)]
-enum ContextHook {
+pub(crate) enum ContextHook {
     Sync(Arc<SyncContextFn>),
     Async(Arc<AsyncContextFn>),
 }
@@ -53,22 +55,21 @@ enum ContextHook {
 ///
 /// ```
 /// use artemis_axum::GraphQL;
-/// use artemis_server::{Request, Server, persisted_query_not_supported_response};
+/// use artemis_server::Server;
 /// use axum::Router;
-/// use axum::http::request::Parts;
 ///
 /// struct UserId(String);
 ///
 /// let server = Server::builder()
 ///     .sdl("type Query { me: String }")
-///     .query("me", |ctx| Ok(ctx.data::<UserId>().map(|u| u.0.clone())))
+///     .query("me", |ctx| Ok(ctx.data_opt::<UserId>().map(|u| u.0.clone())))
 ///     .build()
 ///     .unwrap();
 ///
 /// let graphql = GraphQL::new(server)
 ///     .body_limit(64 * 1024)
 ///     // Runs for every request after it is decoded, before execution.
-///     .context(|parts: &Parts, request: Request| {
+///     .context(|parts, request| {
 ///         Ok(match parts.headers.get("x-user-id").and_then(|v| v.to_str().ok()) {
 ///             Some(id) => request.data(UserId(id.to_owned())),
 ///             None => request,
@@ -177,9 +178,8 @@ enum ContextHook {
 ///   merged result in one response: a client that cannot read a stream
 ///   still gets everything, without the directives' effect on timing.
 ///
-/// Cloning is cheap (reference-counted).
 #[derive(Clone)]
-pub struct GraphQL {
+struct GraphQLConfig {
     server: Server,
     body_limit: usize,
     timeout: Option<Duration>,
@@ -195,20 +195,27 @@ pub struct GraphQL {
     shutdown: Option<crate::Shutdown>,
 }
 
+/// Cloning is cheap (reference-counted).
+#[derive(Clone)]
+pub struct GraphQL {
+    config: Arc<GraphQLConfig>,
+}
+
 impl fmt::Debug for GraphQL {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let c = &self.config;
         let mut s = f.debug_struct("GraphQL");
-        s.field("server", &self.server)
-            .field("body_limit", &self.body_limit)
-            .field("timeout", &self.timeout)
-            .field("context", &self.context.is_some())
-            .field("multipart", &self.multipart);
+        s.field("server", &c.server)
+            .field("body_limit", &c.body_limit)
+            .field("timeout", &c.timeout)
+            .field("context", &c.context.is_some())
+            .field("multipart", &c.multipart);
         #[cfg(feature = "graphiql")]
-        s.field("graphiql", &self.graphiql);
+        s.field("graphiql", &c.graphiql);
         #[cfg(feature = "sse")]
-        s.field("sse", &self.sse)
-            .field("sse_keep_alive", &self.sse_keep_alive)
-            .field("shutdown", &self.shutdown.is_some());
+        s.field("sse", &c.sse)
+            .field("sse_keep_alive", &c.sse_keep_alive)
+            .field("shutdown", &c.shutdown.is_some());
         s.finish()
     }
 }
@@ -218,33 +225,39 @@ impl GraphQL {
     /// hook.
     pub fn new(server: Server) -> Self {
         Self {
-            server,
-            body_limit: DEFAULT_BODY_LIMIT,
-            timeout: None,
-            context: None,
-            #[cfg(feature = "graphiql")]
-            graphiql: true,
-            multipart: true,
-            #[cfg(feature = "sse")]
-            sse: true,
-            #[cfg(feature = "sse")]
-            sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
-            #[cfg(feature = "sse")]
-            shutdown: None,
+            config: Arc::new(GraphQLConfig {
+                server,
+                body_limit: DEFAULT_BODY_LIMIT,
+                timeout: None,
+                context: None,
+                #[cfg(feature = "graphiql")]
+                graphiql: true,
+                multipart: true,
+                #[cfg(feature = "sse")]
+                sse: true,
+                #[cfg(feature = "sse")]
+                sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
+                #[cfg(feature = "sse")]
+                shutdown: None,
+            }),
         }
     }
 
+    fn with(mut self, f: impl FnOnce(&mut GraphQLConfig)) -> Self {
+        f(Arc::make_mut(&mut self.config));
+        self
+    }
+
     /// The server requests are executed on.
-    pub const fn server(&self) -> &Server {
-        &self.server
+    pub fn server(&self) -> &Server {
+        &self.config.server
     }
 
     /// Set the maximum POST body size in bytes (default
     /// [`DEFAULT_BODY_LIMIT`]); larger bodies get `413 Payload Too Large`.
     #[must_use]
-    pub const fn body_limit(mut self, limit: usize) -> Self {
-        self.body_limit = limit;
-        self
+    pub fn body_limit(self, limit: usize) -> Self {
+        self.with(|c| c.body_limit = limit)
     }
 
     /// Set a per-endpoint HTTP request timeout (default `None`: inherits
@@ -259,31 +272,25 @@ impl GraphQL {
     ///
     /// Pass `None` to fall back to [`Server::timeout`].
     #[must_use]
-    pub const fn timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.timeout = timeout;
-        self
+    pub fn timeout(self, timeout: Option<Duration>) -> Self {
+        self.with(|c| c.timeout = timeout)
     }
 
-    /// Set a synchronous context hook. It receives the HTTP request parts
-    /// (method, URI, headers, and extensions set by earlier middleware —
-    /// e.g. an authenticated user) and the decoded
-    /// [`artemis_server::Request`], and returns the request with any
-    /// request data attached ([`artemis_server::Request::data`]) — or an
-    /// HTTP response to send instead (e.g. `401`).
+    /// Set a context hook, synchronous or asynchronous. It receives the
+    /// HTTP request [`Parts`] (method, URI, headers, and extensions set by
+    /// earlier middleware — e.g. an authenticated user) by value and the
+    /// decoded [`artemis_server::Request`], and returns either:
     ///
+    /// - `Result<Request, Response>` synchronously (zero future boxing or
+    ///   per-request allocation), or
+    /// - a `Send + 'static` future resolving to `Result<Request, Response>`
+    ///   (for lookups that await, like validating a token remotely; because
+    ///   `parts` is owned it may be used across `.await`).
+    ///
+    /// Returning `Ok(request)` proceeds to execution with any attached
+    /// request data ([`artemis_server::Request::data`]); returning
+    /// `Err(response)` sends that HTTP response instead (e.g. `401`).
     /// Replaces a previously set hook.
-    #[must_use]
-    pub fn context<F>(mut self, hook: F) -> Self
-    where
-        F: Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync + 'static,
-    {
-        self.context = Some(ContextHook::Sync(Arc::new(hook)));
-        self
-    }
-
-    /// Set an asynchronous context hook (for lookups that await, like
-    /// validating a token against a remote service). It takes ownership of
-    /// the request parts; see [`GraphQL::context`].
     ///
     /// ```
     /// # use artemis_axum::GraphQL;
@@ -298,7 +305,16 @@ impl GraphQL {
     /// }
     ///
     /// # let server = Server::builder().sdl("type Query { a: Int }").query("a", |_| Ok(1)).build().unwrap();
-    /// let graphql = GraphQL::new(server).context_async(|parts, request| async move {
+    /// // Synchronous hook (no future boxed).
+    /// let sync_graphql = GraphQL::new(server.clone()).context(|parts, request| {
+    ///     Ok(match parts.headers.get("x-user").and_then(|v| v.to_str().ok()) {
+    ///         Some(name) => request.data(User(name.to_owned())),
+    ///         None => request,
+    ///     })
+    /// });
+    ///
+    /// // Asynchronous hook: same method and parameter shape, async body.
+    /// let async_graphql = GraphQL::new(server).context(|parts, request| async move {
     ///     let token = parts.headers.get("authorization").and_then(|v| v.to_str().ok());
     ///     match token {
     ///         None => Ok(request),
@@ -308,17 +324,17 @@ impl GraphQL {
     ///         },
     ///     }
     /// });
+    /// # let _ = (sync_graphql, async_graphql);
     /// ```
     #[must_use]
-    pub fn context_async<F, Fut>(mut self, hook: F) -> Self
+    pub fn context<F, Out, M>(self, hook: F) -> Self
     where
-        F: Fn(Parts, Request) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Request, Response>> + Send + 'static,
+        F: Fn(Parts, Request) -> Out + Send + Sync + 'static,
+        Out: ContextOutput<M>,
+        M: marker::Sealed,
     {
-        self.context = Some(ContextHook::Async(Arc::new(move |parts, request| {
-            Box::pin(hook(parts, request))
-        })));
-        self
+        let built = Out::into_hook(hook, marker::Token(()));
+        self.with(|c| c.context = Some(built.hook))
     }
 
     /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
@@ -327,9 +343,8 @@ impl GraphQL {
     /// feature is enabled.
     #[cfg(feature = "graphiql")]
     #[must_use]
-    pub const fn graphiql(mut self, enabled: bool) -> Self {
-        self.graphiql = enabled;
-        self
+    pub fn graphiql(self, enabled: bool) -> Self {
+        self.with(|c| c.graphiql = enabled)
     }
 
     /// Answer queries and mutations whose `Accept` lists `multipart/mixed`
@@ -338,9 +353,8 @@ impl GraphQL {
     /// Off, such a request is negotiated as if `multipart/mixed` were not
     /// listed: it gets the complete, merged result in a GraphQL JSON type.
     #[must_use]
-    pub const fn multipart(mut self, enabled: bool) -> Self {
-        self.multipart = enabled;
-        self
+    pub fn multipart(self, enabled: bool) -> Self {
+        self.with(|c| c.multipart = enabled)
     }
 
     /// Answer requests that accept `text/event-stream` with an event stream
@@ -349,9 +363,8 @@ impl GraphQL {
     /// listed (`406` if nothing else is acceptable).
     #[cfg(feature = "sse")]
     #[must_use]
-    pub const fn sse(mut self, enabled: bool) -> Self {
-        self.sse = enabled;
-        self
+    pub fn sse(self, enabled: bool) -> Self {
+        self.with(|c| c.sse = enabled)
     }
 
     /// Send a keep-alive comment (`:`) on an idle event stream every
@@ -359,9 +372,8 @@ impl GraphQL {
     /// proxies do not time it out.
     #[cfg(feature = "sse")]
     #[must_use]
-    pub fn sse_keep_alive(mut self, interval: Option<std::time::Duration>) -> Self {
-        self.sse_keep_alive = interval.filter(|d| !d.is_zero());
-        self
+    pub fn sse_keep_alive(self, interval: Option<std::time::Duration>) -> Self {
+        self.with(|c| c.sse_keep_alive = interval.filter(|d| !d.is_zero()))
     }
 
     /// End every event stream with a `complete` event, and every
@@ -371,17 +383,16 @@ impl GraphQL {
     /// responses, finishes; see [`crate::Shutdown`].
     #[cfg(feature = "sse")]
     #[must_use]
-    pub fn shutdown(mut self, shutdown: crate::Shutdown) -> Self {
-        self.shutdown = Some(shutdown);
-        self
+    pub fn shutdown(self, shutdown: crate::Shutdown) -> Self {
+        self.with(|c| c.shutdown = Some(shutdown))
     }
 
     /// Whether event streams may be negotiated.
     #[allow(clippy::unused_self)]
-    const fn event_streams(&self) -> bool {
+    fn event_streams(&self) -> bool {
         #[cfg(feature = "sse")]
         {
-            self.sse
+            self.config.sse
         }
         #[cfg(not(feature = "sse"))]
         {
@@ -401,11 +412,13 @@ impl GraphQL {
         B::Error: Into<BoxError>,
     {
         let (parts, body) = request.into_parts();
-        if parts.method == Method::HEAD {
+        let is_head = parts.method == Method::HEAD;
+        let response = self.respond(parts, body).await;
+        if is_head {
             // RFC 9110 §9.3.2: the response GET would get, without content.
-            without_body(self.respond(parts, body).await)
+            without_body(response)
         } else {
-            self.respond(parts, body).await
+            response
         }
     }
 
@@ -416,7 +429,7 @@ impl GraphQL {
     fn page_candidate(&self, method: MethodKind, query_string: Option<&str>) -> bool {
         #[cfg(feature = "graphiql")]
         {
-            self.graphiql
+            self.config.graphiql
                 && method == MethodKind::Safe
                 && !query_string.is_some_and(params::has_query_key)
         }
@@ -432,10 +445,11 @@ impl GraphQL {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
-        let effective_timeout = self.timeout.or_else(|| self.server.timeout());
+        let effective_timeout = self.config.timeout.or_else(|| self.config.server.timeout());
         let budget = effective_timeout.and_then(|t| resolve_timeout(None, Some(t)));
         let timer = if budget.is_some() {
-            self.server
+            self.config
+                .server
                 .timer()
                 .cloned()
                 .or_else(crate::timer::transport_timer)
@@ -448,12 +462,12 @@ impl GraphQL {
             &parts.headers,
             self.page_candidate(method, parts.uri.query()),
             self.event_streams(),
-            self.multipart,
+            self.config.multipart,
         );
         let stage = Stage::Received(method).on(Event::Negotiated(negotiation));
         let (stage, decoded) = match stage {
             Stage::DecodingQuery(_) => {
-                let decoded = decode_get(parts.uri.query(), Some(&self.server));
+                let decoded = decode_get(parts.uri.query(), Some(&self.config.server));
                 let Some(event) = query_event(&decoded) else {
                     unreachable!("the check is never pending with a server")
                 };
@@ -465,20 +479,9 @@ impl GraphQL {
                 if let Err(rejection) = checked {
                     (stage, Err(rejection))
                 } else {
-                    let read_result = if let Some(b) = budget {
-                        if b.is_expired() {
-                            Err(GraphQLRejection::request_timeout())
-                        } else {
-                            match TimeoutFuture::new(self.read_body(&parts, body), b, timer.clone())
-                                .await
-                            {
-                                Ok(res) => res,
-                                Err(_) => Err(GraphQLRejection::request_timeout()),
-                            }
-                        }
-                    } else {
-                        self.read_body(&parts, body).await
-                    };
+                    let read_result = self
+                        .read_body_timed(&parts, body, budget, timer.clone())
+                        .await;
                     let decoded = match read_result {
                         Ok(body) => params::from_json_body(&body),
                         Err(rejection) => Err(rejection),
@@ -500,22 +503,77 @@ impl GraphQL {
         };
         let stage = Stage::Decoded(delivery);
         let mut request = self.attach_federated_trace(&parts.headers, params.into_request());
+        // GET and HEAD may not run a mutation: the server refuses one it
+        // resolves after the check above could see it (a persisted
+        // operation registered since, a custom resolver).
+        method.restrict(&mut request);
         if let Some(b) = budget {
             request.deadline = Some(b.deadline);
-            if self.timeout.is_some() {
-                request.timeout = self.timeout;
+            if self.config.timeout.is_some() {
+                request.timeout = self.config.timeout;
             }
         }
-        let hooked = match &self.context {
-            None => Ok(request),
-            Some(ContextHook::Sync(hook)) => hook(&parts, request),
+        // Drop `parts` before execution so the incoming `HeaderMap` / `Uri`
+        // do not stay live across `execute_stage().await` (nor bloat the
+        // future's state machine across execution).
+        let hooked = self
+            .run_context_hook(parts, request, budget, effective_timeout, timer)
+            .await;
+        let stage = stage.on(Event::Context(hooked.is_ok()));
+        match hooked {
+            Ok(r) => request = r,
+            Err(response) => return response,
+        }
+        // Again after the hook, which may have replaced the request.
+        method.restrict(&mut request);
+        self.execute_stage(stage, request).await
+    }
+
+    async fn read_body_timed<B>(
+        &self,
+        parts: &Parts,
+        body: B,
+        budget: Option<TimeoutBudget>,
+        timer: Option<Arc<dyn Timer>>,
+    ) -> Result<Bytes, GraphQLRejection>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        if let Some(b) = budget {
+            if b.is_expired() {
+                return Err(GraphQLRejection::request_timeout());
+            }
+            match TimeoutFuture::new(self.read_body(parts, body), b, timer).await {
+                Ok(res) => res,
+                Err(_) => Err(GraphQLRejection::request_timeout()),
+            }
+        } else {
+            self.read_body(parts, body).await
+        }
+    }
+
+    async fn run_context_hook(
+        &self,
+        parts: Parts,
+        request: Request,
+        budget: Option<TimeoutBudget>,
+        effective_timeout: Option<Duration>,
+        timer: Option<Arc<dyn Timer>>,
+    ) -> Result<Request, Response> {
+        match &self.config.context {
+            None => {
+                drop(parts);
+                Ok(request)
+            }
+            Some(ContextHook::Sync(hook)) => hook(parts, request),
             Some(ContextHook::Async(hook)) => {
                 if let Some(b) = budget {
                     let rem = resolve_timeout(Some(b.deadline), effective_timeout).unwrap_or(b);
                     if rem.is_expired() {
                         Err(timeout_http_response())
                     } else {
-                        match TimeoutFuture::new(hook(parts, request), rem, timer.clone()).await {
+                        match TimeoutFuture::new(hook(parts, request), rem, timer).await {
                             Ok(res) => res,
                             Err(_) => Err(timeout_http_response()),
                         }
@@ -524,21 +582,15 @@ impl GraphQL {
                     hook(parts, request).await
                 }
             }
-        };
-        let stage = stage.on(Event::Context(hooked.is_ok()));
-        match hooked {
-            Ok(r) => request = r,
-            Err(response) => return response,
         }
-        self.execute_stage(stage, request).await
     }
 
     async fn execute_stage(&self, stage: Stage, mut request: Request) -> Response {
         if request.timer.is_none()
-            && self.server.timer().is_none()
+            && self.config.server.timer().is_none()
             && (request.timeout.is_some()
                 || request.deadline.is_some()
-                || self.server.timeout().is_some())
+                || self.config.server.timeout().is_some())
         {
             request.timer = crate::timer::transport_timer();
         }
@@ -546,20 +598,15 @@ impl GraphQL {
         // `documentId`) to a server that resolves none is answered with
         // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
         // fall back cleanly to full queries.
-        let unsupported = params::unsupported_persisted(&request, &self.server);
+        let unsupported = params::unsupported_persisted(&request, &self.config.server);
         match stage {
             Stage::Executing(Delivery::Single(_)) => {
                 let response = if unsupported {
                     persisted_query_not_supported_response()
                 } else {
-                    self.server.execute(request).await
+                    self.config.server.execute(request).await
                 };
-                match stage.on(Event::Executed(Outcome::of(&response))) {
-                    Stage::Done(reply @ Reply::Executed { .. }) => {
-                        crate::response::reply_response(reply, &response)
-                    }
-                    stage => unreachable!("after execution: {stage:?}"),
-                }
+                finish_executed(stage.on(Event::of_response(&response)), &response)
             }
             #[cfg(feature = "sse")]
             Stage::Executing(Delivery::EventStream) => {
@@ -568,15 +615,22 @@ impl GraphQL {
                 let stream = if unsupported {
                     artemis_server::ResponseStream::once(persisted_query_not_supported_response())
                 } else {
-                    match self.server.subscribe(request).await {
+                    match self.config.server.subscribe(request).await {
                         Ok(stream) => stream,
+                        // A GET's mutation, refused by the server: `405`, as
+                        // the decode-time check answers it, not an event.
+                        Err(response) if Event::of_response(&response) == Event::Refused => {
+                            return finish_executed(stage.on(Event::Refused), &response);
+                        }
                         Err(response) => artemis_server::ResponseStream::once(response),
                     }
                 };
                 match stage.on(Event::Streamed) {
-                    Stage::Done(Reply::EventStream) => {
-                        crate::sse::response(stream, self.sse_keep_alive, self.shutdown.as_ref())
-                    }
+                    Stage::Done(Reply::EventStream) => crate::sse::response(
+                        stream,
+                        self.config.sse_keep_alive,
+                        self.config.shutdown.as_ref(),
+                    ),
                     stage => unreachable!("after subscribing: {stage:?}"),
                 }
             }
@@ -584,29 +638,26 @@ impl GraphQL {
                 let result = if unsupported {
                     Err(persisted_query_not_supported_response())
                 } else {
-                    self.server.execute_incremental(request).await
+                    self.config.server.execute_incremental(request).await
                 };
                 match result {
                     Ok(stream) => match stage.on(Event::Streamed) {
                         Stage::Done(Reply::Multipart) => crate::multipart::response(
                             stream,
                             #[cfg(feature = "sse")]
-                            self.shutdown.as_ref(),
+                            self.config.shutdown.as_ref(),
                         ),
                         stage => unreachable!("after executing: {stage:?}"),
                     },
                     // A request error has no payloads: one GraphQL response.
                     Err(response) => {
-                        let outcome = match Outcome::of(&response) {
-                            Outcome::Data => Outcome::RequestError,
-                            outcome => outcome,
-                        };
-                        match stage.on(Event::Executed(outcome)) {
-                            Stage::Done(reply @ Reply::Executed { .. }) => {
-                                crate::response::reply_response(reply, &response)
+                        let event = match Event::of_response(&response) {
+                            Event::Executed(Outcome::Data) => {
+                                Event::Executed(Outcome::RequestError)
                             }
-                            stage => unreachable!("after executing: {stage:?}"),
-                        }
+                            event => event,
+                        };
+                        finish_executed(stage.on(event), &response)
                     }
                 }
             }
@@ -615,7 +666,7 @@ impl GraphQL {
     }
 
     fn attach_federated_trace(&self, headers: &http::HeaderMap, request: Request) -> Request {
-        if self.server.has_federated_tracing()
+        if self.config.server.has_federated_tracing()
             && let Some(trace) = federated_trace_request(headers)
         {
             return request.data(trace);
@@ -628,17 +679,18 @@ impl GraphQL {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
+        let limit = self.config.body_limit;
         let declared = parts
             .headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|len| len > self.body_limit as u64) {
-            return Err(GraphQLRejection::payload_too_large(self.body_limit));
+        if declared.is_some_and(|len| len > limit as u64) {
+            return Err(GraphQLRejection::payload_too_large(limit));
         }
         let limit_error = |e: BoxError| {
             if e.is::<LengthLimitError>() {
-                GraphQLRejection::payload_too_large(self.body_limit)
+                GraphQLRejection::payload_too_large(limit)
             } else {
                 GraphQLRejection::new(
                     Failure::BadRequest,
@@ -650,7 +702,7 @@ impl GraphQL {
         // common case in process and for small bodies) is returned as is,
         // without a copy; several are concatenated once into a buffer sized
         // from `Content-Length`.
-        let mut body = std::pin::pin!(Limited::new(body, self.body_limit));
+        let mut body = std::pin::pin!(Limited::new(body, limit));
         let mut first = Bytes::new();
         let mut joined: Option<Vec<u8>> = None;
         while let Some(frame) = body.frame().await {
@@ -664,13 +716,13 @@ impl GraphQL {
                 buf.extend_from_slice(&data);
             } else if first.is_empty() {
                 first = data;
+                if http_body::Body::is_end_stream(&*body) {
+                    break;
+                }
             } else {
                 let hint = declared.and_then(|len| usize::try_from(len).ok());
-                let mut buf = Vec::with_capacity(
-                    hint.unwrap_or(0)
-                        .max(first.len() + data.len())
-                        .min(self.body_limit),
-                );
+                let mut buf =
+                    Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
                 buf.extend_from_slice(&first);
                 buf.extend_from_slice(&data);
                 joined = Some(buf);
@@ -690,6 +742,22 @@ fn timeout_http_response() -> Response {
         },
         &request_timeout_response(),
     )
+}
+
+/// The response for the stage an executed (or refused) request finished
+/// in: the GraphQL response as its reply says, or, for the server's refusal
+/// of a GET's mutation, the decode-time check's `405` (the same status,
+/// `Allow`, media type and body).
+fn finish_executed(stage: Stage, response: &artemis_server::Response) -> Response {
+    match stage {
+        Stage::Done(reply @ Reply::Executed { .. }) => {
+            crate::response::reply_response(reply, response)
+        }
+        Stage::Done(Reply::Rejected(Failure::MutationOverGet)) => {
+            crate::extract::mutation_over_get().into_response()
+        }
+        stage => unreachable!("after execution: {stage:?}"),
+    }
 }
 
 /// A HEAD response: GET's status and headers, with `Content-Length` kept
@@ -718,5 +786,58 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let this = self.clone();
         Box::pin(async move { Ok(this.handle(request).await) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_server() -> Server {
+        Server::builder()
+            .sdl("type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true))
+            .build()
+            .unwrap()
+    }
+
+    #[allow(clippy::unnecessary_wraps)]
+    fn sync_fn(_parts: Parts, request: Request) -> Result<Request, Response> {
+        Ok(request)
+    }
+
+    #[allow(clippy::unnecessary_wraps, clippy::unused_async)]
+    async fn async_fn(_parts: Parts, request: Request) -> Result<Request, Response> {
+        Ok(request)
+    }
+
+    #[test]
+    fn context_selects_sync_or_async_fast_path() {
+        let server = test_server();
+
+        let sync_closure = GraphQL::new(server.clone()).context(|_parts, request| Ok(request));
+        assert!(matches!(
+            sync_closure.config.context,
+            Some(ContextHook::Sync(_))
+        ));
+
+        let sync_item = GraphQL::new(server.clone()).context(sync_fn);
+        assert!(matches!(
+            sync_item.config.context,
+            Some(ContextHook::Sync(_))
+        ));
+
+        let async_closure =
+            GraphQL::new(server.clone()).context(|_parts, request| async move { Ok(request) });
+        assert!(matches!(
+            async_closure.config.context,
+            Some(ContextHook::Async(_))
+        ));
+
+        let async_item = GraphQL::new(server).context(async_fn);
+        assert!(matches!(
+            async_item.config.context,
+            Some(ContextHook::Async(_))
+        ));
     }
 }

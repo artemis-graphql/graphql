@@ -42,8 +42,8 @@ fn tester() -> Tester {
         .resolver("Item", "bad", |_| -> Result<Value, Error> {
             Err(Error::new("Item.bad"))
         })
-        .list_stream("Query", "list", |_| Ok(stream::iter((1..=3).map(item))))
-        .list_stream("Query", "list2", |_| Ok(stream::iter(1..=3_i64)))
+        .query("list", |_| Ok(stream::iter((1..=3).map(item))))
+        .query("list2", |_| Ok(stream::iter(1..=3_i64)))
         .build()
         .expect("valid server");
     Tester::new(server)

@@ -47,6 +47,7 @@ pub mod incremental;
 pub mod instrumentation;
 pub mod introspection;
 pub mod json;
+pub mod local_context;
 pub mod map;
 pub mod persisted;
 pub mod resolver;
@@ -68,8 +69,8 @@ pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
 pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
 pub use executor::{
-    ExecutionRequest, ExecutionResponse, SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute,
-    execute_document,
+    ExecutionRequest, ExecutionResponse, OPERATION_NOT_ALLOWED_CODE, OperationTypes,
+    SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute, execute_document,
 };
 pub use incremental::execute_incremental;
 pub use instrumentation::{
@@ -81,6 +82,9 @@ pub use instrumentation::{
     ValidationCacheability,
 };
 pub use json::JsonError;
+pub use local_context::{
+    LocalContext, LocalContextTree, LocalContextUpdate, ResolvedListBuilder, ResolvedValue,
+};
 pub use map::OrderedMap;
 pub use persisted::{
     APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
@@ -95,9 +99,9 @@ pub use persisted::{
     persisted_query_not_supported_response,
 };
 pub use resolver::{
-    AsyncResolver, BoxFuture, FieldResolver, FnTypeResolver, RequestData, ResolveContext,
-    ResolveFuture, ResolverRegistry, SyncResolver, TypeResolver, default_field_resolver,
-    default_type_resolver,
+    AsyncResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver,
+    OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
+    SyncResolver, SyncScopedResolver, TypeResolver, default_field_resolver, default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
 pub use sha256::{Sha256, encode_sha256_hex, sha256, sha256_hex};
@@ -116,4 +120,4 @@ pub use types::{
     ScalarType, Schema, TypeDef, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
 };
 pub use validation::{validate, validate_with_source};
-pub use value::{Value, print_const_value};
+pub use value::{ObjectField, TypedObject, Value, print_const_value};

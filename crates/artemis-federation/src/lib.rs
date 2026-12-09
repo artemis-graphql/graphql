@@ -70,7 +70,7 @@ mod validate;
 pub use entity::{
     AnyCoercer, BatchFnEntityResolver, EntityBatchResult, EntityContext, EntityResolver,
     EntityResolverRegistry, FnEntityResolver, Representation, RepresentationEntityResolver,
-    coerce_any,
+    ScopedFnEntityResolver, coerce_any,
 };
 pub use error::{Diagnostic, ErrorCode, FederationError};
 pub use field_set::{FieldSet, FieldSetSelection, FieldSetUsage};

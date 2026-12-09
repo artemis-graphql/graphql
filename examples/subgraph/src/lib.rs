@@ -8,7 +8,7 @@
 //! - an SDL file as the source of truth (`schema/inventory.graphql`), a
 //!   Federation 2 subgraph with a `Product` entity keyed by `sku`;
 //! - query and mutation resolvers registered by type and field name, and
-//!   an async list (`products`, registered with `list_stream`) whose items
+//!   an async list (`products`, returning a `Stream` from `query`) whose items
 //!   `@stream` sends one by one;
 //! - a dataloader-backed entity reference resolver (`_entities`) and a
 //!   dataloader-backed field (`Product.warehouse`), each batched once per
@@ -33,17 +33,19 @@ mod inventory;
 
 use std::sync::Arc;
 
-use artemis_axum::GraphQL;
-use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs, Shutdown};
-use artemis_server::{Error, Request, Server, Value, codes, stream};
+use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs};
+use artemis_axum::{GraphQL, Shutdown};
+use artemis_schema_first::SimpleObject;
+use artemis_server::{Error, Id, Request, Server, Value, codes, stream};
 use axum::Router;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::IntoResponse;
 use axum::routing::get;
 
+pub use datetime::DateTime;
 pub use inventory::{
-    CHANGES_CAPACITY, Inventory, InventoryError, Product, ProductLoader, StockChanges,
+    CHANGES_CAPACITY, Inventory, InventoryError, Product, ProductLoader, StockChanges, Warehouse,
     WarehouseLoader,
 };
 
@@ -55,10 +57,10 @@ pub const USER_HEADER: &str = "x-user-id";
 
 /// The authenticated caller, attached to requests that carry
 /// [`USER_HEADER`].
-#[derive(Debug, Clone)]
+#[derive(SimpleObject, Debug, Clone, PartialEq, Eq)]
 pub struct Viewer {
     /// The caller's id.
-    pub id: String,
+    pub id: Id,
 }
 
 /// Build the subgraph's GraphQL server over `inventory`.
@@ -68,70 +70,58 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         // `@defer` / `@stream`: multipart over HTTP, payloads over SSE and WS.
         .incremental_delivery(true)
         .app_data_arc(Arc::clone(inventory))
-        .batch_loader(ProductLoader(Arc::clone(inventory)))
-        .batch_loader(WarehouseLoader(Arc::clone(inventory)))
-        .scalar_fn("DateTime", datetime::serialize, datetime::parse_value)
+        .loader(ProductLoader(Arc::clone(inventory)))
+        .loader(WarehouseLoader(Arc::clone(inventory)))
+        .scalar("DateTime", datetime::serialize, datetime::parse_value)
         .map_error::<InventoryError>()
-        .query_async("product", |ctx| {
-            let loader = ctx.loader::<String, ProductLoader>();
-            let sku = ctx.arg::<String>("sku");
-            async move { Ok(loader?.load(sku?).await?.unwrap_or(Value::Null)) }
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let sku = ctx.arg::<Id>("sku")?;
+            Ok(async move { Ok(loader.load(sku.into_inner()).await?) })
         })
         // An async list: with `@stream` each product is sent as the stream
         // yields it, otherwise the stream is collected into the list.
-        .list_stream("Query", "products", |ctx| {
+        .query("products", |ctx| {
             let first = ctx.arg::<Option<usize>>("first")?.unwrap_or(10);
-            let since = ctx.arg::<Option<i64>>("updatedSince")?;
-            let inventory = ctx.try_data::<Inventory>()?;
-            let products = inventory.list(first, since);
-            Ok(stream::iter(products.into_iter().map(|p| p.to_value())))
+            let since = ctx.arg::<Option<DateTime>>("updatedSince")?;
+            let inventory = ctx.data::<Inventory>()?;
+            Ok(stream::iter(inventory.list(first, since)))
         })
-        .query("me", |ctx| {
-            Ok(ctx
-                .data::<Viewer>()
-                .map(|v| Value::object([("id", Value::from(v.id.as_str()))])))
-        })
+        .query("me", |ctx| Ok(ctx.data_opt::<Viewer>().cloned()))
         .mutation("restock", |ctx| {
-            if ctx.data::<Viewer>().is_none() {
+            if ctx.data_opt::<Viewer>().is_none() {
                 return Err(
                     Error::new(format!("restocking requires the {USER_HEADER} header"))
                         .with_code(codes::UNAUTHENTICATED),
                 );
             }
-            let sku: String = ctx.arg("sku")?;
+            let sku: Id = ctx.arg("sku")?;
             let quantity: i64 = ctx.arg("quantity")?;
-            Ok(ctx
-                .try_data::<Inventory>()?
-                .restock(&sku, quantity)?
-                .to_value())
+            Ok(ctx.data::<Inventory>()?.restock(&sku, quantity)?)
         })
         .subscription("stockChanged", |ctx| {
-            let sku = ctx.arg::<Option<String>>("sku")?;
-            Ok(ctx
-                .try_data::<Inventory>()?
-                .stock_changes(sku, Product::to_value))
+            let sku = ctx.arg::<Option<Id>>("sku")?.map(Id::into_inner);
+            Ok(ctx.data::<Inventory>()?.stock_changes(sku, Product::clone))
         })
-        .resolver_async("Product", "warehouse", |ctx| {
-            let loader = ctx.loader::<String, WarehouseLoader>();
-            let code = ctx.parent_as::<String>("warehouseCode");
-            async move {
-                let code = code?;
-                loader?
+        .resolver("Product", "warehouse", |ctx| {
+            let loader = ctx.loader::<WarehouseLoader>()?;
+            let code = ctx.parent::<Product>()?.warehouse.clone();
+            Ok(async move {
+                loader
                     .load(code.clone())
                     .await?
                     .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
-            }
+            })
         })
-        .entity_loader::<String, ProductLoader>("Product", |rep| {
-            rep.get("sku").and_then(Value::as_str).map(str::to_owned)
-        })
+        .entity_loader::<ProductLoader>("Product", "sku")
         .build()
 }
 
 /// The context hook: attach a [`Viewer`] when [`USER_HEADER`] is present;
 /// reject a request whose header is empty or not visible ASCII with `400`.
+#[allow(clippy::needless_pass_by_value)]
 pub fn viewer_from_headers(
-    parts: &Parts,
+    parts: Parts,
     request: Request,
 ) -> Result<Request, axum::response::Response> {
     let Some(header) = parts.headers.get(USER_HEADER) else {
@@ -139,7 +129,7 @@ pub fn viewer_from_headers(
     };
     match header.to_str() {
         Ok(id) if !id.trim().is_empty() => Ok(request.data(Viewer {
-            id: id.trim().to_owned(),
+            id: Id::from(id.trim()),
         })),
         _ => Err((
             StatusCode::BAD_REQUEST,
@@ -153,7 +143,8 @@ pub fn viewer_from_headers(
 /// [`USER_HEADER`], or the `connection_init` payload's `"x-user-id"`
 /// (browsers cannot set headers on a WebSocket); an empty or non-string id
 /// is refused (`4403`).
-pub fn viewer_from_init(init: &ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+#[allow(clippy::needless_pass_by_value)]
+pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
     let header = init
         .parts()
         .headers
@@ -166,7 +157,7 @@ pub fn viewer_from_init(init: &ConnectionInit) -> Result<ConnectionData, Connect
         (None, None) => return Ok(ConnectionData::new()),
     };
     match id.map(str::trim) {
-        Some(id) if !id.is_empty() => Ok(ConnectionData::new().data(Viewer { id: id.to_owned() })),
+        Some(id) if !id.is_empty() => Ok(ConnectionData::new().data(Viewer { id: Id::from(id) })),
         _ => Err(ConnectionRejected::new(format!("invalid {USER_HEADER}"))),
     }
 }

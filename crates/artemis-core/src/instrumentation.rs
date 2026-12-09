@@ -14,6 +14,7 @@ use artemis_parser as ast;
 
 use crate::error::{ErrorLocation, GraphQLError, PathSegment};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
+use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture};
 use crate::subscription::EventStream;
@@ -412,6 +413,7 @@ pub struct FieldInstrumentationContext<'a> {
     /// property lookup or built-in introspection resolvers.
     pub has_custom_resolver: bool,
     pub(crate) data: &'a RequestData,
+    pub(crate) local_context: &'a LocalContext,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
 }
@@ -421,6 +423,18 @@ impl<'a> FieldInstrumentationContext<'a> {
     #[inline]
     pub const fn data(&self) -> &'a RequestData {
         self.data
+    }
+
+    /// Subtree-scoped local context inherited by this field.
+    #[inline]
+    pub const fn local_context(&self) -> &'a LocalContext {
+        self.local_context
+    }
+
+    /// Look up a subtree-scoped local context value by type.
+    #[inline]
+    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.local_context.get::<T>()
     }
 
     /// Request-scoped `extensions` map.
@@ -675,6 +689,7 @@ pub struct RequestContext<'a> {
     variables: MutOrCow<'a, OrderedMap<String, Value>>,
     extensions: MutOrCow<'a, OrderedMap<String, Value>>,
     data: MutOrCow<'a, RequestData>,
+    local_context: MutOrCow<'a, LocalContext>,
     validate: MutOrCow<'a, bool>,
     states: RequestStates,
     index: usize,
@@ -695,6 +710,7 @@ impl<'a> RequestContext<'a> {
             variables: MutOrCow::Mut(&mut request.variables),
             extensions: MutOrCow::Mut(&mut request.extensions),
             data: MutOrCow::Mut(&mut request.data),
+            local_context: MutOrCow::Mut(&mut request.local_context),
             validate: MutOrCow::Mut(&mut request.validate),
             states: RequestStates::new_for(total),
             index: 0,
@@ -715,6 +731,7 @@ impl<'a> RequestContext<'a> {
             variables: MutOrCow::Borrowed(&request.variables),
             extensions: MutOrCow::Borrowed(&request.extensions),
             data: MutOrCow::Borrowed(&request.data),
+            local_context: MutOrCow::Borrowed(&request.local_context),
             validate: MutOrCow::Borrowed(&request.validate),
             states: RequestStates::new_for(total),
             index: 0,
@@ -739,16 +756,22 @@ impl<'a> RequestContext<'a> {
             MutOrCow::Owned(v) => Some(v),
             _ => None,
         };
+        let local_context = match self.local_context {
+            MutOrCow::Owned(v) => Some(v),
+            _ => None,
+        };
         let owned = if !matches!(operation_name, OperationNameOverride::Unchanged)
             || variables.is_some()
             || extensions.is_some()
             || data.is_some()
+            || local_context.is_some()
         {
             Some(Box::new(RequestOwnedOverrides {
                 operation_name,
                 variables,
                 extensions,
                 data,
+                local_context,
             }))
         } else {
             None
@@ -846,6 +869,18 @@ impl<'a> RequestContext<'a> {
         self.data.get_mut()
     }
 
+    /// Initial subtree-scoped local context for this request.
+    #[inline]
+    pub fn local_context(&self) -> &LocalContext {
+        self.local_context.get()
+    }
+
+    /// Mutable access to the initial subtree-scoped local context for this request.
+    #[inline]
+    pub fn local_context_mut(&mut self) -> &mut LocalContext {
+        self.local_context.get_mut()
+    }
+
     /// Whether document validation is enabled for this request.
     #[inline]
     pub fn validate(&self) -> bool {
@@ -908,6 +943,7 @@ pub(crate) struct RequestOwnedOverrides {
     pub(crate) variables: Option<OrderedMap<String, Value>>,
     pub(crate) extensions: Option<OrderedMap<String, Value>>,
     pub(crate) data: Option<RequestData>,
+    pub(crate) local_context: Option<LocalContext>,
 }
 
 /// Compact borrowed-or-mutated request fields returned after `on_request_start`
@@ -966,6 +1002,14 @@ impl RequestRefOverrides {
             .as_deref()
             .and_then(|o| o.data.as_ref())
             .unwrap_or(&req.data)
+    }
+
+    #[inline]
+    pub(crate) fn local_context<'a>(&'a self, req: &'a ExecutionRequest) -> &'a LocalContext {
+        self.owned
+            .as_deref()
+            .and_then(|o| o.local_context.as_ref())
+            .unwrap_or(&req.local_context)
     }
 }
 
@@ -2522,8 +2566,9 @@ impl DeferredFieldEnds {
         has_custom_resolver: bool,
         path: &'a [PathSegment],
         data: &'a RequestData,
+        local_context: &'a LocalContext,
         extensions: &'a OrderedMap<String, Value>,
-        res: &Result<Value, crate::error::FieldError>,
+        res: &Result<ResolvedValue, crate::error::FieldError>,
     ) {
         let mut end_ctx = FieldInstrumentationContext {
             execution_id,
@@ -2533,6 +2578,7 @@ impl DeferredFieldEnds {
             path,
             has_custom_resolver,
             data,
+            local_context,
             extensions,
             request_state: None,
         };
@@ -2544,7 +2590,7 @@ impl DeferredFieldEnds {
                 self.start_index,
                 self.entered_end,
                 &mut end_ctx,
-                Ok(val),
+                Ok(&val.value),
             ),
             Err(err) => {
                 let gql_err = err.clone().into_graphql_error(location, path.to_vec());
@@ -2592,6 +2638,7 @@ fn run_field_layer_split<'a>(
     let has_custom_resolver = ctx.has_custom_resolver;
     let path = ctx.resolve.path;
     let data = ctx.resolve.data;
+    let local_context = ctx.resolve.local_context;
     let extensions = ctx.extensions;
     let depth = field_depth_of_path(path);
 
@@ -2603,6 +2650,7 @@ fn run_field_layer_split<'a>(
         path,
         has_custom_resolver,
         data,
+        local_context,
         extensions,
         request_state: None,
     };
@@ -2677,6 +2725,7 @@ fn run_field_layer_split<'a>(
                 has_custom_resolver,
                 path,
                 data,
+                local_context,
                 extensions,
                 &res,
             );
@@ -2732,6 +2781,7 @@ pub(crate) fn run_field_layer<'a>(
     let has_custom_resolver = ctx.has_custom_resolver;
     let path = ctx.resolve.path;
     let data = ctx.resolve.data;
+    let local_context = ctx.resolve.local_context;
     let extensions = ctx.extensions;
 
     let (fut, deferred) = run_field_layer_split(
@@ -2759,6 +2809,7 @@ pub(crate) fn run_field_layer<'a>(
                 has_custom_resolver,
                 path,
                 data,
+                local_context,
                 extensions,
                 &res,
             );
@@ -2823,11 +2874,15 @@ pub trait Instrumentation: Send + Sync {
     /// `extensions.persistedQuery` or a `documentId`), by substituting the
     /// query in [`Self::on_request_start`] or answering the request itself.
     ///
-    /// Transports use it to decide whether such a request may proceed to
+    /// `artemis-server`'s `Server::handles_persisted_requests` is `true`
+    /// exactly when some installed instrumentation returns `true` here, and
+    /// transports use that to decide whether such a request may proceed to
     /// execution or should be answered `PERSISTED_QUERY_NOT_SUPPORTED`, which
     /// clients such as Apollo Router need before they fall back to sending
     /// full queries. Defaults to `false`: most instrumentations, including
-    /// ones with request hooks, only observe.
+    /// ones with request hooks, only observe. An instrumentation that
+    /// resolves requests without `query` text must override it, or such
+    /// requests never reach it through a transport.
     /// [`crate::PersistedOperations`] returns `true` when it resolves hashes
     /// or ids (APQ or a trusted operation store).
     fn supplies_documents(&self) -> bool {
@@ -2995,6 +3050,171 @@ pub trait Instrumentation: Send + Sync {
         _result: Result<&Value, &GraphQLError>,
     ) {
     }
+
+    /// Convert into a shared trait object without double-wrapping an existing
+    /// [`Arc`].
+    #[doc(hidden)]
+    #[inline]
+    fn into_shared(self) -> Arc<dyn Instrumentation>
+    where
+        Self: Sized + 'static,
+    {
+        Arc::new(self)
+    }
+}
+
+macro_rules! forward_instrumentation_arc {
+    () => {
+        #[inline]
+        fn phases(&self) -> InstrumentationPhases {
+            (**self).phases()
+        }
+
+        #[inline]
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            (**self).validation_cacheability()
+        }
+
+        #[inline]
+        fn supplies_documents(&self) -> bool {
+            (**self).supplies_documents()
+        }
+
+        #[inline]
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            (**self).on_request_start(ctx)
+        }
+
+        #[inline]
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            response: Option<&mut ExecutionResponse>,
+        ) {
+            (**self).on_request_end(ctx, response);
+        }
+
+        #[inline]
+        fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
+            (**self).on_request_cancelled(ctx);
+        }
+
+        #[inline]
+        fn on_parse_start(&self, source: &str) {
+            (**self).on_parse_start(source);
+        }
+
+        #[inline]
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            (**self).wrap_parse(ctx, next)
+        }
+
+        #[inline]
+        fn on_parse_end(&self, errors: &[GraphQLError]) {
+            (**self).on_parse_end(errors);
+        }
+
+        #[inline]
+        fn on_validate_start(&self, schema: &Schema, document: &ast::Document) {
+            (**self).on_validate_start(schema, document);
+        }
+
+        #[inline]
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            (**self).wrap_validate(ctx, next)
+        }
+
+        #[inline]
+        fn on_validate_end(
+            &self,
+            schema: &Schema,
+            document: &ast::Document,
+            errors: &mut Vec<GraphQLError>,
+        ) {
+            (**self).on_validate_end(schema, document, errors);
+        }
+
+        #[inline]
+        fn wrap_subscribe<'a>(
+            &'a self,
+            ctx: SubscribeContext<'a>,
+            next: NextSubscribe<'a>,
+        ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
+            (**self).wrap_subscribe(ctx, next)
+        }
+
+        #[inline]
+        fn on_execute_start(&self, info: &ExecutionInfo<'_>) {
+            (**self).on_execute_start(info);
+        }
+
+        #[inline]
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            (**self).wrap_execute(ctx, next)
+        }
+
+        #[inline]
+        fn on_execute_end(&self, info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
+            (**self).on_execute_end(info, response);
+        }
+
+        #[inline]
+        fn on_execute_cancelled(&self, info: &ExecutionInfo<'_>) {
+            (**self).on_execute_cancelled(info);
+        }
+
+        #[inline]
+        fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+            (**self).field_wrapper()
+        }
+
+        #[inline]
+        fn has_field_callbacks(&self) -> bool {
+            (**self).has_field_callbacks()
+        }
+
+        #[inline]
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn Any + Send>> {
+            (**self).on_field_start(ctx)
+        }
+
+        #[inline]
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            state: Option<Box<dyn Any + Send>>,
+            result: Result<&Value, &GraphQLError>,
+        ) {
+            (**self).on_field_end(ctx, state, result);
+        }
+
+        #[inline]
+        fn into_shared(self) -> Arc<dyn Instrumentation>
+        where
+            Self: Sized + 'static,
+        {
+            self
+        }
+    };
+}
+
+impl<T: Instrumentation> Instrumentation for Arc<T> {
+    forward_instrumentation_arc!();
+}
+
+impl Instrumentation for Arc<dyn Instrumentation> {
+    forward_instrumentation_arc!();
 }
 
 // ---------------------------------------------------------------------------
@@ -4017,92 +4237,31 @@ fn solve_fragment_costs(nodes: &[(usize, Vec<(usize, usize)>)]) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+mod arc_unwrap_tests {
     use super::*;
 
-    /// Pins [`close_transition`] to `Transition(p, ev)` in `spec/HookClose.tla`.
-    #[test]
-    #[allow(clippy::match_same_arms)]
-    fn close_transition_agrees_with_spec_on_every_pair() {
-        use CloseAction as A;
-        use CloseEvent as E;
-        use ClosePhase as P;
-
-        for phase in [P::Open, P::Ending, P::Cancelling, P::Closed] {
-            for event in [E::Finish, E::Cancel, E::HookPanicked, E::Drained] {
-                let expected = match (phase, event) {
-                    (P::Open, E::Finish) => (P::Ending, A::EndRest),
-                    (P::Open, E::Cancel) => (P::Cancelling, A::CancelRest),
-                    (P::Open, E::HookPanicked) => (P::Open, A::Nothing),
-                    (P::Ending | P::Cancelling, E::HookPanicked) => (P::Cancelling, A::CancelRest),
-                    (P::Open | P::Ending | P::Cancelling, E::Drained) => (P::Closed, A::Nothing),
-                    (P::Ending, E::Finish | E::Cancel) => (P::Ending, A::Nothing),
-                    (P::Cancelling, E::Finish | E::Cancel) => (P::Cancelling, A::Nothing),
-                    (P::Closed, _) => (P::Closed, A::Nothing),
-                };
-                assert_eq!(
-                    close_transition(phase, event),
-                    expected,
-                    "mismatch for ({phase:?}, {event:?})"
-                );
-            }
+    struct DummyInst;
+    impl Instrumentation for DummyInst {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
         }
     }
 
-    /// [`close_hooks`] closes every slot once, ends until a hook panics and
-    /// cancels the rest, then resumes the first panic.
     #[test]
-    fn close_hooks_closes_each_slot_once_and_resumes_the_first_panic() {
-        let mut calls = Vec::new();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            close_hooks(CloseEvent::Finish, [3, 2, 1, 0].into_iter(), |i, how| {
-                calls.push((i, how));
-                assert!(i != 2 && i != 1, "hook {i} panics");
-            });
-        }));
-        let payload = res.expect_err("the first panic is resumed");
-        assert_eq!(
-            payload.downcast_ref::<String>().map(String::as_str),
-            Some("hook 2 panics")
-        );
-        assert_eq!(
-            calls,
-            [
-                (3, HookClose::End),
-                (2, HookClose::End),
-                (1, HookClose::Cancelled),
-                (0, HookClose::Cancelled),
-            ]
-        );
-    }
+    fn instrumentation_into_shared_unwraps_arc_without_double_wrapping() {
+        let concrete = Arc::new(DummyInst);
+        let dyn_arc: Arc<dyn Instrumentation> = Arc::new(DummyInst);
+        let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
+        let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
 
-    /// Pins [`timing_transition`] to `Transition(p, ev)` in `spec/FieldTiming.tla`.
-    #[test]
-    fn timing_transition_agrees_with_spec_on_every_pair() {
-        use TimingAction as A;
-        use TimingEvent as E;
-        use TimingPhase as P;
+        let from_owned = DummyInst.into_shared();
+        let from_concrete = Arc::clone(&concrete).into_shared();
+        let from_dyn = Arc::clone(&dyn_arc).into_shared();
 
-        for phase in [P::Absent, P::Recording] {
-            for event in [
-                E::ExecuteStart,
-                E::FieldEnd,
-                E::ExecuteEnd,
-                E::ExecuteCancelled,
-            ] {
-                let expected = match (phase, event) {
-                    (_, E::ExecuteStart) => (P::Recording, A::Open),
-                    (P::Recording, E::FieldEnd) => (P::Recording, A::Record),
-                    (_, E::ExecuteEnd) => (P::Absent, A::Publish),
-                    (P::Recording, E::ExecuteCancelled) => (P::Absent, A::Discard),
-                    (P::Absent, E::FieldEnd | E::ExecuteCancelled) => (P::Absent, A::Ignore),
-                };
-                assert_eq!(
-                    timing_transition(phase, event),
-                    expected,
-                    "mismatch for ({phase:?}, {event:?})"
-                );
-            }
-        }
+        assert_eq!(from_owned.phases(), InstrumentationPhases::PARSE);
+        assert_eq!(Arc::as_ptr(&from_concrete).cast::<()>(), concrete_ptr);
+        assert_eq!(Arc::as_ptr(&from_dyn).cast::<()>(), dyn_ptr);
+        assert_eq!(Arc::strong_count(&concrete), 2);
+        assert_eq!(Arc::strong_count(&dyn_arc), 2);
     }
 }

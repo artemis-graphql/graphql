@@ -113,7 +113,7 @@ use artemis_server::{Request, Server, is_timeout_response};
 let server = Server::builder()
     .sdl("type Query { slow: String! }")
     .timeout(Some(Duration::from_millis(25)))
-    .query_async("slow", |ctx| {
+    .query("slow", |ctx| {
         // Propagate remaining budget to downstream SQL / HTTP / gRPC clients,
         // or move `ctx.cancellation()` into spawned/blocking tasks.
         let _remaining = ctx.remaining_timeout();
@@ -135,7 +135,7 @@ When a timeout expires:
 - **In-flight async work is dropped immediately:** pending field resolvers,
   federation `_entities` batches, `DataLoader` `BatchLoader::load` calls,
   async context hooks, slow POST body reads, and `@defer`/`@stream` units
-  (including `list_stream` item streams) are dropped at once.
+  (including async `stream::Stream` list resolvers) are dropped at once.
 - **Synchronous work stops at execution boundaries:** remaining sibling fields,
   serial mutation fields, list elements, synchronous entity batches, and new
   dataloader dispatch waves are skipped once the deadline has elapsed.

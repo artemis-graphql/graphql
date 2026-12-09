@@ -1,0 +1,140 @@
+error: `Shelf` is not an entity: it has no `@key` directive in the schema
+  --> tests/ui/entities.rs:13:14
+   |
+13 |     #[entity(Shelf)]
+   |              ^^^^^
+
+error: `Genre` is an enum, and only object types and interfaces can be entities
+  --> tests/ui/entities.rs:18:14
+   |
+18 |     #[entity(Genre)]
+   |              ^^^^^
+
+error: `Book` has no field `isbn` to read from the representation
+  --> tests/ui/entities.rs:24:13
+   |
+24 |     fn book(isbn: String, id: i64) -> Value {
+   |             ^^^^
+
+error: representation field `Book.id`: `ID` is a built-in scalar and the Rust type is an integer; use `Id` or `String`
+  --> tests/ui/entities.rs:24:31
+   |
+24 |     fn book(isbn: String, id: i64) -> Value {
+   |                               ^^^
+
+error: a batch #[entity] function takes its keys as `Vec<K>`: `#[key("field")] ids: Vec<String>` for one field, or `Vec<K>` with `K: FromValue` built from each whole representation
+  --> tests/ui/entities.rs:29:26
+   |
+29 |     async fn authors(id: String) -> Vec<Value> {
+   |                          ^^^^^^
+
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+  --> tests/ui/entities.rs:29:14
+   |
+29 |     async fn authors(id: String) -> Vec<Value> {
+   |              ^^^^^^^
+
+error: `#[entity]` on a function returns the entity, not a loader key: use `#[entity(Type, key = "...", loader = L)]` on the `#[resolvers]` impl block (or a unit struct) when a key field maps directly, or `#[entity_key(Type, loader = L)]` on a function that computes the loader key
+  --> tests/ui/entities.rs:33:22
+   |
+33 |     #[entity(Author, loader = String)]
+   |                      ^^^^^^
+
+error: `from_representation` needs no function: put `#[entity(Type, from_representation)]` on the `#[resolvers]` impl block (or on a unit struct)
+  --> tests/ui/entities.rs:38:22
+   |
+38 |     #[entity(Author, from_representation)]
+   |                      ^^^^^^^^^^^^^^^^^^^
+
+error: a representation is an object, so `Vec<String>` cannot deserialize whole representations: add `#[key("field")]` to extract one field, or use `Vec<KeyStruct>` with `#[derive(InputObject)]`
+  --> tests/ui/entities.rs:49:21
+   |
+49 |     fn authors(ids: Vec<String>) -> Vec<Value> {
+   |                     ^^^^^^^^^^^
+
+error: a batch #[entity] function takes exactly one keys parameter (`Vec<K>` or `Vec<Representation>`)
+  --> tests/ui/entities.rs:49:8
+   |
+49 |     fn authors(ids: Vec<String>) -> Vec<Value> {
+   |        ^^^^^^^
+
+error: an #[entity_key] function returns the loader key `K` (or `Option<K>` to reject a representation with `BAD_USER_INPUT`)
+  --> tests/ui/entities.rs:59:34
+   |
+59 |     fn author_key(id: String) -> Result<String, Error> {
+   |                                  ^^^^^^
+
+error: an #[entity_key] function projects key fields to a loader key synchronously; remove `async`
+  --> tests/ui/entities.rs:64:14
+   |
+64 |     async fn book_key_async(id: String) -> String {
+   |              ^^^^^^^^^^^^^^
+
+error: `#[entity_key]` requires `loader = L` to name the dataloader receiving the key
+  --> tests/ui/entities.rs:74:8
+   |
+74 |     fn missing_loader(id: String) -> String {
+   |        ^^^^^^^^^^^^^^
+
+error: `Book.title` is not part of any `@key` on `Book` (declared: @key(fields: "id"))
+  --> tests/ui/entities.rs:79:22
+   |
+79 |     fn non_key_field(title: String) -> String {
+   |                      ^^^^^
+
+error: `Book.title` is not part of any `@key` on `Book` (declared: @key(fields: "id"))
+  --> tests/ui/entities.rs:87:22
+   |
+87 | #[entity(Book, key = "title", loader = String)]
+   |                      ^^^^^^^
+
+error: `Author` has no field `isbn` to read from the representation
+  --> tests/ui/entities.rs:88:24
+   |
+88 | #[entity(Author, key = "isbn", loader = String)]
+   |                        ^^^^^^
+
+error: `Shelf` is not an entity: it has no `@key` directive in the schema
+  --> tests/ui/entities.rs:89:10
+   |
+89 | #[entity(Shelf, from_representation)]
+   |          ^^^^^
+
+error: `loader = ...` on an impl block or struct needs `key = "field"` (or `key = ["a", "b"]`); for custom key projection, use `#[entity_key(Type, loader = ...)]` on a function
+  --> tests/ui/entities.rs:95:16
+   |
+95 | #[entity(Book, loader = String)]
+   |                ^^^^^^
+
+error: use `key = "id"` for a single key field (`key = ["a", "b"]` builds a tuple key)
+  --> tests/ui/entities.rs:96:24
+   |
+96 | #[entity(Author, key = ["id"], loader = String)]
+   |                        ^^^^^^
+
+error: `from_representation` cannot be combined with `loader`, `loader_name`, or `key`
+  --> tests/ui/entities.rs:97:16
+   |
+97 | #[entity(Book, from_representation, loader = String)]
+   |                ^^^^^^^^^^^^^^^^^^^
+
+error: `entity Author` is already registered by an earlier `#[entity]` attribute
+   --> tests/ui/entities.rs:106:8
+    |
+106 |     fn author(id: String) -> Value {
+    |        ^^^^^^
+
+error: put #[resolvers] above #[entity(...)]: #[resolvers] collects #[entity(...)] attributes on its impl block
+   --> tests/ui/entities.rs:114:1
+    |
+114 | #[resolvers]
+    | ^
+
+error: declarative #[entity] goes on a unit struct (`struct ProductEntity;`) or on a #[resolvers] impl block
+   --> tests/ui/entities.rs:118:22
+    |
+118 |   struct NonUnitStruct {
+    |  ______________________^
+119 | |     x: i32,
+120 | | }
+    | |_^

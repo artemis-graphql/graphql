@@ -7,7 +7,8 @@
 #[path = "../snapshots/behaviour.rs"]
 mod schema;
 
-use artemis_server::{Ctx, Error, EventStream};
+use artemis_server::stream::{Stream, iter};
+use artemis_server::{Ctx, Error, StreamItem};
 
 struct Resolvers;
 
@@ -16,24 +17,31 @@ impl schema::SubscriptionResolvers for Resolvers {
         &self,
         _: &Ctx<'_>,
         _: schema::SubscriptionPersonArgs,
-    ) -> Result<EventStream<Option<schema::Person>>, Error> {
-        Ok(Box::pin(artemis_server::stream::iter([])))
+    ) -> Result<impl Stream<Item: StreamItem<Option<schema::Person>>> + Send + use<>, Error> {
+        Ok(iter(std::iter::empty::<Option<schema::Person>>()))
     }
 
     fn greetings(
         &self,
         _: &Ctx<'_>,
         _: schema::SubscriptionGreetingsArgs,
-    ) -> Result<EventStream<String>, Error> {
-        Ok(Box::pin(artemis_server::stream::iter([])))
+    ) -> Result<impl Stream<Item: StreamItem<String>> + Send + use<>, Error> {
+        Ok(iter(std::iter::empty::<String>()))
     }
 
-    fn names(&self, _: &Ctx<'_>) -> Result<EventStream<schema::Person>, Error> {
-        Ok(Box::pin(artemis_server::stream::iter([])))
+    fn names(
+        &self,
+        _: &Ctx<'_>,
+    ) -> Result<impl Stream<Item: StreamItem<schema::Person>> + Send + use<>, Error> {
+        Ok(iter(std::iter::empty::<schema::Person>()))
     }
 
-    fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
-        Box::pin(async move { Ok(event) })
+    async fn names_event(
+        &self,
+        _: &Ctx<'_>,
+        event: schema::Person,
+    ) -> Result<schema::Person, Error> {
+        Ok(event)
     }
 }
 

@@ -1,45 +1,48 @@
-error[E0053]: method `greetings` has an incompatible type for trait
-  --> tests/ui/mistyped_subscription.rs:27:10
+error[E0277]: the trait bound `<impl Stream + StreamItem<std::string::String> + Send as Stream>::Item: StreamItem<Person>` is not satisfied
+  --> tests/ui/mistyped_subscription.rs:28:10
    |
-27 |     ) -> Result<EventStream<String>, Error> {
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Person`, found `std::string::String`
+28 |     ) -> Result<impl Stream<Item: StreamItem<String>> + Send + use<>, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `StreamItem<Person>` is not implemented for `<impl Stream + StreamItem<std::string::String> + Send as Stream>::Item`
    |
-note: type in trait
+help: the following other types implement trait `StreamItem<T>`
+  --> $WORKSPACE/crates/artemis-server/src/subscription.rs
+   |
+   | impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<T, E> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, E>`
+   |
+   | impl<T: IntoResolveOutput> StreamItem<T> for WithLocal<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WithLocal<T>`
+   |
+   | impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<WithLocal<T>, E>`
+note: required by a bound in `SubscriptionResolvers::greetings::{anon_assoc#0}`
   --> tests/ui/../snapshots/behaviour.rs
    |
-   |     ) -> Result<EventStream<Person>, Error>;
-   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: expected signature `fn(&Resolvers, &Ctx<'_>, SubscriptionGreetingsArgs) -> Result<Pin<Box<(dyn Stream<Item = Result<Person, artemis_server::Error>> + Send + 'static)>>, Error>`
-              found signature `fn(&Resolvers, &Ctx<'_>, SubscriptionGreetingsArgs) -> Result<Pin<Box<(dyn Stream<Item = Result<std::string::String, artemis_server::Error>> + Send + 'static)>>, Error>`
-help: change the output type to match the trait
-   |
-27 -     ) -> Result<EventStream<String>, Error> {
-27 +     ) -> Result<Pin<Box<(dyn Stream<Item = Result<Person, artemis_server::Error>> + Send + 'static)>>, artemis_server::Error> {
-   |
+   | pub trait SubscriptionResolvers {
+...
+   |     ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<Self>, Error>;
+   |                                   ^^^^^^^^^^^^^^^^^^ required by this bound in `SubscriptionResolvers::greetings::{anon_assoc#0}`
 
-error[E0053]: method `names_event` has an incompatible type for trait
-  --> tests/ui/mistyped_subscription.rs:35:66
+error[E0271]: expected `impl Future<Output = Result<Person, Error>>` to be a future that resolves to `Result<String, Error>`, but it resolves to `Result<Person, Error>`
+  --> tests/ui/mistyped_subscription.rs:43:10
    |
-35 |     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
-   |                                                                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `std::string::String`, found `Person`
+43 |     ) -> Result<schema::Person, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<String, Error>`, found `Result<Person, Error>`
    |
-note: type in trait
+   = note: expected enum `Result<std::string::String, Error>`
+              found enum `Result<Person, Error>`
+note: required by a bound in `SubscriptionResolvers::names_event::{anon_assoc#0}`
   --> tests/ui/../snapshots/behaviour.rs
    |
-   |     fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> ResolverFuture<String>;
-   |                                                            ^^^^^^^^^^^^^^^^^^^^^^
-   = note: expected signature `fn(&Resolvers, &Ctx<'_>, Person) -> Pin<Box<(dyn Future<Output = Result<std::string::String, artemis_server::Error>> + Send + 'static)>>`
-              found signature `fn(&Resolvers, &Ctx<'_>, Person) -> Pin<Box<(dyn Future<Output = Result<Person, artemis_server::Error>> + Send + 'static)>>`
-help: change the output type to match the trait
-   |
-35 -     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> schema::ResolverFuture<schema::Person> {
-35 +     fn names_event(&self, _: &Ctx<'_>, event: schema::Person) -> Pin<Box<(dyn Future<Output = Result<std::string::String, artemis_server::Error>> + Send + 'static)>> {
-   |
+   | pub trait SubscriptionResolvers {
+...
+   |     ) -> impl Future<Output = Result<String, Error>> + Send;
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `SubscriptionResolvers::names_event::{anon_assoc#0}`
 
 error[E0046]: not all trait items implemented, missing: `greetings_event`
-  --> tests/ui/mistyped_subscription.rs:14:1
+  --> tests/ui/mistyped_subscription.rs:15:1
    |
-14 |   impl schema::SubscriptionResolvers for Resolvers {
+15 |   impl schema::SubscriptionResolvers for Resolvers {
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `greetings_event` in implementation
    |
   ::: tests/ui/../snapshots/behaviour.rs

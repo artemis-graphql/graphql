@@ -3,13 +3,13 @@
 use artemis_core::GraphQLError;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
-use bytes::{Bytes, BytesMut};
-use http::HeaderValue;
+use bytes::Bytes;
 use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue};
 use http_body_util::Full;
 
 use crate::format::ResponseFormat;
-use crate::lifecycle::{Failure, Outcome, Reply};
+use crate::lifecycle::{Delivery, Event, Failure, Reply, Stage};
 use crate::rejection::GraphQLRejection;
 
 /// A GraphQL response ready to be sent: the [`artemis_server::Response`]
@@ -21,9 +21,13 @@ use crate::rejection::GraphQLRejection;
 /// `PERSISTED_QUERY_NOT_SUPPORTED`) is `200` in the negotiated media type
 /// and a trusted-store miss (`PERSISTED_QUERY_NOT_IN_LIST`) `400`, both
 /// with `Cache-Control: private, no-cache, must-revalidate`, as Apollo
-/// Server and Apollo Router send them. [`crate::GraphQLRequest::execute`]
-/// may also return a GET's refusal of a persisted mutation: `405` with
-/// `Allow: POST`.
+/// Server and Apollo Router send them. A GET's mutation is refused with
+/// `405` and `Allow: POST`: by [`crate::GraphQLRequest::execute`] when it
+/// looks a persisted operation up, and for a response that is the server's
+/// refusal by the request's operation types
+/// ([`artemis_server::OPERATION_NOT_ALLOWED_CODE`] without `data`, which
+/// `artemis-axum` asks for on GET and HEAD only): the same status, headers
+/// and body as the transport's own check.
 ///
 /// The body is encoded with `artemis-core`'s JSON serializer
 /// ([`artemis_server::Response::to_json_string`]).
@@ -63,9 +67,11 @@ impl GraphQLResponse {
     fn reply(&self) -> Reply {
         match self.refused {
             Some(failure) => Reply::Rejected(failure),
-            None => Reply::Executed {
-                format: self.format,
-                outcome: Outcome::of(&self.response),
+            None => match Stage::Executing(Delivery::Single(self.format))
+                .on(Event::of_response(&self.response))
+            {
+                Stage::Done(reply) => reply,
+                stage => unreachable!("after execution: {stage:?}"),
             },
         }
     }
@@ -85,8 +91,14 @@ impl GraphQLResponse {
 
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
-        let reply = self.reply();
-        reply_response(reply, &self.response)
+        match self.reply() {
+            // The server's refusal of a GET's mutation: the transport's own
+            // rejection, body included.
+            Reply::Rejected(Failure::MutationOverGet) if self.refused.is_none() => {
+                crate::extract::mutation_over_get().into_response()
+            }
+            reply => reply_response(reply, &self.response),
+        }
     }
 }
 
@@ -97,14 +109,22 @@ pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) 
     let (Some(status), Some(format)) = (reply.status(), reply.format()) else {
         unreachable!("not a GraphQL body: {reply:?}")
     };
-    let mut buf = BytesMut::with_capacity(response.json_size_hint());
+    let mut buf = Vec::with_capacity(response.json_size_hint());
     response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-    let mut resp = json_response_bytes(status, format, buf.freeze());
-    if let Some(allow) = reply.allow() {
+    let allow = reply.allow();
+    let cache = reply.cache_control();
+    let header_cap = 1 + usize::from(allow.is_some()) + usize::from(cache.is_some());
+    let mut resp = json_response_bytes(
+        status,
+        format,
+        Bytes::from(buf.into_boxed_slice()),
+        header_cap,
+    );
+    if let Some(allow) = allow {
         resp.headers_mut()
             .insert(ALLOW, HeaderValue::from_static(allow));
     }
-    if let Some(cache) = reply.cache_control() {
+    if let Some(cache) = cache {
         resp.headers_mut()
             .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
     }
@@ -115,22 +135,16 @@ pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) 
 /// JSON is handed to the body without a copy, and the only header set is
 /// `Content-Type` (HTTP servers derive `Content-Length` from the body's
 /// exact size).
-pub(crate) fn json_response(
+pub(crate) fn json_response_bytes(
     status: http::StatusCode,
     format: ResponseFormat,
-    body: String,
+    body: Bytes,
+    header_cap: usize,
 ) -> Response {
-    // An exactly sized buffer becomes a `Bytes` without allocating the
-    // shared-ownership header a partly filled one needs.
-    let body = Bytes::from(body.into_boxed_str().into_boxed_bytes());
-    json_response_bytes(status, format, body)
-}
-
-fn json_response_bytes(status: http::StatusCode, format: ResponseFormat, body: Bytes) -> Response {
     let mut response = Response::new(Body::new(Full::new(body)));
     *response.status_mut() = status;
-    response
-        .headers_mut()
-        .insert(CONTENT_TYPE, format.header_value());
+    let mut headers = HeaderMap::with_capacity(header_cap);
+    headers.insert(CONTENT_TYPE, format.header_value());
+    *response.headers_mut() = headers;
     response
 }

@@ -177,7 +177,7 @@ fn subscription_streams_one_response_per_event() {
 #[test]
 fn async_and_typed_subscribe_resolvers() {
     let server = base()
-        .subscription_async("postAdded", |ctx| {
+        .subscription("postAdded", |ctx| {
             let prefix: Result<String, Error> = ctx.arg("prefix");
             let prefix = prefix.unwrap_or_default();
             async move {
@@ -191,9 +191,9 @@ fn async_and_typed_subscribe_resolvers() {
                 Ok(events)
             }
         })
-        .try_subscription_async("ticks", |ctx| {
+        .subscription("ticks", |ctx| {
             let count: i64 = ctx.arg("count")?;
-            Ok(async move { Ok::<_, Error>(stream::iter(0..count)) })
+            Ok(async move { Ok(stream::iter(0..count)) })
         })
         .build()
         .unwrap();
@@ -228,15 +228,15 @@ fn event_resolver_maps_each_event() {
     let feed = Feed::default();
     let server = with_streams(base(), &feed)
         .subscription_event("postAdded", |ctx| {
-            let id = ctx.parent().as_i64().unwrap_or_default();
+            let id = ctx.parent_value().as_i64().unwrap_or_default();
             let prefix: String = ctx.arg("prefix")?;
             Ok(Value::object([
                 ("id", Value::Int(id)),
                 ("title", Value::from(format!("{prefix}#{id}"))),
             ]))
         })
-        .subscription_event_async("ticks", |ctx| {
-            let n = ctx.parent().as_i64().unwrap_or_default();
+        .subscription_event("ticks", |ctx| {
+            let n = ctx.parent_value().as_i64().unwrap_or_default();
             async move { Ok(n * 10) }
         })
         .build()
@@ -261,7 +261,7 @@ fn event_resolver_maps_each_event() {
 fn core_subscription_resolver_on_the_subscription_root() {
     let server = base()
         .subscription("postAdded", |_| Ok(stream::iter(Vec::<Value>::new())))
-        .subscription_resolver(
+        .subscription_impl(
             "Subscription",
             "ticks",
             artemis_core::SyncSubscriber(|_ctx: artemis_core::ResolveContext<'_>| {
@@ -334,8 +334,8 @@ fn a_subscribe_resolver_outside_the_subscription_root_fails_startup() {
     };
     let err = build_err(
         with_streams(base(), &Feed::default())
-            .subscription_resolver("Query", "hello", resolver())
-            .subscription_resolver("Post", "title", resolver()),
+            .subscription_impl("Query", "hello", resolver())
+            .subscription_impl("Post", "title", resolver()),
     );
     assert_eq!(
         problems(&err),
@@ -378,7 +378,7 @@ fn an_event_resolver_needs_a_subscribe_resolver_and_a_subscription_field() {
         base()
             .requirements(ResolverRequirements::none())
             .subscription_event("ticks", |_| Ok(1))
-            .field_resolver("Post", "title", artemis_server::PropertyResolver),
+            .resolver_impl("Post", "title", artemis_server::PropertyResolver),
     );
     assert_eq!(
         problems(&err),
@@ -456,13 +456,13 @@ fn subscribe_and_event_resolvers_see_app_and_request_data() {
     let server = base()
         .app_data(Greeting("hi"))
         .subscription("postAdded", |ctx| {
-            let user = ctx.try_data::<User>()?.0;
-            let greeting = ctx.try_data::<Greeting>()?.0;
+            let user = ctx.data::<User>()?.0;
+            let greeting = ctx.data::<Greeting>()?.0;
             Ok(stream::iter([format!("{greeting} {user}")]))
         })
         .subscription_event("postAdded", |ctx| {
-            let user = ctx.try_data::<User>()?.0;
-            let text = ctx.parent().as_str().unwrap_or_default();
+            let user = ctx.data::<User>()?.0;
+            let text = ctx.parent_value().as_str().unwrap_or_default();
             Ok(Value::object([
                 ("id", Value::Int(1)),
                 ("title", Value::from(format!("{text} / event sees {user}"))),
@@ -492,7 +492,8 @@ struct Authors {
     names: Arc<Mutex<HashMap<i64, String>>>,
 }
 
-impl BatchLoader<i64> for Authors {
+impl BatchLoader for Authors {
+    type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
     fn load(
@@ -523,18 +524,18 @@ fn loader_server(feed: &Feed, authors: &Authors) -> Server {
     let subscribe_loads = Arc::new(AtomicUsize::new(0));
     let feed = feed.clone();
     base()
-        .batch_loader(authors.clone())
+        .loader(authors.clone())
         .subscription("postAdded", move |ctx| {
             // The subscription's own scope has the loaders too.
-            ctx.loader::<i64, Authors>()?;
+            ctx.loader::<Authors>()?;
             subscribe_loads.fetch_add(1, Ordering::SeqCst);
             Ok(feed.subscribe())
         })
         .subscription("ticks", |_| Ok(stream::iter(0..1_i64)))
-        .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<i64, Authors>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id? % 2).await?.unwrap_or(Value::Null)) }
+        .resolver("Post", "author", |ctx| {
+            let loader = ctx.loader::<Authors>()?;
+            let id = ctx.parent_field::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id % 2).await?.unwrap_or(Value::Null)) })
         })
         .build()
         .unwrap()
@@ -556,17 +557,17 @@ fn every_event_gets_fresh_dataloaders() {
         .sdl("extend type Subscription { postsAdded: [Post!]! }")
         .query("hello", |_| Ok("world"))
         .mutation("bump", |_| Ok(1))
-        .batch_loader(authors.clone())
+        .loader(authors.clone())
         .subscription("postAdded", |_| Ok(stream::iter(Vec::<Value>::new())))
         .subscription("ticks", |_| Ok(stream::iter(0..1_i64)))
         .subscription("postsAdded", {
             let feed = feed.clone();
             move |_| Ok(feed.subscribe())
         })
-        .resolver_async("Post", "author", |ctx| {
-            let loader = ctx.loader::<i64, Authors>();
-            let id = ctx.parent_as::<i64>("id");
-            async move { Ok(loader?.load(id? % 2).await?.unwrap_or(Value::Null)) }
+        .resolver("Post", "author", |ctx| {
+            let loader = ctx.loader::<Authors>()?;
+            let id = ctx.parent_field::<i64>("id")?;
+            Ok(async move { Ok(loader.load(id % 2).await?.unwrap_or(Value::Null)) })
         })
         .build()
         .unwrap();
@@ -686,7 +687,7 @@ fn per_event_errors_are_mapped_and_masked() {
             move |_| Ok(feed.subscribe())
         })
         .subscription("ticks", |_| Ok(stream::iter(0..3_i64)))
-        .subscription_event("ticks", |ctx| match ctx.parent().as_i64() {
+        .subscription_event("ticks", |ctx| match ctx.parent_value().as_i64() {
             Some(1) => Err(Error::internal(DbDown)),
             Some(2) => Err(Error::internal(NotAllowed)),
             n => Ok(n.unwrap_or_default()),
@@ -824,7 +825,7 @@ fn subscriptions_on_a_federation_subgraph() {
             "#,
         )
         .query("post", |ctx| Ok(post(ctx.arg("id")?)))
-        .entity_fn("Post", |_ctx, representation| {
+        .entity("Post", |_ctx, representation| {
             let id = representation
                 .get("id")
                 .and_then(Value::as_i64)

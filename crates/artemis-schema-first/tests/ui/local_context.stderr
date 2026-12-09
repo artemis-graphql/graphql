@@ -1,0 +1,113 @@
+error: async functions return a `'static` future, so they cannot borrow from the request context: take `Arc<T>` or an owned `T: Clone` instead
+  --> tests/ui/local_context.rs:31:38
+   |
+31 | async fn async_local_ref(#[local] t: &Tenant) -> i32 {
+   |                                      ^^^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take `Arc<T>` or an owned `T: Clone` instead
+  --> tests/ui/local_context.rs:36:42
+   |
+36 | async fn async_local_opt_ref(#[local] t: Option<&Tenant>) -> i32 {
+   |                                          ^^^^^^^^^^^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take `LocalContext` by value
+  --> tests/ui/local_context.rs:41:29
+   |
+41 | async fn async_lctx_ref(lc: &LocalContext) -> i32 {
+   |                             ^^^^^^^^^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take `LocalContext` by value
+  --> tests/ui/local_context.rs:46:43
+   |
+46 | async fn async_attr_lctx_ref(#[local] lc: &LocalContext) -> i32 {
+   |                                           ^^^^^^^^^^^^^
+
+error: `LocalContext` is always available and cheap to clone; take `&LocalContext` or `LocalContext` directly (not wrapped in `Option` or `Arc`)
+  --> tests/ui/local_context.rs:51:38
+   |
+51 | fn sync_wrapped_opt_ref(#[local] lc: Option<&LocalContext>) -> i32 {
+   |                                      ^^^^^^^^^^^^^^^^^^^^^
+
+error: `LocalContext` is always available and cheap to clone; take `&LocalContext` or `LocalContext` directly (not wrapped in `Option` or `Arc`)
+  --> tests/ui/local_context.rs:56:40
+   |
+56 | fn sync_wrapped_opt_owned(#[local] lc: Option<LocalContext>) -> i32 {
+   |                                        ^^^^^^^^^^^^^^^^^^^^
+
+error: `LocalContext` is always available and cheap to clone; take `&LocalContext` or `LocalContext` directly (not wrapped in `Option` or `Arc`)
+  --> tests/ui/local_context.rs:61:34
+   |
+61 | fn sync_wrapped_arc(#[local] lc: Arc<LocalContext>) -> i32 {
+   |                                  ^^^^^^^^^^^^^^^^^
+
+error: `LocalContext` is always available and cheap to clone; take `&LocalContext` or `LocalContext` directly (not wrapped in `Option` or `Arc`)
+  --> tests/ui/local_context.rs:66:38
+   |
+66 | fn sync_wrapped_opt_arc(#[local] lc: Option<Arc<LocalContext>>) -> i32 {
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `LocalContext` is always available and cheap to clone; take `LocalContext` directly (not wrapped in `Option` or `Arc`)
+  --> tests/ui/local_context.rs:71:45
+   |
+71 | async fn async_wrapped_opt_ref(#[local] lc: Option<&LocalContext>) -> i32 {
+   |                                             ^^^^^^^^^^^^^^^^^^^^^
+
+error: `LocalContext` is always available and cheap to clone; take `LocalContext` directly (not wrapped in `Option` or `Arc`)
+  --> tests/ui/local_context.rs:76:41
+   |
+76 | async fn async_wrapped_arc(#[local] lc: Arc<LocalContext>) -> i32 {
+   |                                         ^^^^^^^^^^^^^^^^^
+
+error: `#[local]` is not available here: an #[entity_key] function only takes key fields (or `&Representation`)
+  --> tests/ui/local_context.rs:81:22
+   |
+81 | fn loader_local_attr(#[local] t: &Tenant, id: String) -> String {
+   |                      ^^^^^^^^
+
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
+  --> tests/ui/local_context.rs:86:24
+   |
+86 | fn loader_lctx_val(lc: LocalContext, id: String) -> String {
+   |                        ^^^^^^^^^^^^
+
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
+  --> tests/ui/local_context.rs:91:24
+   |
+91 | fn loader_lctx_ref(lc: &LocalContext, id: String) -> String {
+   |                        ^^^^^^^^^^^^^
+
+error: a subscribe resolver has no parent value (it runs on the subscription root); map each event with `ServerBuilder::subscription_event` instead
+  --> tests/ui/local_context.rs:97:18
+   |
+97 |     #[parent] p: Value,
+   |                  ^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take `LocalContext` by value
+   --> tests/ui/local_context.rs:104:33
+    |
+104 | async fn sub_async_lctx_ref(lc: &LocalContext) -> impl Stream<Item = i32> + Send + use<> {
+    |                                 ^^^^^^^^^^^^^
+
+error: `#[data]`: a parameter takes one role attribute
+   --> tests/ui/local_context.rs:109:34
+    |
+109 | fn duplicate_local_data(#[local] #[data] t: &Tenant) -> i32 {
+    |                                  ^^^^^^^
+
+error: `#[local]`: a parameter takes one role attribute
+   --> tests/ui/local_context.rs:114:35
+    |
+114 | fn duplicate_local_local(#[local] #[local] t: &Tenant) -> i32 {
+    |                                   ^^^^^^^^
+
+error: unexpected argument for #[local]
+   --> tests/ui/local_context.rs:119:27
+    |
+119 | fn local_with_arg(#[local("tenant")] t: &Tenant) -> i32 {
+    |                           ^^^^^^^^
+
+error: unknown argument `nmae` for #[query] (did you mean `name`?); expected one of: `name`
+   --> tests/ui/local_context.rs:128:13
+    |
+128 |     #[query(nmae = "x")]
+    |             ^^^^

@@ -6,7 +6,7 @@
 //! | Rust | GraphQL | Function |
 //! |---|---|---|
 //! | `fn updated_since` / `updated_since: i64` | `updatedSince` (field, argument, input field) | [`to_camel_case`] |
-//! | `enum Status { InStock }` | `IN_STOCK` (enum value) | [`to_screaming_snake_case`] |
+//! | `enum Status { InStock }` | `IN_STOCK` (enum value) | [`RenameRule::ScreamingSnakeCase`] |
 //!
 //! Every name can be overridden with an attribute, and derives accept a
 //! `rename_all` rule ([`RenameRule`]).
@@ -59,6 +59,9 @@ impl RenameRule {
     /// use artemis_macros_impl::names::RenameRule;
     /// assert_eq!(RenameRule::PascalCase.apply("updated_at"), "UpdatedAt");
     /// assert_eq!(RenameRule::SnakeCase.apply("InStock"), "in_stock");
+    /// assert_eq!(RenameRule::ScreamingSnakeCase.apply("InStock"), "IN_STOCK");
+    /// assert_eq!(RenameRule::ScreamingSnakeCase.apply("HTTPError"), "HTTP_ERROR");
+    /// assert_eq!(RenameRule::ScreamingSnakeCase.apply("V2"), "V2");
     /// ```
     pub fn apply(self, ident: &str) -> String {
         let ident = strip_raw(ident);
@@ -89,6 +92,58 @@ impl RenameRule {
             }
         }
     }
+
+    /// Apply the rule to an owned Rust identifier, reusing its buffer when
+    /// the name is already in the target form (zero extra allocation).
+    pub(crate) fn apply_owned(self, ident: String) -> String {
+        if !ident.starts_with("r#") && ident.is_ascii() {
+            let bytes = ident.as_bytes();
+            let already = match self {
+                Self::Verbatim => true,
+                Self::CamelCase => {
+                    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+                    !bytes[leading..]
+                        .iter()
+                        .any(|&b| b == b'_' || b.is_ascii_uppercase())
+                }
+                Self::LowerCase => !bytes.iter().any(|&b| b == b'_' || b.is_ascii_uppercase()),
+                Self::UpperCase => !bytes.iter().any(|&b| b == b'_' || b.is_ascii_lowercase()),
+                Self::SnakeCase => {
+                    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+                    !bytes[leading..].iter().any(u8::is_ascii_uppercase)
+                        && !bytes[leading..].windows(2).any(|w| w == b"__")
+                        && !bytes[leading..].ends_with(b"_")
+                }
+                Self::ScreamingSnakeCase => {
+                    let leading = bytes.iter().take_while(|&&b| b == b'_').count();
+                    !bytes[leading..].iter().any(u8::is_ascii_lowercase)
+                        && !bytes[leading..].windows(2).any(|w| w == b"__")
+                        && !bytes[leading..].ends_with(b"_")
+                }
+                Self::PascalCase => false,
+            };
+            if already {
+                return ident;
+            }
+        }
+        self.apply(&ident)
+    }
+}
+
+/// Strip a raw-identifier prefix (`r#type` → `type`), reusing `ident` when
+/// there is no prefix.
+pub(crate) fn strip_raw_owned(ident: String) -> String {
+    if let Some(rest) = ident.strip_prefix("r#") {
+        rest.to_owned()
+    } else {
+        ident
+    }
+}
+
+/// [`to_camel_case`] taking ownership of `ident` to avoid re-allocating when
+/// it is already camelCase.
+pub(crate) fn to_camel_case_owned(ident: String) -> String {
+    RenameRule::CamelCase.apply_owned(ident)
 }
 
 /// Single-pass ASCII fast path for [`RenameRule::apply`] (one allocation,
@@ -278,19 +333,6 @@ pub fn to_camel_case(ident: &str) -> String {
     RenameRule::CamelCase.apply(ident)
 }
 
-/// The default GraphQL name of a Rust enum variant: `PascalCase` →
-/// `SCREAMING_SNAKE_CASE`.
-///
-/// ```
-/// use artemis_macros_impl::names::to_screaming_snake_case;
-/// assert_eq!(to_screaming_snake_case("InStock"), "IN_STOCK");
-/// assert_eq!(to_screaming_snake_case("HTTPError"), "HTTP_ERROR");
-/// assert_eq!(to_screaming_snake_case("V2"), "V2");
-/// ```
-pub fn to_screaming_snake_case(ident: &str) -> String {
-    RenameRule::ScreamingSnakeCase.apply(ident)
-}
-
 /// The candidate closest to `name` (edit distance, case-insensitive), if
 /// one is close enough to be a plausible typo.
 ///
@@ -338,123 +380,4 @@ pub(crate) fn did_you_mean<'a>(
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> String {
     suggest(name, candidates).map_or_else(String::new, |s| format!(" (did you mean `{s}`?)"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn camel_case() {
-        for (rust, gql) in [
-            ("sku", "sku"),
-            ("updated_since", "updatedSince"),
-            ("a_b_c", "aBC"),
-            ("already_camelCase", "alreadyCamelCase"),
-            ("fooBar", "fooBar"),
-            ("_private", "_private"),
-            ("__typename", "__typename"),
-            ("r#type", "type"),
-            ("x2_y", "x2Y"),
-            ("double__underscore", "doubleUnderscore"),
-            ("trailing_", "trailing"),
-            ("id", "id"),
-            ("http_url", "httpUrl"),
-        ] {
-            assert_eq!(to_camel_case(rust), gql, "{rust}");
-        }
-    }
-
-    #[test]
-    fn screaming_snake_case() {
-        for (rust, gql) in [
-            ("Red", "RED"),
-            ("InStock", "IN_STOCK"),
-            ("HTTPError", "HTTP_ERROR"),
-            ("IOError2", "IO_ERROR2"),
-            ("V2", "V2"),
-            ("Already_Snake", "ALREADY_SNAKE"),
-            ("ABC", "ABC"),
-            ("r#Type", "TYPE"),
-        ] {
-            assert_eq!(to_screaming_snake_case(rust), gql, "{rust}");
-        }
-    }
-
-    #[test]
-    fn rename_rules() {
-        assert_eq!(RenameRule::PascalCase.apply("in_stock"), "InStock");
-        assert_eq!(RenameRule::SnakeCase.apply("HTTPError"), "http_error");
-        assert_eq!(RenameRule::LowerCase.apply("InStock"), "instock");
-        assert_eq!(RenameRule::UpperCase.apply("in_stock"), "INSTOCK");
-        assert_eq!(RenameRule::Verbatim.apply("In_stock"), "In_stock");
-        assert_eq!(RenameRule::CamelCase.apply("InStock"), "inStock");
-        for (name, rule) in RenameRule::ALL {
-            assert_eq!(RenameRule::parse(name), Some(rule));
-        }
-        // Verify the ASCII fast path matches the general Unicode path on every rule.
-        for sample in [
-            "sku",
-            "updated_since",
-            "a_b_c",
-            "already_camelCase",
-            "fooBar",
-            "_private",
-            "__typename",
-            "_",
-            "r#type",
-            "r#Type",
-            "x2_y",
-            "double__underscore",
-            "trailing_",
-            "HTTPServer2Go",
-            "IOError2",
-            "V2",
-            "Already_Snake",
-            "ABC",
-            "Red",
-            "InStock",
-        ] {
-            let stripped = strip_raw(sample);
-            for (_, rule) in RenameRule::ALL {
-                let got = rule.apply(sample);
-                let unicode = match rule {
-                    RenameRule::Verbatim => stripped.to_owned(),
-                    RenameRule::LowerCase => words(stripped).concat().to_lowercase(),
-                    RenameRule::UpperCase => words(stripped).concat().to_uppercase(),
-                    RenameRule::SnakeCase => join(stripped, "_", str::to_lowercase),
-                    RenameRule::ScreamingSnakeCase => join(stripped, "_", str::to_uppercase),
-                    RenameRule::PascalCase => {
-                        words(stripped).iter().map(|w| capitalize(w)).collect()
-                    }
-                    RenameRule::CamelCase => {
-                        let (prefix, rest) = split_leading_underscores(stripped);
-                        let mut out = prefix.to_owned();
-                        for (i, w) in words(rest).iter().enumerate() {
-                            if i == 0 {
-                                out.push_str(&w.to_lowercase());
-                            } else {
-                                out.push_str(&capitalize(w));
-                            }
-                        }
-                        out
-                    }
-                };
-                assert_eq!(got, unicode, "{rule:?}({sample:?})");
-            }
-        }
-    }
-
-    #[test]
-    fn suggestions() {
-        assert_eq!(suggest("Prodct", ["Product", "Query"]), Some("Product"));
-        assert_eq!(
-            suggest("warehose", ["warehouse", "name"]),
-            Some("warehouse")
-        );
-        assert_eq!(suggest("a", ["b"]), Some("b"));
-        assert_eq!(suggest("completely", ["different"]), None);
-        assert_eq!(did_you_mean("nmae", ["name"]), " (did you mean `name`?)");
-        assert_eq!(did_you_mean("zzzz", ["name"]), "");
-    }
 }

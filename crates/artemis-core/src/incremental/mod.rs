@@ -92,7 +92,7 @@ use artemis_parser as ast;
 
 pub use list_stream::{
     AsyncListStreamer, ItemStream, ListStreamFuture, ListStreamResolver, SyncListStreamer,
-    item_stream,
+    item_stream, scoped_item_stream,
 };
 pub use wire::{CompletedResult, IncrementalParts, IncrementalResult, PendingResult};
 
@@ -404,6 +404,8 @@ where
                         } else {
                             let env = OperationEnv {
                                 data: &request.data,
+                                local_context: &request.local_context,
+                                root_field_local: None,
                                 extensions: &request.extensions,
                                 resolvers: request.resolvers.as_deref(),
                                 dispatcher: request.dispatcher.as_ref(),
@@ -559,6 +561,7 @@ where
         operation_name,
         root_value,
         data,
+        local_context,
         extensions,
         resolvers,
         dispatcher,
@@ -604,6 +607,7 @@ where
                 fragments: &fragments,
                 variables: &variables,
                 data: owned_hooks.data(),
+                local_context: &local_context,
                 extensions: owned_hooks.extensions(),
                 resolvers: resolvers.as_deref(),
                 execute_instrumentations,
