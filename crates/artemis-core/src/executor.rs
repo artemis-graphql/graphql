@@ -226,6 +226,167 @@ fn refuse_operation(
     (!allowed.allows(ty)).then(|| operation_not_allowed(ty))
 }
 
+/// Explicit state of [`ExecutionRequest`]'s dual instrumentation storage
+/// (`instrumentations: Vec<Arc<dyn Instrumentation>>` and private
+/// `shared_instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>`).
+///
+/// Because `ExecutionRequest::instrumentations` is public, a caller can attach
+/// shared server hooks via [`ExecutionRequest::with_shared_instrumentations`]
+/// and then push per-request hooks directly onto `req.instrumentations`,
+/// entering [`Split`](Self::Split). Modeling all four states explicitly and
+/// routing every storage operation through [`storage_transition`] ensures
+/// canonical `[shared..., owned...]` ordering and keeps [`PhaseMasks`] bit
+/// indices aligned across every entry path (see `spec/RequestInstrumentations.tla`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstrumentationStoragePhase {
+    /// Neither `shared_instrumentations` nor `instrumentations` holds hooks.
+    Empty,
+    /// Only `shared_instrumentations` holds hooks (`instrumentations` is empty).
+    SharedOnly,
+    /// Only `instrumentations` holds hooks (`shared_instrumentations` is `None`).
+    OwnedOnly,
+    /// Both `shared_instrumentations` and `instrumentations` hold hooks.
+    Split,
+}
+
+impl InstrumentationStoragePhase {
+    #[inline]
+    pub(crate) const fn classify(has_shared: bool, has_owned: bool) -> Self {
+        match (has_shared, has_owned) {
+            (false, false) => Self::Empty,
+            (true, false) => Self::SharedOnly,
+            (false, true) => Self::OwnedOnly,
+            (true, true) => Self::Split,
+        }
+    }
+}
+
+/// Events handled by [`storage_transition`] on [`ExecutionRequest`]'s
+/// instrumentation storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstrumentationStorageEvent {
+    /// [`ExecutionRequest::with_instrumentation`].
+    WithOwned,
+    /// [`ExecutionRequest::with_shared_instrumentations`] with a non-empty slice.
+    WithSharedNonEmpty,
+    /// [`ExecutionRequest::with_shared_instrumentations`] with an empty slice.
+    WithSharedEmpty,
+    /// Normalize an owned request before computing [`PhaseMasks`]
+    /// (`execute`, `subscribe`, `execute_incremental`, `split_for_request_start`).
+    Normalize,
+    /// Resolve a borrowed `&ExecutionRequest` without mutating it
+    /// (`execute_document`).
+    ResolveRef,
+    /// Consume storage into [`OwnedInstrumentations`]
+    /// (`take_owned_instrumentations`).
+    TakeOwned,
+}
+
+/// Pure storage action prescribed by [`storage_transition`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstrumentationStorageAction {
+    /// Leave storage unchanged.
+    Noop,
+    /// Push the single hook onto `instrumentations`.
+    PushOwned,
+    /// Materialize `[shared..., owned..., new_inst]` into `instrumentations`
+    /// and clear `shared_instrumentations`.
+    MergeSharedBeforeOwnedThenPush,
+    /// Store the non-empty shared slice in `shared_instrumentations` with zero allocation.
+    StoreShared,
+    /// Extend `instrumentations` with the new shared slice.
+    ExtendOwnedWithShared,
+    /// Materialize `[shared..., owned..., new_shared...]` into `instrumentations`
+    /// and clear `shared_instrumentations`.
+    MergeSharedBeforeOwnedThenExtend,
+    /// Materialize `[shared..., owned...]` into `instrumentations` and clear
+    /// `shared_instrumentations`.
+    MergeSharedBeforeOwned,
+    /// Borrow `&[]` with zero allocation.
+    BorrowEmpty,
+    /// Borrow `shared_instrumentations` with zero allocation.
+    BorrowShared,
+    /// Borrow `&instrumentations` with zero allocation.
+    BorrowOwned,
+    /// Allocate a temporary merged `Vec` `[shared..., owned...]` for a borrowed request.
+    MaterializeSplit,
+    /// Return an empty `OwnedInstrumentations::Vec`.
+    TakeEmpty,
+    /// Move `shared_instrumentations` out as `OwnedInstrumentations::Shared`.
+    TakeShared,
+    /// Move `instrumentations` out as `OwnedInstrumentations::Vec`.
+    TakeOwnedVec,
+    /// Merge `[shared..., owned...]` into `OwnedInstrumentations::Vec` and clear both fields.
+    TakeMergedSplit,
+}
+
+/// Pure transition table for [`ExecutionRequest`]'s instrumentation storage.
+///
+/// Exact mirror of `StorageTransition(p, ev)` in
+/// `spec/RequestInstrumentations.tla`, pinned across all 24 `(phase, event)`
+/// pairs by `executor::tests::storage_transition_agrees_with_spec_on_every_pair`.
+#[inline]
+pub(crate) const fn storage_transition(
+    phase: InstrumentationStoragePhase,
+    event: InstrumentationStorageEvent,
+) -> (InstrumentationStoragePhase, InstrumentationStorageAction) {
+    use InstrumentationStorageAction as A;
+    use InstrumentationStorageEvent as E;
+    use InstrumentationStoragePhase as P;
+
+    match (phase, event) {
+        (P::Empty | P::OwnedOnly, E::WithOwned) => (P::OwnedOnly, A::PushOwned),
+        (P::SharedOnly | P::Split, E::WithOwned) => {
+            (P::OwnedOnly, A::MergeSharedBeforeOwnedThenPush)
+        }
+
+        (P::Empty, E::WithSharedNonEmpty) => (P::SharedOnly, A::StoreShared),
+        (P::OwnedOnly, E::WithSharedNonEmpty) => (P::OwnedOnly, A::ExtendOwnedWithShared),
+        (P::SharedOnly | P::Split, E::WithSharedNonEmpty) => {
+            (P::OwnedOnly, A::MergeSharedBeforeOwnedThenExtend)
+        }
+
+        (p, E::WithSharedEmpty) => (p, A::Noop),
+
+        (P::Empty, E::Normalize) => (P::Empty, A::Noop),
+        (P::SharedOnly, E::Normalize) => (P::SharedOnly, A::Noop),
+        (P::OwnedOnly, E::Normalize) => (P::OwnedOnly, A::Noop),
+        (P::Split, E::Normalize) => (P::OwnedOnly, A::MergeSharedBeforeOwned),
+
+        (P::Empty, E::ResolveRef) => (P::Empty, A::BorrowEmpty),
+        (P::SharedOnly, E::ResolveRef) => (P::SharedOnly, A::BorrowShared),
+        (P::OwnedOnly, E::ResolveRef) => (P::OwnedOnly, A::BorrowOwned),
+        (P::Split, E::ResolveRef) => (P::Split, A::MaterializeSplit),
+
+        (P::Empty, E::TakeOwned) => (P::Empty, A::TakeEmpty),
+        (P::SharedOnly, E::TakeOwned) => (P::Empty, A::TakeShared),
+        (P::OwnedOnly, E::TakeOwned) => (P::Empty, A::TakeOwnedVec),
+        (P::Split, E::TakeOwned) => (P::Empty, A::TakeMergedSplit),
+    }
+}
+
+/// Borrowed or materialized instrumentation slice for `&ExecutionRequest`
+/// entry points ([`execute_document`]).
+///
+/// Zero-allocation in [`Empty`](InstrumentationStoragePhase::Empty),
+/// [`SharedOnly`](InstrumentationStoragePhase::SharedOnly), and
+/// [`OwnedOnly`](InstrumentationStoragePhase::OwnedOnly); allocates once only
+/// in [`Split`](InstrumentationStoragePhase::Split).
+pub(crate) enum ResolvedInstrumentations<'a> {
+    Borrowed(&'a [Arc<dyn Instrumentation>]),
+    Merged(Vec<Arc<dyn Instrumentation>>),
+}
+
+impl ResolvedInstrumentations<'_> {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[Arc<dyn Instrumentation>] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Merged(v) => v,
+        }
+    }
+}
+
 impl ExecutionRequest {
     /// Create a new execution request from a GraphQL query string.
     pub fn new(query: impl Into<String>) -> Self {
@@ -334,12 +495,42 @@ impl ExecutionRequest {
         self
     }
 
+    #[inline]
+    pub(crate) fn storage_phase(&self) -> InstrumentationStoragePhase {
+        InstrumentationStoragePhase::classify(
+            self.shared_instrumentations
+                .as_deref()
+                .is_some_and(|s| !s.is_empty()),
+            !self.instrumentations.is_empty(),
+        )
+    }
+
+    fn merge_shared_before_owned(&mut self, extra_cap: usize) {
+        if let Some(shared) = self.shared_instrumentations.take() {
+            let mut merged =
+                Vec::with_capacity(shared.len() + self.instrumentations.len() + extra_cap);
+            merged.extend(shared.iter().cloned());
+            merged.append(&mut self.instrumentations);
+            self.instrumentations = merged;
+        }
+    }
+
     /// Attach an [`Instrumentation`] hook.
     pub fn with_instrumentation(mut self, inst: Arc<dyn Instrumentation>) -> Self {
-        if let Some(shared) = self.shared_instrumentations.take() {
-            self.instrumentations.extend(shared.iter().cloned());
+        let (expected_phase, action) =
+            storage_transition(self.storage_phase(), InstrumentationStorageEvent::WithOwned);
+        match action {
+            InstrumentationStorageAction::PushOwned => {
+                self.shared_instrumentations = None;
+                self.instrumentations.push(inst);
+            }
+            InstrumentationStorageAction::MergeSharedBeforeOwnedThenPush => {
+                self.merge_shared_before_owned(1);
+                self.instrumentations.push(inst);
+            }
+            _ => unreachable!("unexpected action for WithOwned: {action:?}"),
         }
-        self.instrumentations.push(inst);
+        debug_assert_eq!(self.storage_phase(), expected_phase);
         self
     }
 
@@ -349,55 +540,186 @@ impl ExecutionRequest {
         mut self,
         instrumentations: Arc<[Arc<dyn Instrumentation>]>,
     ) -> Self {
-        if instrumentations.is_empty() {
-            return self;
-        }
-        if self.instrumentations.is_empty() && self.shared_instrumentations.is_none() {
-            self.shared_instrumentations = Some(instrumentations);
+        let event = if instrumentations.is_empty() {
+            InstrumentationStorageEvent::WithSharedEmpty
         } else {
-            if let Some(prev) = self.shared_instrumentations.take() {
-                self.instrumentations.extend(prev.iter().cloned());
+            InstrumentationStorageEvent::WithSharedNonEmpty
+        };
+        let (expected_phase, action) = storage_transition(self.storage_phase(), event);
+        match action {
+            InstrumentationStorageAction::Noop => {}
+            InstrumentationStorageAction::StoreShared => {
+                self.shared_instrumentations = Some(instrumentations);
             }
-            self.instrumentations
-                .extend(instrumentations.iter().cloned());
+            InstrumentationStorageAction::ExtendOwnedWithShared => {
+                self.shared_instrumentations = None;
+                self.instrumentations
+                    .extend(instrumentations.iter().cloned());
+            }
+            InstrumentationStorageAction::MergeSharedBeforeOwnedThenExtend => {
+                self.merge_shared_before_owned(instrumentations.len());
+                self.instrumentations
+                    .extend(instrumentations.iter().cloned());
+            }
+            _ => unreachable!("unexpected action for WithShared*: {action:?}"),
         }
+        debug_assert_eq!(self.storage_phase(), expected_phase);
         self
     }
 
     #[inline]
     pub(crate) fn has_instrumentations(&self) -> bool {
-        !self.instrumentations.is_empty() || self.shared_instrumentations.is_some()
+        self.storage_phase() != InstrumentationStoragePhase::Empty
+    }
+
+    /// Normalize dual storage in place (`Split -> OwnedOnly` in canonical
+    /// `[shared..., owned...]` order) and return the normalized slice.
+    ///
+    /// Must be called on owned requests (`execute`, `subscribe`,
+    /// `execute_incremental`) before computing [`PhaseMasks`] so every later
+    /// call to [`effective_instrumentations`](Self::effective_instrumentations)
+    /// and [`take_owned_instrumentations`](Self::take_owned_instrumentations)
+    /// sees identical slot indices.
+    #[inline]
+    pub(crate) fn normalize_instrumentations(&mut self) -> &[Arc<dyn Instrumentation>] {
+        let (expected_phase, action) =
+            storage_transition(self.storage_phase(), InstrumentationStorageEvent::Normalize);
+        match action {
+            InstrumentationStorageAction::Noop => {}
+            InstrumentationStorageAction::MergeSharedBeforeOwned => {
+                self.merge_shared_before_owned(0);
+            }
+            _ => unreachable!("unexpected action for Normalize: {action:?}"),
+        }
+        debug_assert_eq!(self.storage_phase(), expected_phase);
+        self.effective_instrumentations()
+    }
+
+    /// Resolve instrumentation storage on a borrowed `&ExecutionRequest`
+    /// (`execute_document`) without mutating it.
+    #[inline]
+    pub(crate) fn resolve_instrumentations(&self) -> ResolvedInstrumentations<'_> {
+        let (_, action) = storage_transition(
+            self.storage_phase(),
+            InstrumentationStorageEvent::ResolveRef,
+        );
+        match action {
+            InstrumentationStorageAction::BorrowEmpty => ResolvedInstrumentations::Borrowed(&[]),
+            InstrumentationStorageAction::BorrowShared => ResolvedInstrumentations::Borrowed(
+                self.shared_instrumentations.as_deref().unwrap_or(&[]),
+            ),
+            InstrumentationStorageAction::BorrowOwned => {
+                ResolvedInstrumentations::Borrowed(&self.instrumentations)
+            }
+            InstrumentationStorageAction::MaterializeSplit => {
+                let shared = self.shared_instrumentations.as_deref().unwrap_or(&[]);
+                let mut merged = Vec::with_capacity(shared.len() + self.instrumentations.len());
+                merged.extend(shared.iter().cloned());
+                merged.extend(self.instrumentations.iter().cloned());
+                ResolvedInstrumentations::Merged(merged)
+            }
+            _ => unreachable!("unexpected action for ResolveRef: {action:?}"),
+        }
     }
 
     #[inline]
     pub(crate) fn effective_instrumentations(&self) -> &[Arc<dyn Instrumentation>] {
-        if !self.instrumentations.is_empty() {
-            &self.instrumentations
-        } else if let Some(shared) = &self.shared_instrumentations {
-            shared
-        } else {
-            &[]
+        let phase = self.storage_phase();
+        debug_assert_ne!(
+            phase,
+            InstrumentationStoragePhase::Split,
+            "effective_instrumentations called on unnormalized Split storage; \
+             call normalize_instrumentations() or resolve_instrumentations() first"
+        );
+        match phase {
+            InstrumentationStoragePhase::Empty => &[],
+            InstrumentationStoragePhase::SharedOnly => {
+                self.shared_instrumentations.as_deref().unwrap_or(&[])
+            }
+            InstrumentationStoragePhase::OwnedOnly | InstrumentationStoragePhase::Split => {
+                &self.instrumentations
+            }
         }
+    }
+
+    /// Normalize storage (if `Split`) and return the instrumentation slice
+    /// alongside a [`RequestContext`] borrowing the remaining mutable fields
+    /// of `self` disjointly.
+    ///
+    /// Keeping the instrumentation storage in place avoids any take/restore
+    /// round-trip in `start_request_mut`, so even a panic unwinding out of
+    /// `on_request_start` leaves `self`'s instrumentations intact.
+    pub(crate) fn split_for_request_start<'a>(
+        &'a mut self,
+        schema: &'a Schema,
+    ) -> (&'a [Arc<dyn Instrumentation>], crate::RequestContext<'a>) {
+        let (expected_phase, action) =
+            storage_transition(self.storage_phase(), InstrumentationStorageEvent::Normalize);
+        match action {
+            InstrumentationStorageAction::Noop => {}
+            InstrumentationStorageAction::MergeSharedBeforeOwned => {
+                self.merge_shared_before_owned(0);
+            }
+            _ => unreachable!("unexpected action for Normalize: {action:?}"),
+        }
+        debug_assert_eq!(self.storage_phase(), expected_phase);
+        let instrumentations: &[Arc<dyn Instrumentation>] = match expected_phase {
+            InstrumentationStoragePhase::Empty => &[],
+            InstrumentationStoragePhase::SharedOnly => {
+                self.shared_instrumentations.as_deref().unwrap_or(&[])
+            }
+            InstrumentationStoragePhase::OwnedOnly | InstrumentationStoragePhase::Split => {
+                &self.instrumentations
+            }
+        };
+        let total = instrumentations.len();
+        let ctx = crate::RequestContext::from_mut_fields(
+            schema,
+            &mut self.query,
+            &mut self.document_id,
+            &mut self.operation_name,
+            &mut self.variables,
+            &mut self.extensions,
+            &mut self.data,
+            &mut self.local_context,
+            &mut self.validate,
+            total,
+        );
+        (instrumentations, ctx)
     }
 
     pub(crate) fn take_owned_instrumentations(&mut self) -> OwnedInstrumentations {
-        if let Some(shared) = self.shared_instrumentations.take() {
-            if self.instrumentations.is_empty() {
-                return OwnedInstrumentations::Shared(shared);
+        let (expected_phase, action) =
+            storage_transition(self.storage_phase(), InstrumentationStorageEvent::TakeOwned);
+        let out = match action {
+            InstrumentationStorageAction::TakeEmpty => {
+                self.shared_instrumentations = None;
+                self.instrumentations.clear();
+                OwnedInstrumentations::Vec(Vec::new())
             }
-            let mut merged = Vec::with_capacity(shared.len() + self.instrumentations.len());
-            merged.extend(shared.iter().cloned());
-            merged.append(&mut self.instrumentations);
-            return OwnedInstrumentations::Vec(merged);
-        }
-        OwnedInstrumentations::Vec(std::mem::take(&mut self.instrumentations))
-    }
-
-    pub(crate) fn restore_owned_instrumentations(&mut self, owned: OwnedInstrumentations) {
-        match owned {
-            OwnedInstrumentations::Vec(v) => self.instrumentations = v,
-            OwnedInstrumentations::Shared(s) => self.shared_instrumentations = Some(s),
-        }
+            InstrumentationStorageAction::TakeShared => OwnedInstrumentations::Shared(
+                self.shared_instrumentations
+                    .take()
+                    .expect("SharedOnly guarantees shared_instrumentations is Some"),
+            ),
+            InstrumentationStorageAction::TakeOwnedVec => {
+                self.shared_instrumentations = None;
+                OwnedInstrumentations::Vec(std::mem::take(&mut self.instrumentations))
+            }
+            InstrumentationStorageAction::TakeMergedSplit => {
+                let shared = self
+                    .shared_instrumentations
+                    .take()
+                    .expect("Split guarantees shared_instrumentations is Some");
+                let mut merged = Vec::with_capacity(shared.len() + self.instrumentations.len());
+                merged.extend(shared.iter().cloned());
+                merged.append(&mut self.instrumentations);
+                OwnedInstrumentations::Vec(merged)
+            }
+            _ => unreachable!("unexpected action for TakeOwned: {action:?}"),
+        };
+        debug_assert_eq!(self.storage_phase(), expected_phase);
+        out
     }
 
     /// Attach a per-event [`EventScope`] for subscriptions (see
@@ -1765,7 +2087,7 @@ fn start_execute_instrumented(
 /// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
 pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
     let (states, masks) = if request.has_instrumentations() {
-        let masks = PhaseMasks::from_slice(request.effective_instrumentations());
+        let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
         if masks.active.intersects(
             InstrumentationPhases::REQUEST
                 .union(InstrumentationPhases::EXECUTE)
@@ -1959,6 +2281,7 @@ fn start_execute_document_instrumented<'a>(
     schema: &'a Schema,
     document: &'a ast::Document,
     request: &'a ExecutionRequest,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
     masks: PhaseMasks,
 ) -> StartExecuteDocument<'a> {
     if !masks.active.contains(InstrumentationPhases::REQUEST) {
@@ -1975,7 +2298,7 @@ fn start_execute_document_instrumented<'a>(
             &request.root_value,
             request.resolvers.as_deref(),
             request.dispatcher.as_ref(),
-            request.effective_instrumentations(),
+            instrumentations,
             request.validate,
             request.max_depth,
             request.allowed_operations,
@@ -1984,11 +2307,12 @@ fn start_execute_document_instrumented<'a>(
             masks,
         )));
     }
-    let (started, states, overrides) = match start_request_ref(schema, request, masks.request) {
-        Ok(ok) => ok,
-        Err(response) => return StartExecuteDocument::ShortCircuit(response),
-    };
-    let effective_masks = masks.filter_by_states(request.effective_instrumentations(), &states);
+    let (started, states, overrides) =
+        match start_request_ref(schema, request, instrumentations, masks.request) {
+            Ok(ok) => ok,
+            Err(response) => return StartExecuteDocument::ShortCircuit(response),
+        };
+    let effective_masks = masks.filter_by_states(instrumentations, &states);
     match entry_branch(effective_masks.active) {
         EntryBranch::Uninstrumented => return StartExecuteDocument::Uninstrumented(overrides),
         EntryBranch::ParseValidateOnly => {
@@ -1996,14 +2320,19 @@ fn start_execute_document_instrumented<'a>(
         }
         EntryBranch::Instrumented => {}
     }
+    let has_active_request = effective_masks
+        .active
+        .contains(InstrumentationPhases::REQUEST);
     StartExecuteDocument::Instrumented(Box::pin(execute_document_instrumented(
         schema,
         document,
         request,
+        instrumentations,
         started,
         states,
         effective_masks,
         overrides,
+        has_active_request,
     )))
 }
 
@@ -2016,14 +2345,18 @@ pub async fn execute_document(
     document: &ast::Document,
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
-    let (states, masks, overrides) = if request.has_instrumentations() {
-        let masks = PhaseMasks::from_slice(request.effective_instrumentations());
+    let resolved = request.resolve_instrumentations();
+    let all_insts = resolved.as_slice();
+    let (states, masks, overrides) = if all_insts.is_empty() {
+        (None, PhaseMasks::EMPTY, None)
+    } else {
+        let masks = PhaseMasks::from_slice(all_insts);
         if masks.active.intersects(
             InstrumentationPhases::REQUEST
                 .union(InstrumentationPhases::EXECUTE)
                 .union(InstrumentationPhases::FIELD),
         ) {
-            match start_execute_document_instrumented(schema, document, request, masks) {
+            match start_execute_document_instrumented(schema, document, request, all_insts, masks) {
                 StartExecuteDocument::Uninstrumented(ov) => (None, PhaseMasks::EMPTY, Some(ov)),
                 StartExecuteDocument::ParseValidateOnly(states, masks, ov) => {
                     (Some(states), masks, Some(ov))
@@ -2034,18 +2367,12 @@ pub async fn execute_document(
         } else {
             (None, masks, None)
         }
-    } else {
-        (None, PhaseMasks::EMPTY, None)
     };
     let overrides = overrides
         .unwrap_or_else(|| crate::instrumentation::RequestRefOverrides::unchanged(request));
 
     let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
-    let insts = if has_validate {
-        request.effective_instrumentations()
-    } else {
-        &[]
-    };
+    let insts = if has_validate { all_insts } else { &[] };
     let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
     let operation_name = overrides.operation_name(request);
     let extensions = overrides.extensions(request);
@@ -2106,27 +2433,31 @@ pub async fn execute_document(
 
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 async fn execute_document_instrumented<'a>(
     schema: &'a Schema,
     document: &'a ast::Document,
     request: &'a ExecutionRequest,
+    insts: &'a [Arc<dyn Instrumentation>],
     started: usize,
     states: RequestStates,
     masks: PhaseMasks,
     overrides: crate::instrumentation::RequestRefOverrides,
+    has_active_request: bool,
 ) -> ExecutionResponse {
     let data = overrides.data(request);
     let extensions = overrides.extensions(request);
-    let insts = request.effective_instrumentations();
-    let request_hooks = RequestHooks::new(
-        schema,
-        data,
-        extensions,
-        insts,
-        &states,
-        masks.request,
-        started,
-    );
+    let request_hooks = has_active_request.then(|| {
+        RequestHooks::new(
+            schema,
+            data,
+            extensions,
+            insts,
+            &states,
+            masks.request,
+            started,
+        )
+    });
     let mut response = execute_document_parts(
         schema,
         document,
@@ -2149,7 +2480,9 @@ async fn execute_document_instrumented<'a>(
         masks,
     )
     .await;
-    request_hooks.finish(Some(&mut response));
+    if let Some(h) = request_hooks {
+        h.finish(Some(&mut response));
+    }
     response
 }
 
@@ -11398,5 +11731,297 @@ pub(crate) fn delegate_complete_value_step<'a>(
             local_tree,
             ValueInput::Owned(value),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TaggedHook {
+        tag: &'static str,
+        phases: InstrumentationPhases,
+        panic_on_start: bool,
+        cancelled: AtomicUsize,
+    }
+
+    impl TaggedHook {
+        fn new(tag: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                tag,
+                phases: InstrumentationPhases::VALIDATE,
+                panic_on_start: false,
+                cancelled: AtomicUsize::new(0),
+            })
+        }
+
+        fn req(tag: &'static str, panic_on_start: bool) -> Arc<Self> {
+            Arc::new(Self {
+                tag,
+                phases: InstrumentationPhases::REQUEST,
+                panic_on_start,
+                cancelled: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl Instrumentation for TaggedHook {
+        fn phases(&self) -> InstrumentationPhases {
+            self.phases
+        }
+
+        fn on_request_start(&self, _ctx: &mut crate::RequestContext<'_>) -> crate::RequestAction {
+            assert!(
+                !self.panic_on_start,
+                "boom in on_request_start ({})",
+                self.tag
+            );
+            crate::RequestAction::Continue
+        }
+
+        fn on_request_cancelled(&self, _ctx: &crate::RequestEndContext<'_>) {
+            self.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn hook_tags(
+        slice: &[Arc<dyn Instrumentation>],
+        known: &[&Arc<TaggedHook>],
+    ) -> Vec<&'static str> {
+        slice
+            .iter()
+            .map(|inst| {
+                known
+                    .iter()
+                    .find(|k| Arc::as_ptr(k).cast::<()>() == Arc::as_ptr(inst).cast::<()>())
+                    .expect("known hook")
+                    .tag
+            })
+            .collect()
+    }
+
+    /// Pins every one of the 24 `(InstrumentationStoragePhase,
+    /// InstrumentationStorageEvent)` pairs of [`storage_transition`] against
+    /// `StorageTransition(p, ev)` in
+    /// `crates/artemis-core/spec/RequestInstrumentations.tla`, and executes
+    /// each pair on a real [`ExecutionRequest`] to verify that actual storage
+    /// phase and canonical `[shared..., owned...]` order agree with the table.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn storage_transition_agrees_with_spec_on_every_pair() {
+        use InstrumentationStorageAction as A;
+        use InstrumentationStorageEvent as E;
+        use InstrumentationStoragePhase as P;
+
+        let table: &[(P, E, P, A)] = &[
+            (P::Empty, E::WithOwned, P::OwnedOnly, A::PushOwned),
+            (
+                P::SharedOnly,
+                E::WithOwned,
+                P::OwnedOnly,
+                A::MergeSharedBeforeOwnedThenPush,
+            ),
+            (P::OwnedOnly, E::WithOwned, P::OwnedOnly, A::PushOwned),
+            (
+                P::Split,
+                E::WithOwned,
+                P::OwnedOnly,
+                A::MergeSharedBeforeOwnedThenPush,
+            ),
+            (
+                P::Empty,
+                E::WithSharedNonEmpty,
+                P::SharedOnly,
+                A::StoreShared,
+            ),
+            (
+                P::SharedOnly,
+                E::WithSharedNonEmpty,
+                P::OwnedOnly,
+                A::MergeSharedBeforeOwnedThenExtend,
+            ),
+            (
+                P::OwnedOnly,
+                E::WithSharedNonEmpty,
+                P::OwnedOnly,
+                A::ExtendOwnedWithShared,
+            ),
+            (
+                P::Split,
+                E::WithSharedNonEmpty,
+                P::OwnedOnly,
+                A::MergeSharedBeforeOwnedThenExtend,
+            ),
+            (P::Empty, E::WithSharedEmpty, P::Empty, A::Noop),
+            (P::SharedOnly, E::WithSharedEmpty, P::SharedOnly, A::Noop),
+            (P::OwnedOnly, E::WithSharedEmpty, P::OwnedOnly, A::Noop),
+            (P::Split, E::WithSharedEmpty, P::Split, A::Noop),
+            (P::Empty, E::Normalize, P::Empty, A::Noop),
+            (P::SharedOnly, E::Normalize, P::SharedOnly, A::Noop),
+            (P::OwnedOnly, E::Normalize, P::OwnedOnly, A::Noop),
+            (
+                P::Split,
+                E::Normalize,
+                P::OwnedOnly,
+                A::MergeSharedBeforeOwned,
+            ),
+            (P::Empty, E::ResolveRef, P::Empty, A::BorrowEmpty),
+            (P::SharedOnly, E::ResolveRef, P::SharedOnly, A::BorrowShared),
+            (P::OwnedOnly, E::ResolveRef, P::OwnedOnly, A::BorrowOwned),
+            (P::Split, E::ResolveRef, P::Split, A::MaterializeSplit),
+            (P::Empty, E::TakeOwned, P::Empty, A::TakeEmpty),
+            (P::SharedOnly, E::TakeOwned, P::Empty, A::TakeShared),
+            (P::OwnedOnly, E::TakeOwned, P::Empty, A::TakeOwnedVec),
+            (P::Split, E::TakeOwned, P::Empty, A::TakeMergedSplit),
+        ];
+
+        assert_eq!(table.len(), 24, "4 phases x 6 events");
+
+        let s = TaggedHook::new("S");
+        let o = TaggedHook::new("O");
+        let x = TaggedHook::new("X");
+        let known = [&s, &o, &x];
+
+        let make_phase = |phase: P| -> (ExecutionRequest, Vec<&'static str>) {
+            let mut req = ExecutionRequest::new("{ a }");
+            let tags = match phase {
+                P::Empty => vec![],
+                P::SharedOnly => {
+                    req = req.with_shared_instrumentations(Arc::from([
+                        s.clone() as Arc<dyn Instrumentation>
+                    ]));
+                    vec!["S"]
+                }
+                P::OwnedOnly => {
+                    req.instrumentations.push(o.clone());
+                    vec!["O"]
+                }
+                P::Split => {
+                    req = req.with_shared_instrumentations(Arc::from([
+                        s.clone() as Arc<dyn Instrumentation>
+                    ]));
+                    req.instrumentations.push(o.clone());
+                    vec!["S", "O"]
+                }
+            };
+            assert_eq!(req.storage_phase(), phase);
+            (req, tags)
+        };
+
+        for &(phase, event, expected_next, expected_action) in table {
+            assert_eq!(
+                storage_transition(phase, event),
+                (expected_next, expected_action),
+                "table mismatch for ({phase:?}, {event:?})"
+            );
+
+            let (mut req, mut expected_tags) = make_phase(phase);
+            match event {
+                E::WithOwned => {
+                    req = req.with_instrumentation(x.clone());
+                    expected_tags.push("X");
+                    assert_eq!(req.storage_phase(), expected_next);
+                    assert_eq!(
+                        hook_tags(req.resolve_instrumentations().as_slice(), &known),
+                        expected_tags
+                    );
+                }
+                E::WithSharedNonEmpty => {
+                    req = req.with_shared_instrumentations(Arc::from([
+                        x.clone() as Arc<dyn Instrumentation>
+                    ]));
+                    expected_tags.push("X");
+                    assert_eq!(req.storage_phase(), expected_next);
+                    assert_eq!(
+                        hook_tags(req.resolve_instrumentations().as_slice(), &known),
+                        expected_tags
+                    );
+                }
+                E::WithSharedEmpty => {
+                    req = req.with_shared_instrumentations(Arc::from([]));
+                    assert_eq!(req.storage_phase(), expected_next);
+                    assert_eq!(
+                        hook_tags(req.resolve_instrumentations().as_slice(), &known),
+                        expected_tags
+                    );
+                }
+                E::Normalize => {
+                    let slice = req.normalize_instrumentations();
+                    assert_eq!(hook_tags(slice, &known), expected_tags);
+                    assert_eq!(req.storage_phase(), expected_next);
+                }
+                E::ResolveRef => {
+                    let resolved = req.resolve_instrumentations();
+                    assert_eq!(
+                        matches!(resolved, ResolvedInstrumentations::Merged(_)),
+                        phase == P::Split
+                    );
+                    assert_eq!(hook_tags(resolved.as_slice(), &known), expected_tags);
+                    assert_eq!(req.storage_phase(), expected_next);
+                }
+                E::TakeOwned => {
+                    let taken = req.take_owned_instrumentations();
+                    assert_eq!(
+                        matches!(taken, OwnedInstrumentations::Shared(_)),
+                        phase == P::SharedOnly
+                    );
+                    assert_eq!(hook_tags(taken.as_slice(), &known), expected_tags);
+                    assert_eq!(req.storage_phase(), expected_next);
+                }
+            }
+        }
+    }
+
+    /// Bug 4 (`StoragePreservedOnUnwind`): a panic unwinding out of
+    /// `on_request_start` inside `start_request_mut` must leave `request`'s
+    /// instrumentations intact (and cancel any outer hooks that already started).
+    #[test]
+    fn start_request_mut_preserves_instrumentations_on_unwind() {
+        let schema = crate::SchemaBuilder::new()
+            .add_sdl("type Query { a: String }")
+            .build()
+            .unwrap();
+
+        // Case 1: SharedOnly storage
+        let h1 = TaggedHook::req("S1", false);
+        let h2 = TaggedHook::req("S2", true);
+        let mut req_shared =
+            ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([
+                h1.clone() as Arc<dyn Instrumentation>,
+                h2.clone() as Arc<dyn Instrumentation>,
+            ]));
+        let masks = PhaseMasks::from_slice(req_shared.normalize_instrumentations());
+        let mut states = RequestStates::EMPTY;
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = start_request_mut(&schema, &mut req_shared, &mut states, masks.request);
+        }));
+        assert!(res.is_err(), "expected panic from S2");
+        assert_eq!(h1.cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            req_shared.storage_phase(),
+            InstrumentationStoragePhase::SharedOnly
+        );
+        assert_eq!(req_shared.effective_instrumentations().len(), 2);
+
+        // Case 2: Split storage normalized before start_request_mut
+        let s1 = TaggedHook::req("S", false);
+        let o1 = TaggedHook::req("O", true);
+        let mut req_split = ExecutionRequest::new("{ a }")
+            .with_shared_instrumentations(Arc::from([s1.clone() as Arc<dyn Instrumentation>]));
+        req_split.instrumentations.push(o1.clone());
+        let masks2 = PhaseMasks::from_slice(req_split.normalize_instrumentations());
+        let mut states2 = RequestStates::EMPTY;
+        let res2 = catch_unwind(AssertUnwindSafe(|| {
+            let _ = start_request_mut(&schema, &mut req_split, &mut states2, masks2.request);
+        }));
+        assert!(res2.is_err(), "expected panic from O");
+        assert_eq!(s1.cancelled.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            req_split.storage_phase(),
+            InstrumentationStoragePhase::OwnedOnly
+        );
+        assert_eq!(req_split.effective_instrumentations().len(), 2);
     }
 }

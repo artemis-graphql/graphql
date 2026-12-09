@@ -1319,12 +1319,12 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
 /// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
 /// is `'static` and can be moved to another task).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
     let masks = if request.has_instrumentations() {
-        PhaseMasks::from_slice(request.effective_instrumentations())
+        PhaseMasks::from_slice(request.normalize_instrumentations())
     } else {
         PhaseMasks::EMPTY
     };
@@ -1703,7 +1703,7 @@ where
             analysis,
             states,
             effective_masks,
-            started,
+            if has_active_request { started } else { 0 },
         )),
         SetupOutcome::Single(response) => {
             if response.data.is_some() {
