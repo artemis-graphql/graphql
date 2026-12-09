@@ -7,6 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
@@ -17,6 +18,7 @@ use crate::incremental::list_stream::{
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
+use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::{ObjectField, Value};
 
@@ -179,6 +181,13 @@ impl RequestData {
             .get(&TypeId::of::<T>())
             .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
     }
+
+    /// Remove and return a stored value of type `T`, if present.
+    pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
+        self.entries
+            .shift_remove(&TypeId::of::<T>())
+            .and_then(|arc| arc.downcast::<T>().ok())
+    }
 }
 
 /// Execution context passed to every [`FieldResolver::resolve`] invocation.
@@ -244,6 +253,33 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn local_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.local_context.get_arc::<T>()
+    }
+
+    /// Cooperative cancellation and deadline handle for this request, if a
+    /// timeout or deadline is active.
+    #[inline]
+    pub fn cancellation(&self) -> Option<&'a Cancellation> {
+        self.data.get::<Cancellation>()
+    }
+
+    /// Absolute deadline for this request, if a timeout is configured.
+    #[inline]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.cancellation().and_then(Cancellation::deadline)
+    }
+
+    /// Remaining time until this request's deadline (`Some(Duration::ZERO)`
+    /// once expired or cancelled, `None` if no timeout is configured).
+    #[inline]
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.cancellation().and_then(Cancellation::remaining)
+    }
+
+    /// Return `true` if this request has been cancelled or its deadline has
+    /// elapsed.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some_and(Cancellation::is_cancelled)
     }
 
     /// Report an additional error located at this field, at the response path
@@ -736,20 +772,152 @@ pub fn default_type_resolver(value: &Value) -> Option<&str> {
     }
 }
 
-/// Registry mapping `(TypeName, FieldName)` to [`FieldResolver`]s, root
-/// subscription fields to [`SubscriptionResolver`]s, and abstract type names to
-/// [`TypeResolver`]s.
+/// Discriminant of a single `(TypeName, FieldName)` slot in a
+/// [`ResolverRegistry`] (`spec/ResolverRegistry.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldEntryKind {
+    /// No custom resolver registered for this coordinate.
+    Empty,
+    /// A plain [`FieldResolver`] (including directive-wrapped fields).
+    Field,
+    /// A [`ListStreamResolver`] paired with its [`CollectListStream`] fallback.
+    ListStream,
+}
+
+/// Registration events that mutate one `(TypeName, FieldName)` slot in a
+/// [`ResolverRegistry`] (`spec/ResolverRegistry.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolverEntryEvent {
+    /// `ResolverRegistry::register_field` (including `ServerBuilder::apply_wirings`
+    /// wrapping a field or list-stream resolver into a plain `FieldResolver`).
+    RegisterField,
+    /// `ResolverRegistry::register_list_stream`.
+    RegisterListStream,
+}
+
+/// Pure transition table for one `(TypeName, FieldName)` slot in a
+/// [`ResolverRegistry`] (`spec/ResolverRegistry.tla::EntryTransition`).
+///
+/// Every registration atomically replaces the slot with the new kind, making
+/// stale `list_streams` entries unrepresentable.
+#[inline]
+pub(crate) const fn resolver_entry_transition(
+    _current: FieldEntryKind,
+    event: ResolverEntryEvent,
+) -> FieldEntryKind {
+    match event {
+        ResolverEntryEvent::RegisterField => FieldEntryKind::Field,
+        ResolverEntryEvent::RegisterListStream => FieldEntryKind::ListStream,
+    }
+}
+
+/// Lookup outcome for one field execution across `(request_entry,
+/// schema_entry, stream_active)` (`spec/ResolverRegistry.tla::ResolveLookup`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedLookup {
+    /// No custom resolver in either registry: use default property lookup.
+    Default,
+    /// Run the per-request [`FieldResolver`] (post-resolve slicing if `@stream`
+    /// is active).
+    RequestField,
+    /// Run the per-request [`ListStreamResolver`] (only when `@stream` is active).
+    RequestListStream,
+    /// Run the schema [`FieldResolver`] (post-resolve slicing if `@stream` is
+    /// active).
+    SchemaField,
+    /// Run the schema [`ListStreamResolver`] (only when `@stream` is active).
+    SchemaListStream,
+}
+
+/// Pure precedence decision across `(request, schema, stream_active)`
+/// (`spec/ResolverRegistry.tla::ResolveLookup`).
+///
+/// Whenever the per-request registry holds *any* entry for `(TypeName,
+/// FieldName)`, it shadows the schema registry completely: a per-request
+/// `Field` entry never falls through to a schema `ListStream` entry under
+/// `@stream`.
+#[inline]
+pub(crate) const fn resolve_stream_lookup(
+    request: FieldEntryKind,
+    schema: FieldEntryKind,
+    stream_active: bool,
+) -> ResolvedLookup {
+    match (request, schema, stream_active) {
+        (FieldEntryKind::ListStream, _, true) => ResolvedLookup::RequestListStream,
+        (FieldEntryKind::Field, _, _) | (FieldEntryKind::ListStream, _, false) => {
+            ResolvedLookup::RequestField
+        }
+        (FieldEntryKind::Empty, FieldEntryKind::ListStream, true) => {
+            ResolvedLookup::SchemaListStream
+        }
+        (FieldEntryKind::Empty, FieldEntryKind::Field, _)
+        | (FieldEntryKind::Empty, FieldEntryKind::ListStream, false) => ResolvedLookup::SchemaField,
+        (FieldEntryKind::Empty, FieldEntryKind::Empty, _) => ResolvedLookup::Default,
+    }
+}
+
+/// Unified entry stored in [`ResolverRegistry::fields`] for one
+/// `(TypeName, FieldName)` coordinate (`spec/ResolverRegistry.tla`).
+///
+/// Keeping plain field resolvers and async-list stream resolvers in a single
+/// map makes dual-map desynchronization (`fields[T][f] != list_streams[T][f]`)
+/// unrepresentable.
+#[derive(Clone)]
+pub(crate) enum FieldEntry {
+    /// Plain [`FieldResolver`] (including directive-wrapped fields).
+    Field(Arc<dyn FieldResolver>),
+    /// [`ListStreamResolver`] paired with its [`CollectListStream`] fallback
+    /// for non-streamed execution.
+    ListStream {
+        field: Arc<dyn FieldResolver>,
+        stream: Arc<dyn ListStreamResolver>,
+    },
+}
+
+impl FieldEntry {
+    #[inline]
+    pub(crate) fn field_resolver(&self) -> &Arc<dyn FieldResolver> {
+        match self {
+            Self::Field(r) | Self::ListStream { field: r, .. } => r,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn list_stream(&self) -> Option<&Arc<dyn ListStreamResolver>> {
+        match self {
+            Self::Field(_) => None,
+            Self::ListStream { stream, .. } => Some(stream),
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn kind(&self) -> FieldEntryKind {
+        match self {
+            Self::Field(_) => FieldEntryKind::Field,
+            Self::ListStream { .. } => FieldEntryKind::ListStream,
+        }
+    }
+}
+
+/// Registry mapping `(TypeName, FieldName)` to [`FieldResolver`]s /
+/// [`ListStreamResolver`]s, root subscription fields to
+/// [`SubscriptionResolver`]s, and abstract type names to [`TypeResolver`]s.
 #[derive(Default, Clone)]
 pub struct ResolverRegistry {
-    fields: OrderedMap<String, OrderedMap<String, Arc<dyn FieldResolver>>>,
+    fields: OrderedMap<String, OrderedMap<String, FieldEntry>>,
     subscriptions: OrderedMap<String, OrderedMap<String, Arc<dyn SubscriptionResolver>>>,
     types: OrderedMap<String, Arc<dyn TypeResolver>>,
-    list_streams: OrderedMap<String, OrderedMap<String, Arc<dyn ListStreamResolver>>>,
 }
 
 impl std::fmt::Debug for ResolverRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let field_count: usize = self.fields.values().map(OrderedMap::len).sum();
+        let list_stream_count: usize = self
+            .fields
+            .values()
+            .flat_map(OrderedMap::values)
+            .filter(|entry| entry.list_stream().is_some())
+            .count();
         f.debug_struct("ResolverRegistry")
             .field("field_resolvers", &field_count)
             .field(
@@ -761,14 +929,7 @@ impl std::fmt::Debug for ResolverRegistry {
                     .sum::<usize>(),
             )
             .field("type_resolvers", &self.types.len())
-            .field(
-                "list_stream_resolvers",
-                &self
-                    .list_streams
-                    .values()
-                    .map(OrderedMap::len)
-                    .sum::<usize>(),
-            )
+            .field("list_stream_resolvers", &list_stream_count)
             .finish()
     }
 }
@@ -779,24 +940,44 @@ impl ResolverRegistry {
         Self::default()
     }
 
+    /// Single writer for `self.fields`: atomically installs `entry` for
+    /// `(type_name, field_name)` in accordance with [`resolver_entry_transition`].
+    fn insert_field_entry(&mut self, type_name: String, field_name: String, entry: FieldEntry) {
+        let event = match &entry {
+            FieldEntry::Field(_) => ResolverEntryEvent::RegisterField,
+            FieldEntry::ListStream { .. } => ResolverEntryEvent::RegisterListStream,
+        };
+        if let Some(by_field) = self.fields.get_mut(&type_name) {
+            let prev = by_field
+                .get(&field_name)
+                .map_or(FieldEntryKind::Empty, FieldEntry::kind);
+            debug_assert_eq!(resolver_entry_transition(prev, event), entry.kind());
+            by_field.insert(field_name, entry);
+        } else {
+            debug_assert_eq!(
+                resolver_entry_transition(FieldEntryKind::Empty, event),
+                entry.kind()
+            );
+            let mut by_field = OrderedMap::with_capacity(1);
+            by_field.push_unique(field_name, entry);
+            self.fields.push_unique(type_name, by_field);
+        }
+    }
+
     /// Register a [`FieldResolver`] (owned, `Arc<R>`, or `Arc<dyn FieldResolver>`)
-    /// for `type_name.field_name`.
+    /// for `type_name.field_name`, replacing any field or list-stream resolver
+    /// previously registered for it.
     pub fn register_field(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> &mut Self {
-        let type_name = type_name.into();
-        let field_name = field_name.into();
-        let resolver = resolver.into_shared();
-        if let Some(by_field) = self.fields.get_mut(&type_name) {
-            by_field.insert(field_name, resolver);
-        } else {
-            let mut by_field = OrderedMap::with_capacity(1);
-            by_field.push_unique(field_name, resolver);
-            self.fields.push_unique(type_name, by_field);
-        }
+        self.insert_field_entry(
+            type_name.into(),
+            field_name.into(),
+            FieldEntry::Field(resolver.into_shared()),
+        );
         self
     }
 
@@ -936,21 +1117,16 @@ impl ResolverRegistry {
         field_name: impl Into<String>,
         resolver: impl ListStreamResolver + 'static,
     ) -> &mut Self {
-        let type_name = type_name.into();
-        let field_name = field_name.into();
         let resolver = resolver.into_shared();
-        self.register_field(
-            type_name.clone(),
-            field_name.clone(),
-            CollectListStream(Arc::clone(&resolver)),
+        let field: Arc<dyn FieldResolver> = Arc::new(CollectListStream(Arc::clone(&resolver)));
+        self.insert_field_entry(
+            type_name.into(),
+            field_name.into(),
+            FieldEntry::ListStream {
+                field,
+                stream: resolver,
+            },
         );
-        if let Some(by_field) = self.list_streams.get_mut(&type_name) {
-            by_field.insert(field_name, resolver);
-        } else {
-            let mut by_field = OrderedMap::with_capacity(1);
-            by_field.push_unique(field_name, resolver);
-            self.list_streams.push_unique(type_name, by_field);
-        }
         self
     }
 
@@ -989,19 +1165,20 @@ impl ResolverRegistry {
         type_name: &str,
         field_name: &str,
     ) -> Option<&Arc<dyn ListStreamResolver>> {
-        if self.list_streams.is_empty() {
-            return None;
-        }
-        self.list_streams.get(type_name)?.get(field_name)
+        self.get_type_fields(type_name)?
+            .get(field_name)?
+            .list_stream()
     }
 
     /// Iterate over every registered async-list field as
     /// `(type_name, field_name)`.
     pub fn list_stream_fields(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.list_streams.iter().flat_map(|(type_name, by_field)| {
-            by_field
-                .keys()
-                .map(move |field_name| (type_name.as_str(), field_name.as_str()))
+        self.fields.iter().flat_map(|(type_name, by_field)| {
+            by_field.iter().filter_map(move |(field_name, entry)| {
+                entry
+                    .list_stream()
+                    .map(|_| (type_name.as_str(), field_name.as_str()))
+            })
         })
     }
 
@@ -1015,12 +1192,12 @@ impl ResolverRegistry {
         self
     }
 
-    /// Look up all registered field resolvers for `type_name` without allocating.
+    /// Look up all registered field entries for `type_name` without allocating.
     #[inline]
     pub(crate) fn get_type_fields(
         &self,
         type_name: &str,
-    ) -> Option<&OrderedMap<String, Arc<dyn FieldResolver>>> {
+    ) -> Option<&OrderedMap<String, FieldEntry>> {
         if self.fields.is_empty() {
             return None;
         }
@@ -1030,7 +1207,9 @@ impl ResolverRegistry {
     /// Look up a registered [`FieldResolver`] by `(type_name, field_name)` without allocating.
     #[inline]
     pub fn get_field(&self, type_name: &str, field_name: &str) -> Option<&Arc<dyn FieldResolver>> {
-        self.get_type_fields(type_name)?.get(field_name)
+        self.get_type_fields(type_name)?
+            .get(field_name)
+            .map(FieldEntry::field_resolver)
     }
 
     /// Look up a registered [`TypeResolver`] for an abstract type.
@@ -1045,10 +1224,7 @@ impl ResolverRegistry {
     /// Return `true` if no field, subscription or type resolvers are registered.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty()
-            && self.subscriptions.is_empty()
-            && self.types.is_empty()
-            && self.list_streams.is_empty()
+        self.fields.is_empty() && self.subscriptions.is_empty() && self.types.is_empty()
     }
 }
 
@@ -1143,7 +1319,7 @@ mod arc_unwrap_tests {
             Arc::as_ptr(reg.get_list_stream("Query", "dyn").unwrap()).cast::<()>(),
             dyn_ptr
         );
-        // One in local var, one in list_streams, one in CollectListStream fallback.
+        // One in local var, one in FieldEntry::ListStream::stream, one in CollectListStream fallback.
         assert_eq!(Arc::strong_count(&concrete), 3);
         assert_eq!(Arc::strong_count(&dyn_arc), 3);
     }
@@ -1195,5 +1371,198 @@ mod arc_unwrap_tests {
         assert_eq!(resp.to_json_string(), r#"{"data":{"answer":42}}"#);
         assert_eq!(owned_calls.load(Ordering::SeqCst), 1);
         assert_eq!(borrowed_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod resolver_registry_state_tests {
+    use super::*;
+    use crate::executor::TypeResolvers;
+    use crate::incremental::list_stream::ListStreamFuture;
+
+    struct MarkerResolver;
+    impl FieldResolver for MarkerResolver {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            ResolveFuture::ready_value(Ok(Value::Null))
+        }
+    }
+    impl ListStreamResolver for MarkerResolver {
+        fn resolve_stream<'a>(&'a self, _ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+            ListStreamFuture::Ready(Err(FieldError::new("unused")))
+        }
+    }
+
+    /// Pins `resolver_entry_transition` and real `ResolverRegistry` mutations
+    /// to `spec/ResolverRegistry.tla::EntryTransition` on all 3 x 2 pairs.
+    #[test]
+    fn resolver_entry_transition_agrees_with_spec_on_every_pair() {
+        use FieldEntryKind as K;
+        use ResolverEntryEvent as E;
+
+        let table: [(K, E, K); 6] = [
+            (K::Empty, E::RegisterField, K::Field),
+            (K::Empty, E::RegisterListStream, K::ListStream),
+            (K::Field, E::RegisterField, K::Field),
+            (K::Field, E::RegisterListStream, K::ListStream),
+            (K::ListStream, E::RegisterField, K::Field),
+            (K::ListStream, E::RegisterListStream, K::ListStream),
+        ];
+
+        for (initial, event, expected) in table {
+            assert_eq!(
+                resolver_entry_transition(initial, event),
+                expected,
+                "transition mismatch for ({initial:?}, {event:?})"
+            );
+
+            // Verify live `ResolverRegistry` reaches the exact same kind and
+            // keeps `get_field`, `get_list_stream`, and `list_stream_fields`
+            // consistent.
+            let mut reg = ResolverRegistry::new();
+            match initial {
+                K::Empty => {}
+                K::Field => {
+                    reg.register_field("Query", "f", MarkerResolver);
+                }
+                K::ListStream => {
+                    reg.register_list_stream("Query", "f", MarkerResolver);
+                }
+            }
+            match event {
+                E::RegisterField => {
+                    reg.register_field("Query", "f", MarkerResolver);
+                }
+                E::RegisterListStream => {
+                    reg.register_list_stream("Query", "f", MarkerResolver);
+                }
+            }
+            let actual = reg
+                .get_type_fields("Query")
+                .and_then(|m| m.get("f"))
+                .map_or(K::Empty, FieldEntry::kind);
+            assert_eq!(
+                actual, expected,
+                "live registry mismatch for ({initial:?}, {event:?})"
+            );
+            assert!(reg.get_field("Query", "f").is_some());
+            assert_eq!(
+                reg.get_list_stream("Query", "f").is_some(),
+                expected == K::ListStream
+            );
+            assert_eq!(
+                reg.list_stream_fields().count(),
+                usize::from(expected == K::ListStream)
+            );
+        }
+    }
+
+    /// Pins `resolve_stream_lookup` and live `TypeResolvers::resolve_for_stream`
+    /// to `spec/ResolverRegistry.tla::ResolveLookup` on all 3 x 3 x 2 = 18 triples.
+    #[test]
+    fn resolve_stream_lookup_agrees_with_spec_on_every_triple() {
+        use FieldEntryKind as K;
+        use ResolvedLookup as L;
+
+        let table: [(K, K, bool, L); 18] = [
+            (K::Empty, K::Empty, false, L::Default),
+            (K::Empty, K::Empty, true, L::Default),
+            (K::Empty, K::Field, false, L::SchemaField),
+            (K::Empty, K::Field, true, L::SchemaField),
+            (K::Empty, K::ListStream, false, L::SchemaField),
+            (K::Empty, K::ListStream, true, L::SchemaListStream),
+            (K::Field, K::Empty, false, L::RequestField),
+            (K::Field, K::Empty, true, L::RequestField),
+            (K::Field, K::Field, false, L::RequestField),
+            (K::Field, K::Field, true, L::RequestField),
+            (K::Field, K::ListStream, false, L::RequestField),
+            (K::Field, K::ListStream, true, L::RequestField),
+            (K::ListStream, K::Empty, false, L::RequestField),
+            (K::ListStream, K::Empty, true, L::RequestListStream),
+            (K::ListStream, K::Field, false, L::RequestField),
+            (K::ListStream, K::Field, true, L::RequestListStream),
+            (K::ListStream, K::ListStream, false, L::RequestField),
+            (K::ListStream, K::ListStream, true, L::RequestListStream),
+        ];
+
+        for (req_kind, schema_kind, stream_active, expected) in table {
+            assert_eq!(
+                resolve_stream_lookup(req_kind, schema_kind, stream_active),
+                expected,
+                "lookup mismatch for ({req_kind:?}, {schema_kind:?}, {stream_active})"
+            );
+
+            // Build distinct Arc pointers so we can verify which registry won.
+            let mut req_reg = ResolverRegistry::new();
+            let req_field_arc: Arc<dyn FieldResolver> = Arc::new(MarkerResolver);
+            let req_stream_arc: Arc<dyn ListStreamResolver> = Arc::new(MarkerResolver);
+            match req_kind {
+                K::Empty => {}
+                K::Field => {
+                    req_reg.register_field("Query", "f", Arc::clone(&req_field_arc));
+                }
+                K::ListStream => {
+                    req_reg.register_list_stream("Query", "f", Arc::clone(&req_stream_arc));
+                }
+            }
+
+            let mut schema_reg = ResolverRegistry::new();
+            let schema_field_arc: Arc<dyn FieldResolver> = Arc::new(MarkerResolver);
+            let schema_stream_arc: Arc<dyn ListStreamResolver> = Arc::new(MarkerResolver);
+            match schema_kind {
+                K::Empty => {}
+                K::Field => {
+                    schema_reg.register_field("Query", "f", Arc::clone(&schema_field_arc));
+                }
+                K::ListStream => {
+                    schema_reg.register_list_stream("Query", "f", Arc::clone(&schema_stream_arc));
+                }
+            }
+
+            let tr = TypeResolvers::from_parts(
+                req_reg.get_type_fields("Query"),
+                schema_reg.get_type_fields("Query"),
+            );
+            let resolved = tr.resolve_for_stream("f", stream_active);
+            let field_res = resolved.field;
+            let stream_res = resolved.list_stream;
+            match expected {
+                L::Default => {
+                    assert!(field_res.is_none());
+                    assert!(stream_res.is_none());
+                }
+                L::RequestField => {
+                    let f = field_res.expect("request field resolver");
+                    assert!(stream_res.is_none());
+                    assert_eq!(
+                        Arc::as_ptr(f).cast::<()>(),
+                        Arc::as_ptr(req_reg.get_field("Query", "f").unwrap()).cast::<()>()
+                    );
+                }
+                L::RequestListStream => {
+                    assert!(field_res.is_some());
+                    let s = stream_res.expect("request list stream");
+                    assert_eq!(
+                        Arc::as_ptr(s).cast::<()>(),
+                        Arc::as_ptr(&req_stream_arc).cast::<()>()
+                    );
+                }
+                L::SchemaField => {
+                    let f = field_res.expect("schema field resolver");
+                    assert!(stream_res.is_none());
+                    assert_eq!(
+                        Arc::as_ptr(f).cast::<()>(),
+                        Arc::as_ptr(schema_reg.get_field("Query", "f").unwrap()).cast::<()>()
+                    );
+                }
+                L::SchemaListStream => {
+                    assert!(field_res.is_some());
+                    let s = stream_res.expect("schema list stream");
+                    assert_eq!(
+                        Arc::as_ptr(s).cast::<()>(),
+                        Arc::as_ptr(&schema_stream_arc).cast::<()>()
+                    );
+                }
+            }
+        }
     }
 }

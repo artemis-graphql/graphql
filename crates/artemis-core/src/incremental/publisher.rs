@@ -51,6 +51,10 @@ use crate::incremental::lifecycle::{
 use crate::incremental::wire::PayloadBuilder;
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
+use crate::timeout::{
+    CancelGuard, Cancellation, TimeoutBudget, Timer, incremental_timeout_response,
+    request_timeout_response, sleep,
+};
 use crate::value::Value;
 
 fn step(phase: &mut RecordPhase, event: RecordEvent) {
@@ -840,33 +844,49 @@ impl<'a> Future for NextCompletions<'a> {
 async fn drive<F: Future + Unpin>(
     fut: F,
     dispatcher: Option<&Arc<dyn BatchDispatcher>>,
+    cancellation: Option<&Cancellation>,
 ) -> F::Output {
     match dispatcher {
-        Some(d) => DispatchDriver::new(fut, Arc::clone(d)).await,
+        Some(d) => {
+            DispatchDriver::new(fut, Arc::clone(d))
+                .with_cancellation(cancellation.cloned())
+                .await
+        }
         None => fut.await,
     }
 }
 
-/// Produce every payload of an incremental response into `out`.
+/// The terminal payload returned by [`publish`], handed over synchronously
+/// after `OwnedRequestHooks::finish(None)` completes so the stream reaches
+/// [`PublisherPhase::Completed`] on the same poll that yields it.
+pub(crate) enum FinalPayload {
+    /// The initial result with nothing pending (`is_last() == true`).
+    InitialComplete(ExecutionResponse),
+    /// The final subsequent payload (`hasNext: false`).
+    LastPayload(ExecutionResponse),
+}
+
+/// Produce every non-terminal payload of an incremental response into `out`
+/// and return the terminal payload so the caller can close request hooks
+/// before handing it over synchronously via [`Emitter::finish_with`].
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn publish<'a>(
     op: &'a OpCtx<'a>,
     root_value: &'a Value,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     out: &Emitter,
-) {
+) -> FinalPayload {
+    let cancellation = op.data.get::<Cancellation>();
     let initial = drive(
         std::pin::pin!(run_initial(op, root_value)),
         dispatcher.as_ref(),
+        cancellation,
     )
     .await;
     let mut graph = Graph::default();
     graph.add_records(initial.records, Owner::Delivered);
     if !graph.has_next() {
-        out.emit_with(PublisherEvent::InitialComplete, initial.response)
-            .await;
-        out.transition(PublisherEvent::Taken);
-        return;
+        return FinalPayload::InitialComplete(initial.response);
     }
     let payload = std::mem::take(&mut graph.payload).initial(initial.response, true);
     out.emit_with(PublisherEvent::InitialWithPending, payload)
@@ -934,20 +954,11 @@ pub(crate) async fn publish<'a>(
         }
         let has_next = graph.has_next();
         if graph.payload.has_entries() || !has_next {
-            let event = if has_next {
-                PublisherEvent::Payload
-            } else {
-                PublisherEvent::LastPayload
-            };
-            out.emit_with(
-                event,
-                std::mem::take(&mut graph.payload).subsequent(has_next),
-            )
-            .await;
+            let payload = std::mem::take(&mut graph.payload).subsequent(has_next);
             if !has_next {
-                out.transition(PublisherEvent::Taken);
-                return;
+                return FinalPayload::LastPayload(payload);
             }
+            out.emit_with(PublisherEvent::Payload, payload).await;
             continue;
         }
         if !graph.resume.is_empty() {
@@ -963,6 +974,7 @@ pub(crate) async fn publish<'a>(
                 done: std::mem::take(&mut done_buf),
             },
             dispatcher.as_ref(),
+            cancellation,
         )
         .await;
         running = rest;
@@ -1004,32 +1016,46 @@ impl Emitter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn transition(&self, event: PublisherEvent) {
-        let mut shared = self.lock();
-        shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
-            panic!(
-                "invalid publisher transition {:?} on {event:?}",
-                shared.phase
-            )
-        });
-    }
-
-    /// Transition the publisher phase and hand `payload` to the consumer in a
-    /// single lock acquisition; resolves once the consumer has taken it and
-    /// polled again.
+    /// Transition the publisher phase and hand a non-terminal (`hasNext: true`)
+    /// `payload` to the consumer in a single lock acquisition; resolves once
+    /// the consumer has taken it and polled again.
     async fn emit_with(&self, event: PublisherEvent, payload: ExecutionResponse) {
         {
             let mut shared = self.lock();
-            shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+            let next = publisher_transition(shared.phase, event).unwrap_or_else(|| {
                 panic!(
                     "invalid publisher transition {:?} on {event:?}",
                     shared.phase
                 )
             });
+            debug_assert_eq!(next, PublisherPhase::Outstanding);
+            shared.phase = next;
             let previous = shared.payload.replace(payload);
             debug_assert!(previous.is_none(), "one payload at a time");
         }
         YieldOnce(false).await;
+    }
+
+    /// Transition the publisher phase to [`PublisherPhase::Completed`] and
+    /// store the terminal payload in a single lock acquisition without
+    /// suspending, so [`IncrementalStream::poll_next`] finishes the publisher
+    /// future and delivers the payload in the same poll.
+    pub(crate) fn finish_with(&self, final_payload: FinalPayload) {
+        let (event, payload) = match final_payload {
+            FinalPayload::InitialComplete(p) => (PublisherEvent::InitialComplete, p),
+            FinalPayload::LastPayload(p) => (PublisherEvent::LastPayload, p),
+        };
+        let mut shared = self.lock();
+        let next = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+            panic!(
+                "invalid publisher transition {:?} on {event:?}",
+                shared.phase
+            )
+        });
+        debug_assert_eq!(next, PublisherPhase::Completed);
+        shared.phase = next;
+        let previous = shared.payload.replace(payload);
+        debug_assert!(previous.is_none(), "one payload at a time");
     }
 }
 
@@ -1050,19 +1076,58 @@ impl Future for YieldOnce {
     }
 }
 
+/// Optional timeout state owned by [`IncrementalStream`] across all payloads
+/// of an incremental `@defer` / `@stream` response.
+pub(crate) struct StreamTimeout {
+    pub(crate) budget: TimeoutBudget,
+    pub(crate) timer: Option<Arc<dyn Timer>>,
+    pub(crate) sleep: Option<BoxFuture<'static, ()>>,
+    pub(crate) cancel: CancelGuard,
+    pub(crate) emitted_any: bool,
+}
+
 /// The response stream of an incremental execution: polls the publisher and
 /// returns each payload it emits.
 pub(crate) struct IncrementalStream<'s> {
     publisher: Option<BoxFuture<'s, ()>>,
     emitter: Emitter,
+    timeout: Option<Box<StreamTimeout>>,
 }
 
 impl<'s> IncrementalStream<'s> {
-    pub(crate) fn new(publisher: BoxFuture<'s, ()>, emitter: Emitter) -> Self {
+    pub(crate) fn new(
+        publisher: BoxFuture<'s, ()>,
+        emitter: Emitter,
+        timeout: Option<StreamTimeout>,
+    ) -> Self {
         Self {
             publisher: Some(publisher),
             emitter,
+            timeout: timeout.map(Box::new),
         }
+    }
+
+    fn abort_timed_out(&mut self) -> Poll<Option<ExecutionResponse>> {
+        let emitted_any = if let Some(mut t) = self.timeout.take() {
+            t.cancel.cancel();
+            t.emitted_any
+        } else {
+            false
+        };
+        {
+            let mut shared = self.emitter.lock();
+            if let Some(next) = publisher_transition(shared.phase, PublisherEvent::Cancel) {
+                shared.phase = next;
+            }
+            shared.payload = None;
+        }
+        self.publisher = None;
+        let resp = if emitted_any {
+            incremental_timeout_response()
+        } else {
+            request_timeout_response()
+        };
+        Poll::Ready(Some(resp))
     }
 }
 
@@ -1073,36 +1138,98 @@ impl Stream for IncrementalStream<'_> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<ExecutionResponse>> {
-        let Some(publisher) = self.publisher.as_mut() else {
+        let this = &mut *self;
+        if this.publisher.is_none() {
             return Poll::Ready(None);
-        };
-        match publisher.as_mut().poll(cx) {
+        }
+        if let Some(t) = this.timeout.as_mut()
+            && (t.budget.is_expired()
+                || t.sleep
+                    .as_mut()
+                    .is_some_and(|s| s.as_mut().poll(cx).is_ready()))
+        {
+            return this.abort_timed_out();
+        }
+        let poll_res = this
+            .publisher
+            .as_mut()
+            .expect("checked above")
+            .as_mut()
+            .poll(cx);
+        match poll_res {
             Poll::Ready(()) => {
-                self.publisher = None;
-                Poll::Ready(self.emitter.lock().payload.take())
+                if this
+                    .timeout
+                    .as_ref()
+                    .is_some_and(|t| t.cancel.is_cancelled())
+                {
+                    return this.abort_timed_out();
+                }
+                if let Some(mut t) = this.timeout.take() {
+                    t.cancel.disarm();
+                }
+                this.publisher = None;
+                Poll::Ready(this.emitter.lock().payload.take())
             }
-            Poll::Pending => match self.emitter.lock().payload.take() {
-                Some(payload) => Poll::Ready(Some(payload)),
-                None => Poll::Pending,
-            },
+            Poll::Pending => {
+                let payload = this.emitter.lock().payload.take();
+                if let Some(payload) = payload {
+                    if let Some(t) = this.timeout.as_mut() {
+                        t.emitted_any = true;
+                    }
+                    Poll::Ready(Some(payload))
+                } else {
+                    if let Some(t) = this.timeout.as_mut() {
+                        if t.budget.is_expired() {
+                            return this.abort_timed_out();
+                        }
+                        if t.sleep.is_none() {
+                            let rem = if t.timer.is_some() {
+                                t.budget.remaining().min(t.budget.duration)
+                            } else {
+                                t.budget.remaining()
+                            };
+                            let mut sleep_fut = sleep(t.timer.as_ref(), rem);
+                            if sleep_fut.as_mut().poll(cx).is_ready() {
+                                return this.abort_timed_out();
+                            }
+                            t.sleep = Some(sleep_fut);
+                        }
+                    }
+                    Poll::Pending
+                }
+            }
         }
     }
 }
 
 impl Drop for IncrementalStream<'_> {
     fn drop(&mut self) {
-        // Dropping the publisher drops every running unit (their
-        // `on_execute_cancelled` hooks run), every pending record and every
-        // async item stream.
+        // Trigger cooperative cancellation before dropping the publisher so
+        // any spawned tasks or Drop impls immediately observe cancellation.
+        drop(self.timeout.take());
+        // Record the terminal transition before dropping `self.publisher` so
+        // `shared.phase` is updated even if an `on_request_cancelled` hook
+        // panics, and no mutex guard is held across user hooks.
         let event = if std::thread::panicking() {
             PublisherEvent::Panic
         } else {
             PublisherEvent::Cancel
         };
-        self.publisher = None;
-        let mut shared = self.emitter.lock();
-        if let Some(next) = publisher_transition(shared.phase, event) {
-            shared.phase = next;
+        {
+            let mut shared = self.emitter.lock();
+            shared.phase = publisher_transition(shared.phase, event).unwrap_or_else(|| {
+                panic!(
+                    "invalid publisher transition {:?} on {event:?}",
+                    shared.phase
+                )
+            });
+            shared.payload = None;
         }
+        // Dropping the publisher drops every running unit (their
+        // `on_execute_cancelled` hooks run), every pending record, every
+        // async item stream, and (if not already finished) `OwnedRequestHooks`
+        // (`on_request_cancelled`).
+        self.publisher = None;
     }
 }

@@ -57,10 +57,19 @@
 \*     in its first poll, records and all, so any started unit may finish
 \*     in the step that starts it, as before.
 \*   - `Emitter::emit_with` changes the publisher phase (`PT`,
-\*     `publisher_transition`) and hands the payload over under one lock,
-\*     so they are one step here (`EmitPayload`); the consumer takes it
-\*     (`Take`, `Taken` after the last payload) or drops the stream
-\*     (`Cancel`). `PT` is pinned row by row by
+\*     `publisher_transition`) and hands a non-terminal (`hasNext: true`)
+\*     payload over under one lock, suspending on `YieldOnce` until the
+\*     consumer polls again (`EmitPayload`, `Take`).
+\*   - Terminal emission (`InitialComplete`, `LastPayload`) returns the final
+\*     payload from `publish`, closes `OwnedRequestHooks` (`on_request_end`),
+\*     and transitions directly to `Completed` via `Emitter::finish_with`
+\*     without `YieldOnce` (`FinishPayload`), so `IncrementalStream::poll_next`
+\*     finishes the publisher future and yields the final payload in the same
+\*     poll. Dropping the stream after receiving `hasNext: false` (or the
+\*     single `InitialComplete` payload) therefore sees `Completed` and
+\*     already-ended hooks (`DropAfterDone`), never `on_request_cancelled`
+\*     (`NoCancelAfterLastPayload`, `HookAgrees`). `PT` is pinned row by row
+\*     across all 30 `(PublisherPhase, PublisherEvent)` pairs by
 \*     `lifecycle::tests::publisher_table_is_pinned`; `PhaseAgrees` checks
 \*     the phase against the loop.
 \*   - The fragment table is keyed by name here; the code's dense
@@ -90,6 +99,9 @@
 \*   "orphan"   { ... @defer(A) { list @stream bad } }: gL = {A} records s
 \*              (parents A); gBad may fail, cancelling s before it is
 \*              announced.
+\*   "single"   { child { ... @defer { name } } } where `child` is null (or
+\*              `@stream(initialCount: ...)` covers the whole list): initial
+\*              result has nothing pending (`InitialComplete`).
 \* Every stream is an async list; each batch is one item that may be the
 \* last (`MaxBatches`), the end, or an error (an erroring item and an
 \* erroring source end the stream alike).
@@ -100,7 +112,7 @@ CONSTANTS Fixes, MaxBatches
 AllFrags == {"P", "F", "F2", "A", "B", "D", "Q", "F1"}
 AllGroups == {"gP", "gF", "gA", "gB", "gC", "gL", "gBad", "gD", "gQ"}
 AllStreams == {"s", "s2"}
-Scenarios == {"nested", "shared", "stream", "bestid", "mixed", "orphan"}
+Scenarios == {"nested", "shared", "stream", "bestid", "mixed", "orphan", "single"}
 Units == {"init"} \cup AllGroups \cup AllStreams
 
 FR(n) == [t |-> "F", n |-> n]
@@ -173,16 +185,16 @@ RT(p, e) ==
       [] OTHER -> "invalid"
 
 \* publisher_transition (src/incremental/lifecycle.rs); "invalid" is None
-\* (`emit_with` / `transition` panic on it). `Panic` is not modelled.
+\* (`emit_with` / `finish_with` / `Drop` panic on it). `Panic` is also modeled
+\* in `asis/PublisherHooksAsIs.tla` and `HookClose.tla`.
 PT(p, e) ==
     CASE p = "Initial" /\ e = "InitialWithPending" -> "Outstanding"
       [] p = "Outstanding" /\ e = "Payload" -> "Outstanding"
-      [] p = "Initial" /\ e = "InitialComplete" -> "Draining"
-      [] p = "Outstanding" /\ e = "LastPayload" -> "Draining"
-      [] p = "Draining" /\ e = "Taken" -> "Completed"
-      [] p \in {"Initial", "Outstanding", "Draining"} /\ e = "Cancel" -> "Cancelled"
-      [] p \in {"Initial", "Outstanding", "Draining"} /\ e = "Panic" -> "Failed"
-      [] p \in {"Completed", "Cancelled", "Failed"} /\ e = "Cancel" -> p
+      [] p = "Initial" /\ e = "InitialComplete" -> "Completed"
+      [] p = "Outstanding" /\ e = "LastPayload" -> "Completed"
+      [] p \in {"Initial", "Outstanding"} /\ e = "Cancel" -> "Cancelled"
+      [] p \in {"Initial", "Outstanding"} /\ e = "Panic" -> "Failed"
+      [] p \in {"Completed", "Cancelled", "Failed"} /\ e \in {"Cancel", "Panic"} -> p
       [] OTHER -> "invalid"
 
 \* RecordPhase::is_live. A Failed fragment (I-5) runs nothing and holds no
@@ -517,10 +529,13 @@ HandleAll(sc, G, ds, ocs) ==
 \*     "decide"   emit a payload, resume streams, or wait;
 \*     "wait"     `NextCompletions` under the DispatchDriver: wait until a
 \*                nonempty subset of the running units finishes;
-\*     "emitted"  `emit` handed a payload over (YieldOnce): the publisher
-\*                is suspended until the consumer polls again;
-\*     "done"     `publish` returned after the last payload was taken;
-\*     "dropped"  the consumer dropped the stream.
+\*     "emitted"  `emit_with` handed a non-terminal (`hasNext: true`) payload
+\*                over (YieldOnce): the publisher is suspended until the
+\*                consumer polls again;
+\*     "done"     `publish` returned the terminal payload, `owned_hooks.finish`
+\*                ran `on_request_end`, and `finish_with` handed it over
+\*                synchronously (`Completed`);
+\*     "dropped"  the consumer dropped the stream before completion (`Cancelled`).
 
 VARIABLE s
 vars == <<s>>
@@ -535,37 +550,49 @@ ValidOutcome(sc, G, k, oc) ==
 Tag(es, n) == [i \in 1..Len(es) |-> [es[i] EXCEPT !.pn = n]]
 Untagged(e) == [k |-> e.k, r |-> e.r, via |-> e.via, err |-> e.err, pn |-> 0]
 
-\* Hand a payload over: its entries go to the log, `next` is where the
-\* loop resumes after the consumer takes it.
-EmitPayload(G, hasNext, next, ev) ==
+\* Hand a non-terminal (`hasNext: true`) payload over: its entries go to the
+\* log and the publisher suspends on `YieldOnce` until the consumer polls again.
+EmitPayload(G, ev) ==
     LET n == s.payloads + 1
         es == [i \in 1..Len(G.pl) |-> Untagged(G.pl[i])]
         ph == PT(s.ph, ev)
     IN s' = [s EXCEPT !.G = [G EXCEPT !.pl = <<>>, !.err = @ \/ ph = "invalid"],
                       !.log = @ \o Tag(es, n),
-                      !.payloads = n, !.hasNext = Append(@, hasNext),
-                      !.pc = "emitted", !.after = next, !.ph = ph]
+                      !.payloads = n, !.hasNext = Append(@, TRUE),
+                      !.pc = "emitted", !.ph = ph]
+
+\* Hand the terminal payload (`InitialComplete` or `LastPayload`) over
+\* synchronously: `owned_hooks.finish(None)` closes request hooks with
+\* `on_request_end` and `finish_with` transitions directly to `Completed`
+\* without `YieldOnce`, so `IncrementalStream::poll_next` completes the
+\* publisher future and yields the final payload in the same poll.
+FinishPayload(G, ev) ==
+    LET n == s.payloads + 1
+        es == [i \in 1..Len(G.pl) |-> Untagged(G.pl[i])]
+        ph == PT(s.ph, ev)
+    IN s' = [s EXCEPT !.G = [G EXCEPT !.pl = <<>>, !.err = @ \/ ph = "invalid" \/ s.hook /= "Open"],
+                      !.log = @ \o Tag(es, n),
+                      !.payloads = n, !.hasNext = Append(@, FALSE),
+                      !.pc = "done", !.ph = ph, !.hook = "Ended"]
 
 Init ==
     \E sc \in Scenarios :
-        s = [sc |-> sc, G |-> EmptyGraph, pc |-> "init", after |-> "-",
+        s = [sc |-> sc, G |-> EmptyGraph, pc |-> "init",
              running |-> <<>>, log |-> <<>>, payloads |-> 0, hasNext |-> <<>>,
-             ph |-> "Initial", inl |-> FALSE]
+             ph |-> "Initial", hook |-> "Open", dropped |-> FALSE, inl |-> FALSE]
 
 \* run_initial finished: add its records, then the single result or the
 \* initial payload.
 InitialDone ==
     /\ s.pc = "init"
     /\ LET G == AddRecords(s.sc, EmptyGraph, Disc(s.sc, "init"), None)
-       IN IF HasNext(G) THEN EmitPayload(G, TRUE, "top", "InitialWithPending")
-          ELSE EmitPayload(G, FALSE, "last", "InitialComplete")
+       IN IF HasNext(G) THEN EmitPayload(G, "InitialWithPending")
+          ELSE FinishPayload(G, "InitialComplete")
 
-\* The consumer polls again: the payload was taken (YieldOnce resumes).
+\* The consumer polls again after a `hasNext: true` payload (YieldOnce resumes).
 Take ==
     /\ s.pc = "emitted"
-    /\ s' = [s EXCEPT !.pc = IF s.after = "last" THEN "done" ELSE s.after, !.after = "-",
-                      !.ph = IF s.after = "last" THEN PT(@, "Taken") ELSE @,
-                      !.G.err = @ \/ (s.after = "last" /\ PT(s.ph, "Taken") = "invalid")]
+    /\ s' = [s EXCEPT !.pc = "top"]
 
 \* Top of the loop: resumed streams whose record still executes restart.
 Top ==
@@ -611,8 +638,8 @@ Decide ==
     /\ s.pc = "decide"
     /\ LET G == s.G IN
        IF G.pl /= <<>> \/ ~HasNext(G)
-       THEN EmitPayload(G, HasNext(G), IF HasNext(G) THEN "top" ELSE "last",
-                        IF HasNext(G) THEN "Payload" ELSE "LastPayload")
+       THEN IF HasNext(G) THEN EmitPayload(G, "Payload")
+            ELSE FinishPayload(G, "LastPayload")
        ELSE IF G.resume /= <<>> THEN s' = [s EXCEPT !.pc = "top"]
        ELSE IF s.running = <<>>
             THEN s' = [s EXCEPT !.G.err = TRUE]   \* assert!: pending but nothing runs
@@ -627,18 +654,30 @@ Wait ==
           /\ LET r == Finish(s.G, s.running, sel, oc)
              IN s' = [s EXCEPT !.G = r.G, !.running = r.running, !.pc = "top"]
 
-\* The consumer drops the response stream (anywhere): the publisher future,
-\* every running unit and every record go with it.
+\* The consumer drops the response stream before completion: the publisher
+\* future, every running unit, every record, and `OwnedRequestHooks`
+\* (`on_request_cancelled`) go with it.
 Drop ==
     /\ s.pc \notin {"done", "dropped"}
     /\ s' = [s EXCEPT !.pc = "dropped", !.running = <<>>, !.ph = PT(@, "Cancel"),
+                      !.hook = IF @ = "Open" THEN "Cancelled" ELSE @,
+                      !.dropped = TRUE,
                       !.G = [EmptyGraph EXCEPT !.err = s.G.err \/ PT(s.ph, "Cancel") = "invalid"]]
+
+\* The consumer drops the response stream right after reading the terminal
+\* payload (`hasNext: false` / `InitialComplete`) without polling again for
+\* `None`: `publisher` is already `None`, `OwnedRequestHooks` already ran
+\* `on_request_end`, and `PT("Completed", "Cancel") = "Completed"`.
+DropAfterDone ==
+    /\ s.pc = "done" /\ ~s.dropped /\ ~s.G.err
+    /\ s' = [s EXCEPT !.dropped = TRUE, !.ph = PT(@, "Cancel"),
+                      !.G.err = @ \/ PT(s.ph, "Cancel") = "invalid"]
 
 Finished == (s.pc \in {"done", "dropped"} \/ s.G.err) /\ UNCHANGED vars
 
 Next ==
     \/ ~s.G.err /\ (InitialDone \/ Take \/ Top \/ StartAndPoll \/ StartDone \/ Decide \/ Wait)
-    \/ Drop \/ Finished
+    \/ Drop \/ DropAfterDone \/ Finished
 
 \* Units finish and the consumer keeps polling (it may also drop).
 Spec == Init /\ [][Next]_vars
@@ -652,9 +691,10 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ s.sc \in Scenarios
     /\ s.pc \in {"init", "top", "start", "decide", "wait", "emitted", "done", "dropped"}
-    /\ s.after \in {"-", "top", "last"}
     /\ s.payloads \in 0..12
-    /\ s.ph \in {"Initial", "Outstanding", "Draining", "Completed", "Cancelled", "Failed", "invalid"}
+    /\ s.ph \in {"Initial", "Outstanding", "Completed", "Cancelled", "Failed", "invalid"}
+    /\ s.hook \in {"Open", "Ended", "Cancelled"}
+    /\ s.dropped \in BOOLEAN
     /\ s.inl \in BOOLEAN
     /\ \A f \in AllFrags : s.G.fph[f] \in {None, "Pending", "Executing", "Delivered", "Errored", "Cancelled", "Failed"}
     /\ \A x \in AllGroups : s.G.gph[x] \in {None, "Pending", "Executing", "Settled", "Delivered", "Errored", "Cancelled"}
@@ -781,17 +821,33 @@ ProbeDroppedMidStream ==
 ProbeWaited == s.pc /= "wait"
 \* A unit finished in the poll that started it (inline, PR #42).
 ProbeFinishedWhenStarted == ~s.inl
+ProbeDroppedAfterInitialComplete == ~(s.sc = "single" /\ Ended /\ s.dropped)
+ProbeInitialComplete == ~(s.sc = "single" /\ Ended /\ ~s.dropped /\ s.payloads = 1)
+ProbeDroppedAfterLast == ~(s.sc /= "single" /\ Ended /\ s.dropped)
 
-\* The publisher phase (`emit_with`, `publisher_transition`) follows the
-\* loop: Initial before the first payload, Outstanding while more is to
-\* come, Draining once the last payload is handed over, Completed once it
-\* was taken, Cancelled once dropped.
+\* The publisher phase (`emit_with`, `finish_with`, `publisher_transition`)
+\* follows the loop: Initial before the first payload, Outstanding while
+\* `hasNext: true`, Completed once the last payload is handed over, Cancelled
+\* once dropped before completion.
 PhaseAgrees ==
     CASE s.pc = "init" -> s.ph = "Initial"
       [] s.pc = "done" -> s.ph = "Completed"
       [] s.pc = "dropped" -> s.ph = "Cancelled"
-      [] s.pc = "emitted" /\ s.after = "last" -> s.ph = "Draining"
       [] OTHER -> s.ph = "Outstanding"
+
+\* `OwnedRequestHooks` agrees with the publisher lifecycle: Open while the
+\* stream is still active, Ended once the terminal payload was delivered (even
+\* if dropped without polling `None`), Cancelled only when dropped early.
+HookAgrees ==
+    CASE s.pc = "done" -> s.hook = "Ended"
+      [] s.pc = "dropped" -> s.hook = "Cancelled"
+      [] OTHER -> s.hook = "Open"
+
+\* Once `hasNext: false` (or `InitialComplete`) has been delivered, hooks are
+\* ended and never cancelled, even if the consumer drops the stream immediately.
+NoCancelAfterLastPayload ==
+    (Len(s.hasNext) > 0 /\ s.hasNext[Len(s.hasNext)] = FALSE)
+        => (s.hook = "Ended" /\ s.ph = "Completed")
 \* The last payload is never empty either (`{"hasNext":false}` alone): the
 \* last unit to finish always puts its `completed` in it.
 LastPayloadNotEmpty ==

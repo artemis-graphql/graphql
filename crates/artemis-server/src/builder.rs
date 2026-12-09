@@ -8,14 +8,15 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
     FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
     ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
-    SubscriptionResolver, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
-    is_introspection_type,
+    SubscriptionResolver, Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value,
+    is_builtin_scalar, is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -41,7 +42,7 @@ use crate::handler::{
     build_subscription_event_async_fn, marker,
 };
 use crate::lifecycle::{
-    BUILTIN_DIRECTIVES, BuildEvent, Detection, DirectiveKnowledge, Federation, Stage,
+    BuildEvent, Detection, DirectiveKnowledge, Federation, Stage, builtin_directives,
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
@@ -403,6 +404,8 @@ pub struct ServerBuilder {
     persisted_operations: Option<Arc<PersistedOperations>>,
     max_depth: MaxDepthSetting,
     incremental_delivery: bool,
+    timeout: Option<Duration>,
+    timer: Option<Arc<dyn Timer>>,
 }
 
 impl ServerBuilder {
@@ -1560,6 +1563,46 @@ impl ServerBuilder {
         self
     }
 
+    /// Set a server-wide execution timeout (default `None`: no timeout).
+    ///
+    /// When a request exceeds this duration, Artemis aborts in-flight work as
+    /// promptly as possible:
+    ///
+    /// - pending async resolvers, entity resolvers, dataloaders, and
+    ///   `@defer`/`@stream` units are dropped immediately;
+    /// - synchronous loops (remaining fields, serial mutation fields, list
+    ///   items, and new dataloader dispatch waves) stop before starting more
+    ///   work;
+    /// - any [`Cancellation`](crate::Cancellation) handle taken from
+    ///   [`Ctx::cancellation`] / [`EntityCtx::cancellation`] is signalled;
+    /// - `on_execute_cancelled` and `on_request_cancelled` instrumentation
+    ///   hooks run in inner-to-outer order; and
+    /// - the request returns [`crate::request_timeout_response`] (`504 Gateway
+    ///   Timeout` over `artemis-axum`).
+    ///
+    /// For **subscriptions**, the timeout bounds initial setup
+    /// (`CreateSourceEventStream`) and each individual event execution
+    /// (`ExecuteSubscriptionEvent`) independently, without terminating idle
+    /// subscriptions waiting between events.
+    ///
+    /// Pass `None` to remove a previously configured timeout.
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Supply a custom [`Timer`] implementation (owned, `Arc<T>`, or
+    /// `Arc<dyn Timer>`) to drive async timeouts (for example
+    /// `artemis_axum::TokioTimer`).
+    ///
+    /// `artemis-axum` automatically installs its tokio timer when none is
+    /// configured here; when calling `Server::execute` directly without one,
+    /// Artemis uses its built-in lazily-started `std` timer thread.
+    pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
+        self.timer = Some(timer.into_shared());
+        self
+    }
+
     /// Configure or disable the built-in parse & validation [`DocumentCache`]
     /// (enabled by default with [`DocumentCacheConfig::default()`]).
     ///
@@ -1606,7 +1649,12 @@ impl ServerBuilder {
     /// that context value whenever federated tracing is enabled here. Requests
     /// without it skip tracing with zero allocation and zero per-field work.
     pub fn federated_tracing(mut self, enabled: bool) -> Self {
-        self.federated_tracing = enabled.then(FederatedTracingOptions::default);
+        if enabled {
+            self.federated_tracing
+                .get_or_insert_with(FederatedTracingOptions::default);
+        } else {
+            self.federated_tracing = None;
+        }
         self
     }
 
@@ -2205,7 +2253,9 @@ impl ServerBuilder {
                         );
                     }
                     (DirectiveKnowledge::Declared, _) => {
-                        known_directives.extend(BUILTIN_DIRECTIVES);
+                        for &name in builtin_directives(self.incremental_delivery) {
+                            known_directives.insert(name);
+                        }
                     }
                     _ => {}
                 }
@@ -2414,6 +2464,8 @@ impl ServerBuilder {
             persisted_operations,
             pipeline,
             max_depth: self.max_depth.0,
+            timeout: self.timeout,
+            timer: self.timer,
         }))
     }
 }
@@ -2514,6 +2566,10 @@ fn apply_wirings(
         }
     }
     let registry = schema.resolvers_mut();
+    // `register_field` atomically replaces any `FieldEntry::ListStream` entry
+    // with the directive-wrapped `FieldEntry::Field` (which wraps the prior
+    // `CollectListStream` fallback), so `@stream` runs the directive rather
+    // than bypassing it.
     for (t, f, r) in updates {
         registry.register_field(t, f, r);
     }

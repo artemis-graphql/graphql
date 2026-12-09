@@ -53,7 +53,7 @@ struct Book {
     title: String,
     genre: Genre,
     published: Option<DateTime>,
-    #[graphql(internal)]
+    #[graphql(skip)]
     author_id: String,
 }
 

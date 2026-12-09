@@ -1,6 +1,5 @@
 //! [`GraphQLResponse`]: an executed GraphQL response encoded for HTTP.
 
-use artemis_core::GraphQLError;
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -10,7 +9,6 @@ use http_body_util::Full;
 
 use crate::format::ResponseFormat;
 use crate::lifecycle::{Delivery, Event, Failure, Reply, Stage};
-use crate::rejection::GraphQLRejection;
 
 /// A GraphQL response ready to be sent: the [`artemis_server::Response`]
 /// plus the negotiated [`ResponseFormat`]. What is sent is the request
@@ -32,47 +30,27 @@ use crate::rejection::GraphQLRejection;
 /// The body is encoded with `artemis-core`'s JSON serializer
 /// ([`artemis_server::Response::to_json_string`]).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct GraphQLResponse {
     /// The executed GraphQL response.
     pub response: artemis_server::Response,
     /// The media type to encode it as.
     pub format: ResponseFormat,
-    /// Set when the request was refused rather than executed; `response`
-    /// then holds the refusal's error.
-    refused: Option<Failure>,
 }
 
 impl GraphQLResponse {
     /// Pair `response` with the media type to send it as.
     pub const fn new(response: artemis_server::Response, format: ResponseFormat) -> Self {
-        Self {
-            response,
-            format,
-            refused: None,
-        }
+        Self { response, format }
     }
 
-    /// A request refused before execution, answered like the rejection.
-    pub(crate) fn refused(rejection: &GraphQLRejection, format: ResponseFormat) -> Self {
-        Self {
-            response: artemis_server::Response::from_errors(vec![GraphQLError::new(
-                rejection.message(),
-            )]),
-            format,
-            refused: Some(rejection.failure()),
-        }
-    }
-
-    /// The lifecycle's final reply for this response.
+    /// The lifecycle's final reply for this response, derived directly from
+    /// `(&self.response, self.format)`.
     fn reply(&self) -> Reply {
-        match self.refused {
-            Some(failure) => Reply::Rejected(failure),
-            None => match Stage::Executing(Delivery::Single(self.format))
-                .on(Event::of_response(&self.response))
-            {
-                Stage::Done(reply) => reply,
-                stage => unreachable!("after execution: {stage:?}"),
-            },
+        match Stage::Executing(Delivery::Single(self.format)).on(Event::of_response(&self.response))
+        {
+            Stage::Done(reply) => reply,
+            stage => unreachable!("after execution: {stage:?}"),
         }
     }
 
@@ -92,9 +70,10 @@ impl GraphQLResponse {
 impl IntoResponse for GraphQLResponse {
     fn into_response(self) -> Response {
         match self.reply() {
-            // The server's refusal of a GET's mutation: the transport's own
-            // rejection, body included.
-            Reply::Rejected(Failure::MutationOverGet) if self.refused.is_none() => {
+            // Refusal of a GET's mutation (decode-time in
+            // `GraphQLRequest::execute` or execution-time by the server):
+            // always answered with the transport's canonical 405 rejection.
+            Reply::Rejected(Failure::MutationOverGet) => {
                 crate::extract::mutation_over_get().into_response()
             }
             reply => reply_response(reply, &self.response),
@@ -147,4 +126,111 @@ pub(crate) fn json_response_bytes(
     headers.insert(CONTENT_TYPE, format.header_value());
     *response.headers_mut() = headers;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_core::{
+        GraphQLError, OPERATION_NOT_ALLOWED_CODE, PERSISTED_QUERY_NOT_FOUND_CODE,
+        PERSISTED_QUERY_NOT_IN_LIST_CODE, Value,
+    };
+    use http::StatusCode;
+    use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
+
+    use super::*;
+    use crate::lifecycle::PERSISTED_ERROR_CACHE_CONTROL;
+
+    /// Pins `GraphQLResponse::status`, `content_format`, and `IntoResponse`
+    /// to `spec/ExtractorResponse.tla` for every `(respKind, respFormat)` pair.
+    #[test]
+    fn response_reply_table_matches_model() {
+        let with_code =
+            |code: &str| GraphQLError::new("err").with_extension("code", Value::from(code));
+        let cases = [
+            (
+                "data",
+                artemis_server::Response::new(Some(Value::Null), Vec::new()),
+                StatusCode::OK,
+                true,
+                None,
+                None,
+            ),
+            (
+                "requestError",
+                artemis_server::Response::from_errors(vec![GraphQLError::new("bad")]),
+                StatusCode::BAD_REQUEST,
+                false,
+                None,
+                None,
+            ),
+            (
+                "apqRetry",
+                artemis_server::Response::from_errors(vec![with_code(
+                    PERSISTED_QUERY_NOT_FOUND_CODE,
+                )]),
+                StatusCode::OK,
+                true,
+                None,
+                Some(PERSISTED_ERROR_CACHE_CONTROL),
+            ),
+            (
+                "notInList",
+                artemis_server::Response::from_errors(vec![with_code(
+                    PERSISTED_QUERY_NOT_IN_LIST_CODE,
+                )]),
+                StatusCode::BAD_REQUEST,
+                false,
+                None,
+                Some(PERSISTED_ERROR_CACHE_CONTROL),
+            ),
+            (
+                "opNotAllowed",
+                artemis_server::Response::from_errors(vec![with_code(OPERATION_NOT_ALLOWED_CODE)]),
+                StatusCode::METHOD_NOT_ALLOWED,
+                false,
+                Some("POST"),
+                None,
+            ),
+        ];
+
+        for format in [ResponseFormat::Json, ResponseFormat::GraphQLResponseJson] {
+            for (name, body, expected_status, keeps_format, expected_allow, expected_cache) in
+                &cases
+            {
+                let expected_format = if *keeps_format {
+                    format
+                } else {
+                    ResponseFormat::GraphQLResponseJson
+                };
+                let gql = GraphQLResponse::new(body.clone(), format);
+                assert_eq!(gql.status(), *expected_status, "{name} {format:?}");
+                assert_eq!(gql.content_format(), expected_format, "{name} {format:?}");
+
+                // Re-wrapping is an identity for every response kind.
+                let rebuilt = GraphQLResponse::new(gql.response, gql.format);
+                assert_eq!(rebuilt.status(), *expected_status, "rewrap {name}");
+                assert_eq!(rebuilt.content_format(), expected_format, "rewrap {name}");
+
+                let http = rebuilt.into_response();
+                assert_eq!(http.status(), *expected_status, "http {name} {format:?}");
+                assert_eq!(
+                    http.headers().get(CONTENT_TYPE).unwrap(),
+                    expected_format.header_value(),
+                    "ct {name} {format:?}"
+                );
+                assert_eq!(
+                    http.headers().get(ALLOW).and_then(|v| v.to_str().ok()),
+                    *expected_allow,
+                    "allow {name} {format:?}"
+                );
+                assert_eq!(
+                    http.headers()
+                        .get(CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    *expected_cache,
+                    "cache {name} {format:?}"
+                );
+            }
+        }
+    }
 }

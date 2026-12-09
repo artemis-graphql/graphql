@@ -152,25 +152,13 @@ fn bench_code_first(c: &mut Criterion) {
         });
     });
     group.bench_function("simple_object", |b| {
-        b.iter(|| {
-            black_box(artemis_macros_impl::code_first::derive_simple_object(
-                cf_simple.clone(),
-            ))
-        });
+        b.iter(|| black_box(artemis_macros_impl::derive_simple_object(cf_simple.clone())));
     });
     group.bench_function("input_object", |b| {
-        b.iter(|| {
-            black_box(artemis_macros_impl::code_first::derive_input_object(
-                cf_input.clone(),
-            ))
-        });
+        b.iter(|| black_box(artemis_macros_impl::derive_input_object(cf_input.clone())));
     });
     group.bench_function("enum", |b| {
-        b.iter(|| {
-            black_box(artemis_macros_impl::code_first::derive_enum(
-                cf_enum.clone(),
-            ))
-        });
+        b.iter(|| black_box(artemis_macros_impl::derive_enum(cf_enum.clone())));
     });
     group.bench_function("union", |b| {
         b.iter(|| {

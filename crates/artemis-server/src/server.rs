@@ -2,11 +2,13 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
     DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, LocalContext,
-    OperationTypes, OrderedMap, PersistedOperations, RequestData, Schema, Value, execute,
+    OperationTypes, OrderedMap, PersistedOperations, RequestData, Schema, TimeoutBudget, Timer,
+    Value, execute, request_timeout_response, resolve_timeout,
 };
 use artemis_federation::{Subgraph, SubgraphMetadata};
 
@@ -26,7 +28,6 @@ pub type Response = ExecutionResponse;
 /// A transport (HTTP, WebSocket, a test) fills in the GraphQL-over-HTTP
 /// fields and attaches whatever it extracted from its own request
 /// (authenticated user, headers) as typed request data.
-#[derive(Debug)]
 #[must_use]
 pub struct Request {
     /// The GraphQL document.
@@ -59,6 +60,33 @@ pub struct Request {
     /// `artemis-axum` allows only queries and subscriptions over GET and
     /// HEAD (`OperationTypes::ALL.without(OperationTypes::MUTATION)`).
     pub allowed_operations: OperationTypes,
+    /// Optional per-request timeout overriding [`Server::timeout`].
+    pub timeout: Option<Duration>,
+    /// Optional absolute deadline for this request (when combined with a
+    /// timeout, the earlier/stricter deadline wins).
+    pub deadline: Option<Instant>,
+    /// Optional per-request [`Timer`] override (transports such as
+    /// `artemis-axum` attach their runtime timer here when the server has no
+    /// custom timer).
+    pub timer: Option<Arc<dyn Timer>>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("query", &self.query)
+            .field("document_id", &self.document_id)
+            .field("operation_name", &self.operation_name)
+            .field("variables", &self.variables)
+            .field("extensions", &self.extensions)
+            .field("data", &self.data)
+            .field("local_context", &self.local_context)
+            .field("allowed_operations", &self.allowed_operations)
+            .field("timeout", &self.timeout)
+            .field("deadline", &self.deadline)
+            .field("has_timer", &self.timer.is_some())
+            .finish()
+    }
 }
 
 impl Request {
@@ -73,6 +101,9 @@ impl Request {
             data: RequestData::new(),
             local_context: LocalContext::new(),
             allowed_operations: OperationTypes::ALL,
+            timeout: None,
+            deadline: None,
+            timer: None,
         }
     }
 
@@ -143,6 +174,29 @@ impl Request {
     /// [`Request::allowed_operations`]).
     pub fn allowed_operations(mut self, allowed: OperationTypes) -> Self {
         self.allowed_operations = allowed;
+        self
+    }
+
+    /// Set a per-request timeout (overrides [`Server::timeout`] for this
+    /// request; if a [`Request::deadline`] is also present, the stricter one
+    /// wins).
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Set an absolute deadline for this request (useful for forwarding an
+    /// end-to-end deadline started at HTTP arrival or parsed from a gateway
+    /// header).
+    pub const fn deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// Attach a custom [`Timer`] (owned, `Arc<T>`, or `Arc<dyn Timer>`) for
+    /// this request's timeout.
+    pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
+        self.timer = Some(timer.into_shared());
         self
     }
 }
@@ -233,6 +287,8 @@ pub(crate) struct ServerInner {
     /// value every route decision and pipeline query reads.
     pub(crate) pipeline: Pipeline,
     pub(crate) max_depth: Option<usize>,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) timer: Option<Arc<dyn Timer>>,
 }
 
 /// An executable GraphQL server: a verified schema with its resolvers,
@@ -308,6 +364,11 @@ impl Server {
         if self.inner.pipeline.execute_route() == Route::Resolve
             && let Some(persisted) = &self.inner.persisted_operations
         {
+            if resolve_timeout(request.deadline, request.timeout.or(self.inner.timeout))
+                .is_some_and(TimeoutBudget::is_expired)
+            {
+                return request_timeout_response();
+            }
             match persisted.__resolve_for_server(
                 &request.query,
                 request.document_id.as_deref(),
@@ -481,6 +542,9 @@ impl Server {
             mut data,
             local_context,
             allowed_operations,
+            timeout,
+            deadline,
+            timer,
         } = request;
         let shared = &self.inner.shared;
         let has_loaders = !shared.loaders.is_empty();
@@ -502,6 +566,9 @@ impl Server {
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
         exec.allowed_operations = allowed_operations;
+        exec.timeout = timeout.or(self.inner.timeout);
+        exec.deadline = deadline;
+        exec.timer = timer.or_else(|| self.inner.timer.clone());
         match instrumentations {
             ExecInstrumentations::ServerDefault => {
                 if let Some(insts) = &self.inner.instrumentations {
@@ -564,6 +631,17 @@ impl Server {
     /// (`None` if disabled via [`ServerBuilder::max_depth`]).
     pub fn max_depth(&self) -> Option<usize> {
         self.inner.max_depth
+    }
+
+    /// Server-wide execution timeout (`None` unless configured via
+    /// [`ServerBuilder::timeout`]).
+    pub fn timeout(&self) -> Option<Duration> {
+        self.inner.timeout
+    }
+
+    /// Custom [`Timer`] configured via [`ServerBuilder::timer`], if any.
+    pub fn timer(&self) -> Option<&Arc<dyn Timer>> {
+        self.inner.timer.as_ref()
     }
 
     /// The server's built-in parse & validation [`DocumentCache`], or `None` if

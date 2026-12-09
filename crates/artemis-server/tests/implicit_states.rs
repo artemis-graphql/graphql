@@ -7,10 +7,17 @@ mod common;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use artemis_core::FieldError;
+use artemis_core::incremental::IncrementalResult;
+use artemis_core::{ExecutionResponse, FieldError, FieldResolver, ResolveContext, ResolveFuture};
 use artemis_dataloader::{BatchLoader, DataLoader};
-use artemis_server::{DiagnosticCode as C, DirectiveSite, FederationMode, Server, Value};
+use artemis_federation::FederatedTracingOptions;
+use artemis_server::{
+    DiagnosticCode as C, DirectiveSite, FederationMode, MapResult, Request, Server, Value, stream,
+};
+use artemis_test::block_on;
 use common::{build_err, json, problems};
 
 /// Returns every key as an object with that `id`.
@@ -236,4 +243,204 @@ fn a_named_entity_loader_is_verified_with_its_types() {
         ),
         r#"{"data":{"_entities":[{"id":"9"}]}}"#
     );
+}
+
+fn collect_server_incremental(server: &Server, query: &str) -> Vec<ExecutionResponse> {
+    block_on(async {
+        match server.execute_incremental(Request::new(query)).await {
+            Err(resp) => vec![resp],
+            Ok(mut s) => {
+                let mut out = Vec::new();
+                while let Some(p) = s.next().await {
+                    out.push(p);
+                }
+                out
+            }
+        }
+    })
+}
+
+/// `DirectiveWiringNotBypassed` (`ResolverRegistryAsIs.tla`): wrapping a
+/// `FieldKind::ListStream` field with a `DirectiveWiring` (`apply_wirings`)
+/// calls `registry.register_field(t, f, wrapped)`. Because `register_field`
+/// previously left `list_streams` untouched, `@stream` queries bypassed both
+/// security-guard directives and value-transforming directives completely.
+#[test]
+fn directive_wiring_on_list_stream_is_not_bypassed_under_stream() {
+    struct DenyResolver;
+    impl FieldResolver for DenyResolver {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            ResolveFuture::ready_value(Err(FieldError::new("forbidden")))
+        }
+    }
+
+    let secret_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&secret_calls);
+
+    let server = Server::builder()
+        .sdl(
+            r"
+            directive @deny on FIELD_DEFINITION
+            directive @tag on FIELD_DEFINITION
+            type Query {
+                secret: [String!] @deny
+                tagged: [String!]! @tag
+            }
+            ",
+        )
+        .incremental_delivery(true)
+        .query("secret", move |_| {
+            sc.fetch_add(1, Ordering::SeqCst);
+            Ok(stream::iter(["top_secret_1", "top_secret_2"]))
+        })
+        .query("tagged", |_| Ok(stream::iter(["a", "b"])))
+        .directive("deny", |_: &DirectiveSite<'_>, _r| {
+            Ok(Arc::new(DenyResolver) as Arc<dyn FieldResolver>)
+        })
+        .directive("tag", |_: &DirectiveSite<'_>, r| {
+            Ok(Arc::new(MapResult::new(r, |res| match res {
+                Ok(Value::List(items)) => Ok(Value::List(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            Value::String(s) => Value::String(format!("tagged:{s}")),
+                            other => other,
+                        })
+                        .collect(),
+                )),
+                other => other,
+            })) as Arc<dyn FieldResolver>)
+        })
+        .build()
+        .expect("server with directive-wired list stream fields builds");
+
+    // Non-streamed queries enforce @deny and apply @tag.
+    let plain_deny = block_on(server.execute(Request::new("{ secret }")));
+    assert_eq!(plain_deny.errors.len(), 1);
+    assert_eq!(plain_deny.errors[0].message, "forbidden");
+    assert_eq!(secret_calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(
+        json(&server, "{ tagged }"),
+        r#"{"data":{"tagged":["tagged:a","tagged:b"]}}"#
+    );
+
+    // @stream must NOT bypass @deny!
+    let stream_deny_payloads =
+        collect_server_incremental(&server, "{ secret @stream(initialCount: 1) }");
+    assert_eq!(
+        stream_deny_payloads[0].errors.len(),
+        1,
+        "@stream must enforce @deny directive: {stream_deny_payloads:?}"
+    );
+    assert_eq!(stream_deny_payloads[0].errors[0].message, "forbidden");
+    assert_eq!(
+        secret_calls.load(Ordering::SeqCst),
+        0,
+        "underlying list stream must not run when @deny rejects"
+    );
+
+    // @stream must apply @tag transformation too.
+    let stream_tag_payloads =
+        collect_server_incremental(&server, "{ tagged @stream(initialCount: 1) }");
+    let mut items = Vec::new();
+    for p in &stream_tag_payloads {
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        if let Some(Value::Object(obj)) = &p.data
+            && let Some(Value::List(xs)) = obj.get("tagged")
+        {
+            items.extend(xs.iter().map(|x| x.as_str().unwrap().to_owned()));
+        }
+        if let Some(parts) = &p.incremental {
+            for inc in &parts.incremental {
+                if let IncrementalResult::Stream { items: xs, .. } = inc {
+                    items.extend(xs.iter().map(|x| x.as_str().unwrap().to_owned()));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        items,
+        vec!["tagged:a".to_owned(), "tagged:b".to_owned()],
+        "@stream must execute the @tag-wrapped resolver"
+    );
+}
+
+/// `UnknownDirectiveIsTrue` with `incremental_delivery(true)`: when
+/// `incremental_delivery(true)` is enabled and a plain schema fails to build
+/// (`Stage::Rejected { federated: false }`), `@defer` and `@stream` are
+/// built-in directives declared by `artemis-core` and must not be reported as
+/// `UNKNOWN_DIRECTIVE`. When `incremental_delivery(false)`, they are unknown
+/// unless declared in SDL.
+#[test]
+fn incremental_builtin_directive_wirings_are_known_when_schema_does_not_build() {
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Missing }")
+            .incremental_delivery(true)
+            .query("a", |_| Ok(Value::Null))
+            .directive("defer", |_: &DirectiveSite<'_>, r| Ok(r))
+            .directive("stream", |_: &DirectiveSite<'_>, r| Ok(r))
+            .directive("nope", |_: &DirectiveSite<'_>, r| Ok(r)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::InvalidSchema, None),
+            (C::UnknownDirective, Some("@nope".to_owned()))
+        ]
+    );
+
+    // Without incremental_delivery(true), @defer and @stream are not built-in.
+    let err_off = build_err(
+        Server::builder()
+            .sdl("type Query { a: Missing }")
+            .query("a", |_| Ok(Value::Null))
+            .directive("defer", |_: &DirectiveSite<'_>, r| Ok(r))
+            .directive("stream", |_: &DirectiveSite<'_>, r| Ok(r)),
+    );
+    assert_eq!(
+        problems(&err_off),
+        [
+            (C::InvalidSchema, None),
+            (C::UnknownDirective, Some("@defer".to_owned())),
+            (C::UnknownDirective, Some("@stream".to_owned())),
+        ]
+    );
+}
+
+/// Calling `.federated_tracing(true)` after `.federated_tracing_options(custom)`
+/// must preserve the custom options instead of overwriting them with
+/// `FederatedTracingOptions::default()`.
+#[test]
+fn federated_tracing_true_preserves_custom_options() {
+    let server = Server::builder()
+        .sdl("type Query { a: Int }")
+        .query("a", |_| Ok(1))
+        .federated_tracing_options(FederatedTracingOptions::new().should_trace(|_| true))
+        .federated_tracing(true)
+        .build()
+        .expect("server builds");
+    assert!(server.has_federated_tracing());
+
+    // Without `FederatedTraceRequest::Ftv1` in request data, default options do
+    // not emit `extensions.ftv1`; the custom `should_trace(|_| true)` predicate
+    // must still be active.
+    let resp = block_on(server.execute(Request::new("{ a }")));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert!(
+        resp.extensions.contains_key("ftv1"),
+        "expected extensions.ftv1 from preserved custom should_trace predicate, got {:?}",
+        resp.extensions
+    );
+
+    // Calling federated_tracing(false) still disables it.
+    let off = Server::builder()
+        .sdl("type Query { a: Int }")
+        .query("a", |_| Ok(1))
+        .federated_tracing_options(FederatedTracingOptions::new().should_trace(|_| true))
+        .federated_tracing(false)
+        .build()
+        .expect("server builds");
+    assert!(!off.has_federated_tracing());
 }

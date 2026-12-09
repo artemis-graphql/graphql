@@ -24,8 +24,9 @@
 \*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
 \* site x is_async x helper x type), func::tests::uses_agree_with_the_model
-\* (every state x use) and func::tests::pairs_agree_with_the_model (every
-\* row).
+\* (every state x use), func::tests::pairs_agree_with_the_model (every
+\* parameter row), and func::tests::receiver_decision_table_agrees_with_the_model
+\* (every site x receiver_mode x has_receiver x is_shared_ref row).
 \*
 \* rustc type errors on a role's own extraction (e.g. `#[arg] x: Ctx<'_>`,
 \* which has no `FromValue`) are spanned on the parameter's type and not
@@ -33,6 +34,7 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 Sites == {"resolver", "subscription", "stream", "single", "batch", "loader"}
+ReceiverModes == {"free_fn", "self_arc", "parent"}
 Helpers == {"none", "arg", "key", "data", "local", "loader", "parent", "ctx"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
@@ -50,9 +52,11 @@ DataRefs == Refs \cup {"OptRefPlain", "OptLCtxR"}
 WrappedLCtx == {"OptLCtxR", "ArcLCtx"}
 Params == Helpers \X Types
 
-VARIABLES site, is_async, p1, p2, r1, r2, accepted
+VARIABLES table, site, is_async, p1, p2, r1, r2, accepted,
+          rMode, hasRecv, isSharedRef, recv
 
-vars == <<site, is_async, p1, p2, r1, r2, accepted>>
+vars == <<table, site, is_async, p1, p2, r1, r2, accepted,
+          rMode, hasRecv, isSharedRef, recv>>
 
 IsEntity(s) == s \notin {"resolver", "subscription", "stream"}
 
@@ -101,13 +105,24 @@ Keys(a, b) == (IF a \in {"Input", "Reps"} THEN 1 ELSE 0) + (IF b \in {"Input", "
 \* entity cannot be async.
 SiteOk(s, a, r_a, r_b) == (s /= "batch" \/ Keys(r_a, r_b) = 1) /\ (s /= "loader" \/ ~a)
 
-\* Site::admits: a dataloader-backed entity's key closure only receives
-\* key fields; a subscribe resolver has no parent value.
+\* Site::admits: an `#[entity_key]` (`loader`) closure receives key fields
+\* and/or `&Representation`; a subscribe resolver has no parent value.
 Admit(s, r) ==
     IF r = "err"
-       \/ (s = "loader" /\ r /= "Input")
+       \/ (s = "loader" /\ r \notin {"Input", "RepR"})
        \/ (s = "subscription" /\ r \in {"ParentRef", "ParentOwned"})
     THEN "err" ELSE r
+
+\* `decide_receiver` (src/func.rs): maps (site, receiver_mode, has_receiver,
+\* is_shared_ref) to the 3-way `Receiver` enum (`none | self_arc | parent`)
+\* or `"err"`.
+DecideReceiver(s, m, hr, sr) ==
+    IF ~hr THEN "none"
+    ELSE IF ~sr THEN "err"
+    ELSE IF s = "loader" THEN "err"
+    ELSE CASE m = "free_fn" -> "err"
+           [] m = "self_arc" -> "self_arc"
+           [] m = "parent" -> IF s \in {"resolver", "stream"} THEN "parent" ELSE "err"
 
 \* Use::of and Uses::take: the uses so far are, per value, "none",
 \* "borrowed" or "moved"; a value is moved only if unused, and used only
@@ -133,13 +148,22 @@ Kept2 == LET a == Admit(site, r2) IN
 Accept(s, a, k1, k2) == k1 /= "err" /\ k2 /= "err" /\ SiteOk(s, a, k1, k2)
 
 Init ==
+    /\ table \in {"params", "receiver"}
     /\ site \in Sites
-    /\ is_async \in {FALSE, TRUE}
-    /\ p1 \in Params
-    /\ p2 \in Params
+    /\ IF table = "params"
+       THEN /\ is_async \in {FALSE, TRUE}
+            /\ p1 \in Params
+            /\ p2 \in Params
+            /\ rMode = "self_arc" /\ hasRecv = FALSE /\ isSharedRef = TRUE
+       ELSE /\ is_async = FALSE
+            /\ p1 = <<"none", "Plain">> /\ p2 = <<"none", "Plain">>
+            /\ rMode \in ReceiverModes
+            /\ hasRecv \in BOOLEAN
+            /\ isSharedRef \in BOOLEAN
     /\ r1 = Classify(site, is_async, p1[1], p1[2])
     /\ r2 = Classify(site, is_async, p2[1], p2[2])
     /\ accepted = Accept(site, is_async, Kept1, Kept2)
+    /\ recv = DecideReceiver(site, rMode, hasRecv, isSharedRef)
 
 Next == UNCHANGED vars
 Spec == Init /\ [][Next]_vars
@@ -147,7 +171,7 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* The roles the generated call passes as arguments at each site.
 Supplied(s) ==
-    CASE s = "loader" -> {"Input"}
+    CASE s = "loader" -> {"Input", "RepR"}
       [] s = "subscription" -> {
             "Input", "CtxV", "CtxR",
             "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
@@ -195,27 +219,41 @@ LocalContextNotNestedInLocal ==
 \* `LocalContext` / `&LocalContext` behave identically with or without
 \* `#[local]` at every site and async mode.
 LocalContextHelperMatchesBare ==
-    \A t \in {"LCtxV", "LCtxR"} :
-        Admit(site, Classify(site, is_async, "local", t)) = Admit(site, Classify(site, is_async, "none", t))
+    (table = "params") =>
+        \A t \in {"LCtxV", "LCtxR"} :
+            Admit(site, Classify(site, is_async, "local", t)) = Admit(site, Classify(site, is_async, "none", t))
+\* Every accepted receiver is actually supplied by the enclosing container and site.
+EveryReceiverSupplied ==
+    (table = "receiver") =>
+        /\ (recv = "self_arc") => (rMode = "self_arc" /\ site # "loader")
+        /\ (recv = "parent") => (rMode = "parent" /\ site \in {"resolver", "stream"})
+        /\ (hasRecv /\ ~isSharedRef) => (recv = "err")
+        /\ (hasRecv /\ site = "loader") => (recv = "err")
 
-Probe(s) == ~(accepted /\ site = s)
-ProbeTwoBorrows == ~(accepted /\ r1 = "CtxR" /\ r2 = "CtxR")
-ProbeCtxMoveAndLocalRef == ~(accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "LocalRef")
-ProbeCtxMoveAndLCtxRef == ~(accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "LCtxR")
-ProbeRepAndInput == ~(accepted /\ r1 = "RepV" /\ r2 = "Input")
-ProbeLoaderTwoKeys == ~(accepted /\ site = "loader" /\ r1 = "Input" /\ r2 = "Input")
-ProbeLocalSync == ~(accepted /\ ~is_async /\ r1 = "LocalRef" /\ r2 = "LCtxR")
-ProbeLocalAsync == ~(accepted /\ is_async /\ r1 = "LocalOwned" /\ r2 = "LCtxV")
-ProbeSubscriptionLocal == ~(accepted /\ site = "subscription" /\ is_async /\ r1 = "LocalOwned" /\ r2 = "LCtxV")
-ProbeBatchLocal == ~(accepted /\ site = "batch" /\ r1 = "LCtxV" /\ r2 = "Input")
-ProbeStreamParent == ~(accepted /\ site = "stream" /\ r1 \in {"ParentRef", "ParentOwned"})
-ProbeRejectedSubscriptionParent == ~(site = "subscription" /\ r1 \in {"ParentRef", "ParentOwned"} /\ ~accepted)
-ProbeRejectedLoaderCtx == ~(site = "loader" /\ ~is_async /\ r1 = "ECtx" /\ r2 = "Input" /\ ~accepted)
-ProbeRejectedLoaderLCtx == ~(site = "loader" /\ ~is_async /\ r1 = "LCtxV" /\ r2 = "Input" /\ ~accepted)
-ProbeRejectedDoubleMove == ~(r1 = "CtxR" /\ r2 = "CtxV" /\ ~accepted /\ Kept1 /= "err")
-ProbeRejectedAsyncLocalRef == ~(is_async /\ p1[1] = "local" /\ p1[2] = "OptRefPlain" /\ ~accepted)
-ProbeRejectedAsyncLCtxRef == ~(is_async /\ p1[1] = "none" /\ p1[2] = "LCtxR" /\ ~accepted)
-ProbeRejectedWrappedLCtx == ~(~is_async /\ p1[1] = "local" /\ p1[2] = "ArcLCtx" /\ ~accepted)
+Probe(s) == ~(table = "params" /\ accepted /\ site = s)
+ProbeTwoBorrows == ~(table = "params" /\ accepted /\ r1 = "CtxR" /\ r2 = "CtxR")
+ProbeCtxMoveAndLocalRef == ~(table = "params" /\ accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "LocalRef")
+ProbeCtxMoveAndLCtxRef == ~(table = "params" /\ accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "LCtxR")
+ProbeRepAndInput == ~(table = "params" /\ accepted /\ r1 = "RepV" /\ r2 = "Input")
+ProbeLoaderTwoKeys == ~(table = "params" /\ accepted /\ site = "loader" /\ r1 = "Input" /\ r2 = "Input")
+ProbeLoaderRepR == ~(table = "params" /\ accepted /\ site = "loader" /\ r1 = "RepR" /\ r2 = "Input")
+ProbeLocalSync == ~(table = "params" /\ accepted /\ ~is_async /\ r1 = "LocalRef" /\ r2 = "LCtxR")
+ProbeLocalAsync == ~(table = "params" /\ accepted /\ is_async /\ r1 = "LocalOwned" /\ r2 = "LCtxV")
+ProbeSubscriptionLocal == ~(table = "params" /\ accepted /\ site = "subscription" /\ is_async /\ r1 = "LocalOwned" /\ r2 = "LCtxV")
+ProbeBatchLocal == ~(table = "params" /\ accepted /\ site = "batch" /\ r1 = "LCtxV" /\ r2 = "Input")
+ProbeStreamParent == ~(table = "params" /\ accepted /\ site = "stream" /\ r1 \in {"ParentRef", "ParentOwned"})
+ProbeRejectedSubscriptionParent == ~(table = "params" /\ site = "subscription" /\ r1 \in {"ParentRef", "ParentOwned"} /\ ~accepted)
+ProbeRejectedLoaderCtx == ~(table = "params" /\ site = "loader" /\ ~is_async /\ r1 = "ECtx" /\ r2 = "Input" /\ ~accepted)
+ProbeRejectedLoaderLCtx == ~(table = "params" /\ site = "loader" /\ ~is_async /\ r1 = "LCtxV" /\ r2 = "Input" /\ ~accepted)
+ProbeRejectedDoubleMove == ~(table = "params" /\ r1 = "CtxR" /\ r2 = "CtxV" /\ ~accepted /\ Kept1 /= "err")
+ProbeRejectedAsyncLocalRef == ~(table = "params" /\ is_async /\ p1[1] = "local" /\ p1[2] = "OptRefPlain" /\ ~accepted)
+ProbeRejectedAsyncLCtxRef == ~(table = "params" /\ is_async /\ p1[1] = "none" /\ p1[2] = "LCtxR" /\ ~accepted)
+ProbeRejectedWrappedLCtx == ~(table = "params" /\ ~is_async /\ p1[1] = "local" /\ p1[2] = "ArcLCtx" /\ ~accepted)
+ProbeReceiverSelfArc == ~(table = "receiver" /\ recv = "self_arc")
+ProbeReceiverParent == ~(table = "receiver" /\ recv = "parent")
+ProbeRejectedComplexEntitySelf == ~(table = "receiver" /\ rMode = "parent" /\ site = "single" /\ hasRecv /\ recv = "err")
+ProbeRejectedLoaderSelf == ~(table = "receiver" /\ rMode = "self_arc" /\ site = "loader" /\ hasRecv /\ recv = "err")
+ProbeRejectedFreeFnSelf == ~(table = "receiver" /\ rMode = "free_fn" /\ hasRecv /\ recv = "err")
 ProbeResolver == Probe("resolver")
 ProbeSubscription == Probe("subscription")
 ProbeStream == Probe("stream")

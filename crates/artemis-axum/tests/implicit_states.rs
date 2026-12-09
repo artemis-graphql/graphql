@@ -174,3 +174,195 @@ async fn h5_head_is_answered_like_get() {
     assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(r.headers["allow"], "GET, HEAD, POST");
 }
+
+mod extractor_response {
+    use artemis_axum::{GraphQLRequest, GraphQLResponse, ResponseFormat};
+    use artemis_core::{
+        GraphQLError, Instrumentation, InstrumentationPhases, OPERATION_NOT_ALLOWED_CODE,
+        RequestAction, RequestContext, Value,
+    };
+    use artemis_server::{
+        OperationManifest, Response as GqlResponse, Server, TrustedOperationsConfig,
+    };
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::State;
+    use axum::routing::get;
+    use http::header::ALLOW;
+    use http::{Request, StatusCode};
+
+    use super::common::{GQL, JSON, send};
+
+    fn server_with_manifest() -> Server {
+        let manifest = OperationManifest::new()
+            .with_operation("bump-op", "mutation { bump }")
+            .with_operation("hello-op", "{ hello }");
+        Server::builder()
+            .sdl("type Query { hello: String! } type Mutation { bump: Int! }")
+            .query("hello", |_| Ok("hi"))
+            .mutation("bump", |_| Ok(1_i64))
+            .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
+            .build()
+            .unwrap()
+    }
+
+    struct CustomResolver;
+    impl Instrumentation for CustomResolver {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST
+        }
+        fn supplies_documents(&self) -> bool {
+            true
+        }
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            if ctx.document_id() == Some("bump-op") {
+                ctx.set_query("mutation { bump }");
+            }
+            RequestAction::Continue
+        }
+    }
+
+    fn server_with_custom_resolver() -> Server {
+        Server::builder()
+            .sdl("type Query { hello: String! } type Mutation { bump: Int! }")
+            .query("hello", |_| Ok("hi"))
+            .mutation("bump", |_| Ok(1_i64))
+            .instrumentation(CustomResolver)
+            .build()
+            .unwrap()
+    }
+
+    /// R-1 (`spec/ExtractorResponse.tla`, `StatusMatchesResponse` / `DataIs2xx` /
+    /// `RefusedBodyMatchesStatus`): mutating `pub GraphQLResponse.response` on an
+    /// early GET persisted-mutation refusal left the private `refused` shadow
+    /// field stale, emitting HTTP `405` + `Allow: POST` with a `{"data":...}`
+    /// (or plain error) body.
+    #[tokio::test]
+    async fn r1_mutating_refused_response_updates_status_and_headers() {
+        async fn replace_with_data(
+            State(server): State<Server>,
+            request: GraphQLRequest,
+        ) -> GraphQLResponse {
+            let mut resp = request.execute(&server).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+            resp.response =
+                GqlResponse::new(Some(Value::object([("ok", Value::from(true))])), Vec::new());
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.content_format(), ResponseFormat::Json);
+            resp
+        }
+
+        async fn replace_with_plain_error(
+            State(server): State<Server>,
+            request: GraphQLRequest,
+        ) -> GraphQLResponse {
+            let mut resp = request.execute(&server).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+            resp.response = GqlResponse::from_errors(vec![GraphQLError::new("custom error")]);
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(resp.content_format(), ResponseFormat::GraphQLResponseJson);
+            resp
+        }
+
+        let server = server_with_manifest();
+        let data_app: Router = Router::new()
+            .route("/graphql", get(replace_with_data))
+            .with_state(server.clone());
+        let r = send(
+            data_app,
+            Request::get("/graphql?documentId=bump-op")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "body: {}", r.body);
+        assert_eq!(r.content_type(), JSON);
+        assert!(r.headers.get(ALLOW).is_none(), "unexpected Allow header");
+        assert_eq!(r.body, r#"{"data":{"ok":true}}"#);
+
+        let err_app: Router = Router::new()
+            .route("/graphql", get(replace_with_plain_error))
+            .with_state(server);
+        let r = send(
+            err_app,
+            Request::get("/graphql?documentId=bump-op")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "body: {}", r.body);
+        assert_eq!(r.content_type(), GQL);
+        assert!(r.headers.get(ALLOW).is_none(), "unexpected Allow header");
+        assert_eq!(r.body, r#"{"errors":[{"message":"custom error"}]}"#);
+    }
+
+    /// R-2 (`spec/ExtractorResponse.tla`, `TwoTrackParity` /
+    /// `RewrapPreservesStatus`): early refusal in `GraphQLRequest::execute` and
+    /// late refusal from `server.execute` had different `response` shapes, so
+    /// re-wrapping `GraphQLResponse::new(resp.response, resp.format)` silently
+    /// downgraded an early `405` refusal to `400` without `Allow: POST`.
+    #[tokio::test]
+    async fn r2_rewrapping_early_and_late_refusals_preserves_405_and_matches() {
+        async fn rewrap(State(server): State<Server>, request: GraphQLRequest) -> GraphQLResponse {
+            let resp = request.execute(&server).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(
+                resp.response.errors[0]
+                    .extensions
+                    .get("code")
+                    .and_then(Value::as_str),
+                Some(OPERATION_NOT_ALLOWED_CODE)
+            );
+            let rebuilt = GraphQLResponse::new(resp.response, resp.format);
+            assert_eq!(rebuilt.status(), StatusCode::METHOD_NOT_ALLOWED);
+            rebuilt
+        }
+
+        let early_app: Router = Router::new()
+            .route("/graphql", get(rewrap))
+            .with_state(server_with_manifest());
+        let late_app: Router = Router::new()
+            .route("/graphql", get(rewrap))
+            .with_state(server_with_custom_resolver());
+
+        let early = send(
+            early_app,
+            Request::get("/graphql?documentId=bump-op")
+                .header("accept", "application/graphql-response+json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let late = send(
+            late_app,
+            Request::get("/graphql?documentId=bump-op")
+                .header("accept", "application/graphql-response+json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(early.status, StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(early.headers.get(ALLOW).unwrap(), "POST");
+        assert_eq!(early.content_type(), GQL);
+        assert_eq!(
+            early.body,
+            r#"{"errors":[{"message":"mutations cannot be executed over GET; use POST"}]}"#
+        );
+        assert_eq!(
+            (
+                early.status,
+                early.headers.get(ALLOW),
+                early.content_type(),
+                early.body.as_str()
+            ),
+            (
+                late.status,
+                late.headers.get(ALLOW),
+                late.content_type(),
+                late.body.as_str()
+            )
+        );
+    }
+}

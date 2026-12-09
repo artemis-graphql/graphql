@@ -1,9 +1,9 @@
 ----------------------------- MODULE Expansion -----------------------------
 \* What one macro invocation reports and emits when something is wrong:
-\* `function` and `resolvers` (src/item.rs) and the three derives
-\* (src/derive.rs). The as-is model is asis/ExpansionAsIs.tla. Pinned by
-\* tests/expansion.rs `outcomes_agree_with_the_model` (every row with at
-\* most one problem, per kind).
+\* `function` and `resolvers` (src/item.rs), the unified derives (src/derive.rs),
+\* and code-first `#[object]` / `Union` / `Interface` (`src/code_first/{object,derives}.rs`).
+\* The as-is model is asis/ExpansionAsIs.tla (and asis/ObjectAttrsAsIs.tla for
+\* code-first `#[object]`).
 \*
 \* One row per kind of item and set of independent problems:
 \*   argsSyntax   the attribute arguments do not parse
@@ -36,7 +36,7 @@
 \* `stream_hints_agree_with_the_model`.
 EXTENDS FiniteSets
 
-Kinds == {"fn", "method", "derive"}
+Kinds == {"fn", "method", "derive", "object_method", "cf_derive"}
 Markers == {"field", "subscription", "stream"}
 Fields == {"unknown", "list", "subscriptionRoot", "single"}
 
@@ -71,7 +71,30 @@ DeriveOutcome ==
              \cup If(~schemaErr /\ sdlErr, "sdl")
     IN [reported |-> r, stripped |-> TRUE, implEmitted |-> TRUE]
 
-Outcome == CASE kind = "fn" -> FnOutcome [] kind = "method" -> MethodOutcome [] kind = "derive" -> DeriveOutcome
+\* `object_method` (`src/code_first/object.rs`): drains all method-level
+\* macro attributes up front and strips parameter helpers on every path
+\* (including entity attr parse/form errors), parses parameters with a
+\* fallback site when the entity attr fails, and emits the stripped item
+\* alongside any compile errors. No SDL file is loaded.
+ObjectMethodOutcome ==
+    [reported |-> If(argsSyntax \/ argsKey, "args")
+                  \cup If(targetErr /\ ~argsSyntax /\ ~argsKey, "target")
+                  \cup If(paramErr, "param")
+                  \cup If(TargetKnown /\ planErr, "plan"),
+     stripped |-> TRUE, implEmitted |-> TRUE]
+
+\* `cf_derive` (`src/code_first/derives.rs` `Union` / `Interface`):
+\* reports every error and emits placeholder `IntoValue`, `GraphQLType`,
+\* and `OutputType` impls alongside them (`emit_fallback_output_impls`).
+CfDeriveOutcome ==
+    [reported |-> If(argsSyntax \/ argsKey, "args") \cup If(paramErr, "param"),
+     stripped |-> TRUE, implEmitted |-> TRUE]
+
+Outcome == CASE kind = "fn" -> FnOutcome
+             [] kind = "method" -> MethodOutcome
+             [] kind = "derive" -> DeriveOutcome
+             [] kind = "object_method" -> ObjectMethodOutcome
+             [] kind = "cf_derive" -> CfDeriveOutcome
 
 \* `decide_stream_hint`: "either" names both ways a stream is returned
 \* (`stream` on a list field, `#[subscription]` on a subscription root
@@ -94,8 +117,10 @@ Init ==
             \* hides key errors; only a stream-returning marker has a plan
             \* refusing a unit return
             /\ kind = "derive" => (~targetErr /\ ~needsType /\ marker = "field")
+            /\ kind = "object_method" => (~schemaErr /\ ~sdlErr)
+            /\ kind = "cf_derive" => (~targetErr /\ ~needsType /\ ~schemaErr /\ ~sdlErr /\ marker = "field")
             /\ argsSyntax => ~argsKey
-            /\ planErr => (kind # "derive" /\ marker \in {"subscription", "stream"})
+            /\ planErr => (kind \notin {"derive", "cf_derive"} /\ marker \in {"subscription", "stream"})
             /\ streamed = "unknown"
        ELSE /\ kind = "fn" /\ marker = "field" /\ streamed \in Fields
             /\ argsSyntax = FALSE /\ argsKey = FALSE /\ targetErr = FALSE /\ needsType = FALSE
@@ -142,5 +167,7 @@ ProbeHintAddStream == hint # "addStream"
 ProbeHintEither == hint # "either"
 ProbeSdlReported == ~("sdl" \in reported /\ kind = "method")
 ProbeDeriveError == ~(kind = "derive" /\ "param" \in reported)
+ProbeObjectMethodError == ~(kind = "object_method" /\ "args" \in reported /\ "param" \in reported /\ stripped)
+ProbeCfDeriveError == ~(kind = "cf_derive" /\ "param" \in reported /\ implEmitted)
 ProbeTargetReported == ~("target" \in reported /\ kind = "fn")
 =============================================================================

@@ -119,20 +119,56 @@ This directory holds TLA+ specifications for the explicit state machines in
   the running units' completions first, then the started ones in order,
   and an inline unit never enters `running`. That is the model's
   `StartAndPoll` (`ProbeFinishedWhenStarted` shows it happens).
-  `Emitter::emit_with` changes the publisher phase and hands the payload
-  over under one lock: the model now carries the phase, `PT(p, e)` is
-  `publisher_transition`, pinned row by row by
-  `lifecycle::tests::publisher_table_is_pinned`, and `PhaseAgrees` checks
-  it against the loop (Draining once the last payload is out, Completed
-  once taken, Cancelled once dropped). The dense fragment table
+  `Emitter::emit_with` changes the publisher phase and hands non-terminal
+  (`hasNext: true`) payloads over under one lock (suspending on `YieldOnce`),
+  while terminal payloads (`InitialComplete`, `LastPayload`) return from
+  `publish`, close `OwnedRequestHooks` (`on_request_end`), and transition
+  directly to `Completed` via `Emitter::finish_with` without `YieldOnce`
+  (removing the `Draining` phase and `Taken` event): `IncrementalStream::poll_next`
+  completes the publisher future and yields the terminal payload in the same
+  poll, so dropping the stream right after `hasNext: false` (or an
+  `InitialComplete` single payload) never fires `on_request_cancelled` or
+  transitions to `Cancelled`. `PT(p, e)` is `publisher_transition`, pinned
+  row by row across all 30 `(PublisherPhase, PublisherEvent)` pairs by
+  `incremental::lifecycle::tests::publisher_table_is_pinned` (alongside
+  `record_table_is_pinned` across all 35 `(RecordPhase, RecordEvent)` pairs);
+  `PhaseAgrees`, `HookAgrees`, and `NoCancelAfterLastPayload` check the phase
+  and `OwnedRequestHooks` against the loop (including a 7th `"single"`
+  scenario for `InitialComplete` and `DropAfterDone` for dropping without
+  polling `None`). The dense fragment table
   (`Vec<Option<Fragment>>` by discovery key, filled out of key order when
   a unit that recorded a fragment finishes after a later one) is keyed by
   name in the model and pinned by `tests/incremental_equivalence.rs`
-  `fragments_recorded_out_of_key_order`. 89,694 distinct states with
-  `MaxBatches = 2` (items per stream; 59,769 before the phase and the
-  inline flag), all 12 probes reached.
-  [`asis/PublisherAsIs.cfg`](asis/PublisherAsIs.cfg) runs the same module
-  with `Fixes = FALSE` (PR #39's code); 89,366 states (59,554 before PR #43 added the phase). It violates:
+  `fragments_recorded_out_of_key_order`. 77,092 distinct states (depth 55)
+  with `MaxBatches = 2` (items per stream; 89,694 before `Draining` was
+  removed), all 15 probes reached.
+  [`asis/PublisherHooksAsIs.tla`](asis/PublisherHooksAsIs.tla) (44 distinct
+  states, depth 7) models the old `Draining` + `YieldOnce` handoff coupled
+  with `OwnedRequestHooks` and panics, kept as evidence. It violates:
+  - `NoCancelAfterLastPayload`, `HooksEndedWhenLastReceived`, and
+    `CompletedPhaseAfterLastPayload` (PH-1): both `InitialComplete` and
+    `LastPayload` transitioned `phase` to `Draining` and suspended on
+    `YieldOnce(false)` before `out.transition(Taken)` and
+    `owned_hooks.finish(None)`. A consumer stopping on `hasNext: false` /
+    `payload.is_last()` and dropping `ResponseStream` without polling again
+    for `None` dropped the live `publisher` future, firing
+    `on_request_cancelled` instead of `on_request_end` and transitioning
+    `Draining --Cancel--> Cancelled`. Reproduced by
+    `tests/incremental_states.rs::dropping_stream_after_initial_complete_runs_on_request_end`,
+    `dropping_stream_after_last_payload_runs_on_request_end`, and
+    `early_drop_cancels_and_extra_poll_after_last_payload_is_none`.
+  - `PanicEndsFailed` (PH-2): `out.transition(Taken)` moved `phase` to
+    `Completed` before `owned_hooks.finish(None)`, so a panic inside
+    `on_request_end` left `phase = Completed` instead of `Failed` (masking
+    `ProbePanicInRequestEnd`).
+  Fixed: `publish` returns `FinalPayload::{InitialComplete, LastPayload}`,
+  `response_stream` closes `owned_hooks.finish(None)` before calling
+  `out.finish_with(final_payload)` (which transitions directly to `Completed`
+  without `YieldOnce`), and `IncrementalStream::drop` updates `shared.phase`
+  (with `Completed | Cancelled | Failed` absorbing both `Cancel` and `Panic`)
+  before dropping `self.publisher`.
+  [`asis/PublisherAsIs.cfg`](asis/PublisherAsIs.cfg) runs `Publisher.tla`
+  with `Fixes = FALSE` (PR #39's graph logic). It violates:
   - `NoPanic` (I-1): a fragment failing in the poll that released it
     cancelled one of its grouped field sets after the loop had queued it to
     start; `task_future` panicked on the missing record. Reproduced by
@@ -241,6 +277,92 @@ This directory holds TLA+ specifications for the explicit state machines in
   extensions, data set before a `Skip`). Reproduced by
   `tests/hook_states.rs::request_edits_before_skip_apply_on_execute_document*`.
   Fixed: both branches carry the overrides into `execute_document`.
+- [`RequestInstrumentations.tla`](RequestInstrumentations.tla) models
+  `ExecutionRequest`'s dual instrumentation storage (`pub instrumentations` and
+  private `shared_instrumentations` in `src/executor.rs`) together with
+  `PhaseMasks` bit-index alignment across every entry path (`execute`,
+  `execute_document`, `subscribe` for both subscription and incremental
+  operations, and `execute_incremental`) and `start_request_mut` /
+  `start_request_ref` (`src/instrumentation.rs`). `StorageTransition(p, ev)` is
+  the exact transition table of `storage_transition`, pinned across all 24
+  `(InstrumentationStoragePhase, InstrumentationStorageEvent)` pairs by
+  `executor::tests::storage_transition_agrees_with_spec_on_every_pair`. It
+  checks that no attached hook is ever dropped (`NoDroppedHooks`), no hook is
+  ever invoked for an undeclared phase (`NoWrongSlotInvocation`), builder
+  merges preserve canonical `[shared..., owned...]` order
+  (`CanonicalOrderPreserved`), `subscribe`'s incremental path never passes
+  non-zero `started` when `!has_active_request`
+  (`NoStaleStartedWhenInactive`), panicking inside `start_request_mut` leaves
+  `request`'s instrumentations intact (`StoragePreservedOnUnwind`), owned
+  entries are never `Split` after entry (`NormalizedNeverSplit`), and the
+  resolved slice locked in at entry equals registration order
+  (`ResolvedEqualsExpected`). 2,028 distinct states, depth 7, all 12 probes
+  reached. [`asis/RequestInstrumentationsAsIs.tla`](asis/RequestInstrumentationsAsIs.tla)
+  (2,046 distinct states) is the model of the old code, kept as evidence; it
+  violates `NoDroppedHooks` (direct push to `req.instrumentations` after
+  `with_shared_instrumentations` caused `effective_instrumentations()` to drop
+  all shared hooks on all four entries), `NoWrongSlotInvocation` (`start_request_mut`,
+  `subscribe`, and `execute_incremental` merged `[shared..., owned...]` via
+  `take_owned_instrumentations()` after `PhaseMasks` had been computed against
+  `owned` only, shifting bit indices onto the wrong hook slots),
+  `CanonicalOrderPreserved` (`with_instrumentation` and
+  `with_shared_instrumentations` appended `shared` after existing `owned`),
+  `NoStaleStartedWhenInactive` (`subscription.rs` passed raw `started` to
+  `incremental::response_stream` when all `REQUEST` hooks returned `Skip`), and
+  `StoragePreservedOnUnwind` (`start_request_mut` moved instrumentations out and
+  skipped `restore_owned_instrumentations` on panic unwind). Reproduced by
+  `tests/implicit_states.rs::request_instrumentations::*` and
+  `executor::tests::start_request_mut_preserves_instrumentations_on_unwind`.
+  Fixed: owned entries call `normalize_instrumentations()` before
+  `PhaseMasks::from_slice`, `execute_document` calls `resolve_instrumentations()`
+  once (zero allocation unless `Split`), builders merge `[shared..., owned...]`,
+  `start_request_mut` borrows disjoint fields in place via
+  `split_for_request_start` (removing `restore_owned_instrumentations`), and
+  `subscribe_instrumented` gates `started` on `has_active_request`.
+- [`ParseValidation.tla`](ParseValidation.tla) models parse-chain validation
+  attribution (`ParseValidationState`, `ParseValidationPhase`,
+  `ParseValidationEvent`, `ParseValidationAction`,
+  `parse_validation_transition`, `NextParse::run`, and `run_parse_chain` in
+  `src/instrumentation.rs`; `parse_request` and `prepare_operation_parts` in
+  `src/executor.rs`). `ValidationTransition(p, ev)` is the exact 12-row
+  transition table of `parse_validation_transition`, pinned across all 12
+  `(ParseValidationPhase, ParseValidationEvent)` pairs by
+  `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`.
+  `ParseValidationState` carries `(by, Weak<ast::Document>)` only in its
+  `Validated` variant (eliminating address-reuse ABA and detecting
+  `Arc::make_mut` mutations on unique `Arc`s). It checks representation
+  alignment (`StateMatchesPhase`, `FinalFlagAgreesWithState`), built-in
+  validation and fragment-cycle guard execution on unvalidated documents
+  (`UnvalidatedRunsBuiltInValidation`, `UnvalidatedRunsCycleGuard`), absence of
+  latched validation on `Err` (`ErrorNeverLatchesValidated`), exact validator
+  attribution across pass-through, swaps, downgrades, and error recovery
+  (`AttributedValidatorExact`), and exact `needs_cached_validate` dispatch
+  (`ValidationHookDispatchExact`). 438 distinct states, depth 9, all 9 probes
+  reached. [`asis/ParseValidationAsIs.tla`](asis/ParseValidationAsIs.tla)
+  (378 distinct states) models the old `Cell<Option<usize>>` one-way latch,
+  kept as evidence; it violates:
+  - `UnvalidatedRunsBuiltInValidation` and `UnvalidatedRunsCycleGuard` (PV-1):
+    an outer `wrap_parse` hook delegating to an inner `ParseResult::validated`
+    hook and then downgrading/replacing the result with `ParseResult::parsed`
+    (`validated: false`) left `validated_by = Some(inner)` latched, skipping
+    both built-in GraphQL validation (under `validate: true`) and
+    `fragment_cycles::cycle_through_field` (under `validate: false`).
+  - `AttributedValidatorExact` and `ValidationHookDispatchExact` (PV-2):
+    an outer `wrap_parse` swapping inner's `validated(doc_a)` for
+    `validated(doc_b)` (or a 3-layer downgrade/error followed by outer
+    re-validation) kept `validated_by` pinned to `inner`, causing the outer
+    supplier to run its own `wrap_validate` and skipping the inner hook's
+    `PerRequest` `wrap_validate`.
+  - `ErrorNeverLatchesValidated` (PV-3): returning
+    `ParseResult { result: Err(...), validated: true }` latched `validated_by`
+    to the failing hook without checking `result.is_ok()`, bypassing validation
+    or mis-attributing `validated_by` when an enclosing hook recovered from the
+    error.
+  Reproduced by `tests/implicit_states.rs::parse_validation::*`. Fixed:
+  `NextParse` threads `Cell<ParseValidationState>` driven exclusively by
+  `parse_validation_transition`, clearing attribution on `Unvalidated`/`Error`,
+  preserving inner attribution on same-`Arc` pass-through, and re-attributing
+  to the returning hook on new or replaced validated documents.
 - [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
   queries across requests: the APQ registry for one document, a
   `DocumentCache`, a caller's `DocumentOnly` validator, any instrumentation
@@ -352,7 +474,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   batch continuation with `LocalContext` (`src/incremental/exec.rs`,
   `src/incremental/publisher.rs`). `SplitPlan(mode, prefix, tail)` is the exact
   12-row transition table of `stream_split_plan` and
-  `BatchTransition(srcKind, ev)` is the exact 32-pair transition table of
+  `BatchTransition(srcKind, ev)` is the exact 36-pair transition table of
   `stream_batch_transition` (`src/incremental/exec.rs`), pinned on every row
   by `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`
   and `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`.
@@ -370,8 +492,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`RecordOwnershipValid`, `NoInvalidBatchTransition`), terminal item count
   (`ExactTerminalCount`), and canonical representation
   (`CanonicalInitialLocals`, `CanonicalSyncSource`,
-  `CanonicalBatchItemLocals`). 6,260 distinct states with `MaxItems = 2`
-  (10,968 at `MaxItems = 3`), all 14 probes reached.
+  `CanonicalBatchItemLocals`). 6,648 distinct states with `MaxItems = 2`, all 15
+  probes reached.
   [`asis/StreamLocalAsIs.tla`](asis/StreamLocalAsIs.tla) models the code before
   the refactor (12,916 distinct states, all 12 probes reached). It violates:
   - `CanonicalInitialLocals` (SL-1): `complete_list` kept raw `per_item` when
@@ -398,6 +520,41 @@ This directory holds TLA+ specifications for the explicit state machines in
     `incremental::exec::tests::canonical_batch_item_locals_drops_noop_async_item_tree`.
     Fixed: `canonicalize_single_item_local` canonicalizes async item trees on
     extraction and `SyncScoped` stores pre-canonicalized `locals`.
+- [`StreamBatchHandoff.tla`](StreamBatchHandoff.tla) models the single-owner
+  handoff of `Box<StreamRecord>` and `(BatchEnd, Vec<NewRecord>)` across
+  `run_execute_chain(...).await` in `run_stream_batch_instrumented`
+  (`src/incremental/exec.rs`). `HandoffTransition(p, ev)` is the exact 16-pair
+  transition table of `stream_batch_handoff_transition`, pinned on every row by
+  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`.
+  A single `Mutex<StreamBatchHandoff>` (`Pending(Box<StreamRecord>) |
+  Running(StreamSourceKind) | Completed { end, records } | Collected`, with
+  `Drop` driving `OuterDrop`) replaces the two separate `record_in` / `out_slot`
+  mutexes, making `(Some(record), Some(output))` unrepresentable and handling
+  mid-flight cancellation / caught unwinds explicitly via
+  `StreamBatchEvent::WrapCancelled`. It checks transition validity
+  (`NoInvalidHandoffTransition`, `NoInvalidBatchTransition`), variant/payload
+  alignment (`VariantPayloadMatchesPhase`), single-owner `StreamRecord` /
+  `ItemStream` discipline across every `.await` and drop point
+  (`RecordOwnershipExact`), preservation of completed `(end, records)`
+  (`CompletedPreservesEndAndRecords`), and clean exhaustion on abort
+  (`AbortedEndsExhausted`). 106 distinct states, depth 5, all 12 probes reached.
+  [`asis/StreamBatchHandoffAsIs.tla`](asis/StreamBatchHandoffAsIs.tla) models
+  the old dual `record_in` / `out_slot` mutexes, kept as evidence (106 distinct
+  states, depth 5); it violates `NoPanic` (SBH-1, 6 violating states): if an
+  async `wrap_execute` hook polls `next.run(ctx)` past `record_in.take()` while
+  `run_stream_batch_body` suspends (on an async `ItemStream` or an async child
+  resolver for `Sync`, `SyncScoped`, or `Async`) and then cancels/drops the
+  inner future or catches an unwind and returns a fallback `ExecutionResponse`,
+  the post-`await` collector saw `(record_in: None, out_slot: None)` and
+  panicked (`"stream record still present after short-circuit"`), masking
+  `ProbeCancelAsyncBody`, `ProbeCancelSyncBody`, and `ProbeCaughtUnwind`.
+  Reproduced by `tests/incremental_states.rs::wrap_execute_cancelling_pending_async_stream_batch_does_not_panic`,
+  `wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic`, and
+  `wrap_execute_catching_panic_in_stream_batch_does_not_panic`. Fixed:
+  `StreamBatchHandoff` tracks `Running(StreamSourceKind)` once `take_record()`
+  moves `StreamRecord` into the body future, and `collect()` transitions
+  `Running` through `StreamBatchEvent::WrapCancelled -> FinishExhausted`
+  without panicking.
 
 - [`SubscriptionEventLocal.tla`](SubscriptionEventLocal.tla) models the
   explicit per-event `LocalContext` routing state machine for subscriptions
@@ -458,6 +615,47 @@ This directory holds TLA+ specifications for the explicit state machines in
     `List`, or `Scoped` with all-`None` `items`) were not canonicalized before
     routing. Fixed: `RoutedEventLocal::route` canonicalizes via
     `LocalContextTree::canonicalize` before dispatching on `event_local_plan`.
+- [`ResolverRegistry.tla`](ResolverRegistry.tla) models `ResolverRegistry`
+  field registration (`FieldEntry`, `FieldEntryKind`, `ResolverEntryEvent`,
+  `resolver_entry_transition` in `src/resolver.rs`), per-request override
+  precedence under `@stream` (`ResolvedLookup`, `resolve_stream_lookup` in
+  `src/resolver.rs`, `TypeResolvers::resolve_for_stream` in `src/executor.rs`,
+  and `incremental/exec.rs`), and `ServerBuilder::apply_wirings` wrapping a
+  `ListStream` field (`crates/artemis-server/src/builder.rs`). Previously,
+  `ResolverRegistry` stored `fields` and `list_streams` as two separate maps,
+  and `incremental/exec.rs` looked up `list_stream` with
+  `req.get_list_stream().or_else(|| schema.get_list_stream())` independently
+  of `req.get_field()`. Both are now unified into a single
+  `OrderedMap<String, OrderedMap<String, FieldEntry>>` map written exclusively
+  through `insert_field_entry` (`EntryTransition`), with lookup routed through
+  `resolve_stream_lookup` (`ResolveLookup`). Pinned to the code by
+  `resolver::resolver_registry_state_tests::resolver_entry_transition_agrees_with_spec_on_every_pair`
+  (all 3 × 2 pairs + live `ResolverRegistry` checks) and
+  `resolve_stream_lookup_agrees_with_spec_on_every_triple` (all 3 × 3 × 2 = 18
+  triples + live `TypeResolvers::resolve_for_stream` checks). 279 distinct
+  states (`MaxSchemaSteps = 2`, `MaxReqSteps = 2`; 559 at bound 3), all 9
+  probes reached.
+  [`asis/ResolverRegistryAsIs.tla`](asis/ResolverRegistryAsIs.tla) models the
+  dual-map code before this pass (481 distinct states, all 5 probes reached)
+  and reports:
+  - `MapsInSync` and `SameRegistryOverrideEffective` (RR-1): calling
+    `register_list_stream` then `register_field` on the same registry updated
+    `fields` while leaving the stale `ListStreamResolver` in `list_streams`, so
+    plain queries ran the new field resolver while `@stream` ran the stale
+    stream resolver. Reproduced by
+    `tests/implicit_states.rs::resolver_registry::same_registry_field_override_clears_stale_list_stream`.
+  - `RequestOverridePrecedence` (RR-2): overriding a schema `ListStream` field
+    via per-request `ExecutionRequest::with_resolvers` + `register_field` left
+    `req.get_list_stream()` as `None`, causing `@stream` to fall through to the
+    schema's `ListStreamResolver` (silently ignoring the per-request override
+    and skipping `FieldWrapper` hooks). Reproduced by
+    `tests/implicit_states.rs::resolver_registry::per_request_field_override_takes_precedence_under_stream`.
+  - `DirectiveWiringNotBypassed` (RR-3): `ServerBuilder::apply_wirings`
+    wrapped the field's `CollectListStream` via `registry.register_field(...)`,
+    which left the unwrapped `ListStreamResolver` in `list_streams`, allowing
+    `@stream` queries to bypass directive wirings (including authorization
+    guards and result transforms). Reproduced by
+    `crates/artemis-server/tests/implicit_states.rs::directive_wiring_on_list_stream_is_not_bypassed_under_stream`.
 
 ## Run them
 
@@ -495,12 +693,13 @@ done
 ```
 
 or, with `npx` alone, `npx --yes tla@0.0.11 -config "$PWD/crates/artemis-core/spec/Publisher.cfg" crates/artemis-core/spec/Publisher.tla`
-(stops at the first violation). Expected: `Publisher.cfg` and
-`IncrementalDispatch.cfg` pass with every probe reached;
-`PublisherAsIs.cfg` violates `NoPanic`, `EveryAnnouncedCompletes`,
+(stops at the first violation). Expected: `Publisher.cfg` and `IncrementalDispatch.cfg` pass with every probe
+reached; `PublisherAsIs.cfg` violates `NoPanic`, `EveryAnnouncedCompletes`,
 `NoDataAfterCompleted`, `ParentFirst` and `FailureReported` (and leaves
 `ProbeNestedAnnouncedLater` unreached); `IncrementalDispatchAsIs.cfg`
-violates `DeferredLoadResolves`.
+violates `DeferredLoadResolves`; `asis/PublisherHooksAsIs.tla` violates
+`HooksEndedWhenLastReceived`, `NoCancelAfterLastPayload`, and
+`PanicEndsFailed` (masking `ProbePanicInRequestEnd`).
 
 The models added for PRs #50 to #59 run the same way:
 
@@ -547,10 +746,24 @@ node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
   "$PWD/crates/artemis-core/spec/asis/StreamLocalAsIs.tla"
 ```
 
-Expected: `StreamLocal.tla` passes with all 14 probes reached;
+Expected: `StreamLocal.tla` passes with all 15 probes reached;
 `asis/StreamLocalAsIs.tla` violates `CanonicalInitialLocals`,
 `CanonicalSyncSource`, and `CanonicalBatchItemLocals` with all 12 probes
 reached.
+
+The `StreamBatchHandoff` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/StreamBatchHandoff.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/StreamBatchHandoffAsIs.tla"
+```
+
+Expected: `StreamBatchHandoff.tla` passes with all 12 probes reached;
+`asis/StreamBatchHandoffAsIs.tla` violates `NoPanic` (masking
+`ProbeCancelAsyncBody`, `ProbeCancelSyncBody`, and `ProbeCaughtUnwind`).
 
 The `SubscriptionEventLocal` models run the same way:
 
@@ -567,6 +780,52 @@ Expected: `SubscriptionEventLocal.tla` passes with all 11 probes reached;
 `RootHookSeesEventNodeLocal`, `RootFieldLocalCanonical`,
 `NoForeignRootFieldLeak`, and `RootWrapperOuterScopeConsistent` (masking
 `ProbeDirectScopedList` and `ProbeCustomScopedList`).
+
+The `RequestInstrumentations` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/RequestInstrumentations.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/RequestInstrumentationsAsIs.tla"
+```
+
+Expected: `RequestInstrumentations.tla` passes with all 12 probes reached;
+`asis/RequestInstrumentationsAsIs.tla` violates `CanonicalOrderPreserved`,
+`StoragePreservedOnUnwind` (masking `ProbeUnwound`), `NoWrongSlotInvocation`,
+`NoStaleStartedWhenInactive`, and `NoDroppedHooks`.
+
+The `ParseValidation` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/ParseValidation.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/ParseValidationAsIs.tla"
+```
+
+Expected: `ParseValidation.tla` passes with all 9 probes reached;
+`asis/ParseValidationAsIs.tla` violates `ErrorNeverLatchesValidated`,
+`UnvalidatedRunsCycleGuard`, `AttributedValidatorExact` (masking
+`ValidationHookDispatchExact`), and `UnvalidatedRunsBuiltInValidation` with
+all 5 probes reached.
+
+The `ResolverRegistry` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/ResolverRegistry.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/ResolverRegistryAsIs.tla"
+```
+
+Expected: `ResolverRegistry.tla` passes with all 9 probes reached;
+`asis/ResolverRegistryAsIs.tla` violates `MapsInSync`,
+`SameRegistryOverrideEffective`, `RequestOverridePrecedence`, and
+`DirectiveWiringNotBypassed` with all 5 probes reached.
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
@@ -594,10 +853,14 @@ Any other name in the list is a bug in the code or in the model; drop the
   event is added, the source starts being polled while an event executes,
   the compiled plan stops completing an event within one poll, or
   `DispatchDriver` changes (rerun `DispatchDriver.tla` too).
-- anything in `src/incremental/publisher.rs` or `record_transition` /
+- anything in `src/incremental/publisher.rs`, `src/incremental/mod.rs`
+  (`response_stream` / `OwnedRequestHooks` close order), or
+  `publisher_transition` / `PublisherPhase` / `record_transition` /
   `RecordPhase` in `src/incremental/lifecycle.rs` changes (rerun
-  `Publisher.tla`), the executor starts recording fragments, groups or
-  streams in a different order (`Disc` in the model), or the loop's
+  `Publisher.tla`, `HookClose.tla`,
+  `incremental::lifecycle::tests::publisher_table_is_pinned`, and
+  `tests/incremental_states.rs`), the executor starts recording fragments,
+  groups or streams in a different order (`Disc` in the model), or the loop's
   dispatch (`drive`, the top-of-loop wave) changes (rerun
   `IncrementalDispatch.tla`);
 - `close_transition`, `close_hooks`, `close_request_hooks` or any hook
@@ -607,6 +870,22 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `entry_branch`, `StartExecute*` or `RequestRefOverrides` in
   `src/executor.rs` change, or a new entry path or phase is added (rerun
   `RequestEntry.tla`);
+- `InstrumentationStoragePhase`, `InstrumentationStorageEvent`,
+  `InstrumentationStorageAction`, `storage_transition`,
+  `normalize_instrumentations`, `resolve_instrumentations`,
+  `split_for_request_start`, `take_owned_instrumentations`, or any entry point's
+  `PhaseMasks` setup in `src/executor.rs`, `src/instrumentation.rs`,
+  `src/subscription.rs`, or `src/incremental/mod.rs` changes (rerun
+  `RequestInstrumentations.tla`,
+  `executor::tests::storage_transition_agrees_with_spec_on_every_pair`, and
+  `tests/implicit_states.rs::request_instrumentations`);
+- `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
+  `parse_validation_transition`, `ParseValidationState`, `NextParse::run`,
+  `run_parse_chain`, `needs_cached_validate`, or `parse_request` /
+  `prepare_operation_parts` in `src/instrumentation.rs` or `src/executor.rs`
+  change (rerun `ParseValidation.tla`, `PersistedApq.tla`,
+  `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`,
+  and `tests/implicit_states.rs::parse_validation`);
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's
   instrumentation order changes (rerun `PersistedApq.tla`);
@@ -627,6 +906,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`,
   `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
   and `tests/local_context_stream.rs`).
+- `StreamBatchHandoffPhase`, `StreamBatchHandoffEvent`,
+  `StreamBatchHandoffAction`, `stream_batch_handoff_transition`,
+  `StreamBatchHandoff`, or `run_stream_batch_instrumented` in
+  `src/incremental/exec.rs` (or `run_execute_chain` / `NextExecute::run` in
+  `src/instrumentation.rs`) change (rerun `StreamBatchHandoff.tla`,
+  `StreamLocal.tla`,
+  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`,
+  `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
+  and `tests/incremental_states.rs`).
 - `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
   `RoutedEventLocal`, `Subscription::execute_event_direct`,
   `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
@@ -635,6 +923,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `SubscriptionEventLocal.tla`,
   `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`, and
   `tests/local_context_subscription.rs`).
+- `FieldEntry`, `FieldEntryKind`, `ResolverEntryEvent`,
+  `resolver_entry_transition`, `ResolvedLookup`, `resolve_stream_lookup`, or
+  `ResolverRegistry::insert_field_entry` in `src/resolver.rs`,
+  `TypeResolvers::resolve_for_stream` in `src/executor.rs`, `@stream` resolver
+  lookup in `src/incremental/exec.rs`, or `apply_wirings` in
+  `crates/artemis-server/src/builder.rs` change (rerun `ResolverRegistry.tla`,
+  `resolver::resolver_registry_state_tests`,
+  `tests/implicit_states.rs::resolver_registry`, and
+  `crates/artemis-server/tests/implicit_states.rs`).
 
 ## What they do not cover
 
@@ -663,8 +960,11 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `Publisher.tla` abstracts execution: a unit finishes, fails (null
   bubbling to its fragments' roots) or is cancelled, without modelling the
   fields inside it; each stream item is one batch (`MaxBatches = 2`, also
-  checked with 3); the six query shapes are chosen to exercise nested,
-  shared, streamed and orphaned records, not every document. Dataloader
+  checked with 3); the seven query shapes are chosen to exercise single-payload
+  `InitialComplete`, nested, shared, streamed and orphaned records, not every
+  document. Panics in resolvers or `on_request_end` are modelled in
+  `HookClose.tla` and `asis/PublisherHooksAsIs.tla` (and covered by
+  `tests/incremental_states.rs` and `tests/hook_states.rs`). Dataloader
   waves are `IncrementalDispatch.tla`'s, which models one deferred unit
   and one stream (one load each).
 - `HookClose.tla` closes one guard with three hooks; nesting (request
@@ -673,6 +973,17 @@ Any other name in the list is a bug in the code or in the model; drop the
   thread already unwinds as an abort, as Rust does.
 - `RequestEntry.tla` abstracts the six phases to three and two hooks; the
   pinning test covers all 64 real phase sets.
+- `RequestInstrumentations.tla` bounds the hook set to three hooks (`"S"`, `"O"`,
+  `"X"`), three abstracted phases (`"R"`, `"V"`, `"E"`), and `Continue` / `Skip`
+  outcomes on `"O"`; `> 64`-hook bitmask fallback (`slot_has_phase`) and
+  `RequestAction::Respond` hook closing are covered by `HookClose.tla`,
+  `tests/wrapping_hooks.rs`, and `tests/implicit_states.rs`.
+- `ParseValidation.tla` models three parse-hook slots (`0..2`) plus the default
+  parser and two distinct `Arc<ast::Document>` identities (`"docA"`, `"docB"`),
+  and abstracts `Arc::as_ptr` / `Weak::as_ptr` identity equality (ABA
+  prevention and `Arc::make_mut` re-allocation are covered by
+  `instrumentation::tests::parse_validation_state_detects_drop_realloc_and_make_mut`
+  and `tests/implicit_states.rs::parse_validation::outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer`).
 - `PersistedApq.tla` models one document, one validator and three hook
   positions, not trusted-document manifests (covered by
   `tests/persisted_states.rs`) or concurrent registrations (each is one
@@ -694,6 +1005,16 @@ Any other name in the list is a bug in the code or in the model; drop the
   abstract `Interface` items, `@defer` inside `@stream`, `@stream` inside
   `@defer`, and exact payload equivalence across `execute`, fast paths, and
   `force_general` are covered by `tests/local_context_stream.rs`.
+- `StreamBatchHandoff.tla` models one instrumented stream batch execution
+  across `run_execute_chain` for all four `StreamSourceKind`s (`Empty`, `Sync`,
+  `SyncScoped`, `Async`) and abstracts `run_stream_batch_body`'s internal
+  suspension points (async `ItemStream` and async child resolvers) into a
+  single suspendable `BodyPending` step and `done.records` into a boolean
+  presence flag; it assumes `NextExecute::run` invokes the base closure at most
+  once (enforced by Rust ownership via `NextExecute::run(self, ...)` and
+  `FnExecuteBase(Option<F>)`), while multi-batch publisher handling and
+  execute-hook close pairing are covered by `Publisher.tla`, `HookClose.tla`,
+  and `tests/incremental_states.rs`.
 - `SubscriptionEventLocal.tla` bounds the type universe to 2 concrete
   `TypeId`s (`"A"`, `"B"`), 2 list items at 1 level of list nesting, one
   wrapper layer, and `MaxEvents = 2` sequential events (also checked at
@@ -707,3 +1028,9 @@ Any other name in the list is a bug in the code or in the model; drop the
   under `validate(false)` with several root fields every sibling also sees
   it, as `ScopedOnly` events already did before routing was made explicit.
   Spec-valid subscriptions select exactly one root field.
+- `ResolverRegistry.tla` models a single `(TypeName, FieldName)` coordinate
+  (coordinates in `OrderedMap` are independent), two schema resolver ids per
+  kind, `MaxSchemaSteps = 2`, and `MaxReqSteps = 2` (also checked at bound 3,
+  559 states). It abstracts directive wiring to a single wrap step;
+  multi-directive wrap order is covered by
+  `crates/artemis-server/tests/scalars_directives.rs`.

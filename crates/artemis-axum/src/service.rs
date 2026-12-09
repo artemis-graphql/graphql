@@ -6,8 +6,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use artemis_server::{Request, Server, persisted_query_not_supported_response};
+use artemis_core::{TimeoutBudget, TimeoutFuture, Timer, resolve_timeout};
+use artemis_server::{
+    Request, Server, persisted_query_not_supported_response, request_timeout_response,
+};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http::header::CONTENT_LENGTH;
@@ -178,6 +182,7 @@ pub(crate) enum ContextHook {
 struct GraphQLConfig {
     server: Server,
     body_limit: usize,
+    timeout: Option<Duration>,
     context: Option<ContextHook>,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
@@ -186,7 +191,6 @@ struct GraphQLConfig {
     sse: bool,
     #[cfg(feature = "sse")]
     sse_keep_alive: Option<std::time::Duration>,
-    #[cfg(feature = "sse")]
     shutdown: Option<crate::Shutdown>,
 }
 
@@ -202,14 +206,15 @@ impl fmt::Debug for GraphQL {
         let mut s = f.debug_struct("GraphQL");
         s.field("server", &c.server)
             .field("body_limit", &c.body_limit)
+            .field("timeout", &c.timeout)
             .field("context", &c.context.is_some())
-            .field("multipart", &c.multipart);
+            .field("multipart", &c.multipart)
+            .field("shutdown", &c.shutdown.is_some());
         #[cfg(feature = "graphiql")]
         s.field("graphiql", &c.graphiql);
         #[cfg(feature = "sse")]
         s.field("sse", &c.sse)
-            .field("sse_keep_alive", &c.sse_keep_alive)
-            .field("shutdown", &c.shutdown.is_some());
+            .field("sse_keep_alive", &c.sse_keep_alive);
         s.finish()
     }
 }
@@ -222,6 +227,7 @@ impl GraphQL {
             config: Arc::new(GraphQLConfig {
                 server,
                 body_limit: DEFAULT_BODY_LIMIT,
+                timeout: None,
                 context: None,
                 #[cfg(feature = "graphiql")]
                 graphiql: true,
@@ -230,7 +236,6 @@ impl GraphQL {
                 sse: true,
                 #[cfg(feature = "sse")]
                 sse_keep_alive: Some(DEFAULT_SSE_KEEP_ALIVE),
-                #[cfg(feature = "sse")]
                 shutdown: None,
             }),
         }
@@ -251,6 +256,22 @@ impl GraphQL {
     #[must_use]
     pub fn body_limit(self, limit: usize) -> Self {
         self.with(|c| c.body_limit = limit)
+    }
+
+    /// Set a per-endpoint HTTP request timeout (default `None`: inherits
+    /// [`Server::timeout`]).
+    ///
+    /// When a timeout is active (either configured here or on [`Server`]), the
+    /// deadline starts as soon as the HTTP request arrives and is shared across
+    /// reading the POST body (`408 Request Timeout` on expiry), running an
+    /// async context hook (`504 Gateway Timeout`), and executing the operation
+    /// (`504 Gateway Timeout` for single responses; terminal timeout payload
+    /// for in-flight `multipart/mixed` streams).
+    ///
+    /// Pass `None` to fall back to [`Server::timeout`].
+    #[must_use]
+    pub fn timeout(self, timeout: Option<Duration>) -> Self {
+        self.with(|c| c.timeout = timeout)
     }
 
     /// Set a context hook, synchronous or asynchronous. It receives the
@@ -353,12 +374,11 @@ impl GraphQL {
         self.with(|c| c.sse_keep_alive = interval.filter(|d| !d.is_zero()))
     }
 
-    /// End every event stream with a `complete` event, and every
-    /// `multipart/mixed` response with its close delimiter, when `shutdown`
-    /// is triggered (one opened afterwards ends at once), so that
+    /// End every event stream (feature `sse`) with a `complete` event, and
+    /// every `multipart/mixed` response with its close delimiter, when
+    /// `shutdown` is triggered (one opened afterwards ends at once), so that
     /// `axum::serve`'s graceful shutdown, which waits for in-flight
     /// responses, finishes; see [`crate::Shutdown`].
-    #[cfg(feature = "sse")]
     #[must_use]
     pub fn shutdown(self, shutdown: crate::Shutdown) -> Self {
         self.with(|c| c.shutdown = Some(shutdown))
@@ -422,6 +442,18 @@ impl GraphQL {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
+        let effective_timeout = self.config.timeout.or_else(|| self.config.server.timeout());
+        let budget = effective_timeout.and_then(|t| resolve_timeout(None, Some(t)));
+        let timer = if budget.is_some() {
+            self.config
+                .server
+                .timer()
+                .cloned()
+                .or_else(crate::timer::transport_timer)
+        } else {
+            None
+        };
+
         let method = MethodKind::of(&parts.method);
         let negotiation = negotiate(
             &parts.headers,
@@ -444,7 +476,10 @@ impl GraphQL {
                 if let Err(rejection) = checked {
                     (stage, Err(rejection))
                 } else {
-                    let decoded = match self.read_body(&parts, body).await {
+                    let read_result = self
+                        .read_body_timed(&parts, body, budget, timer.clone())
+                        .await;
+                    let decoded = match read_result {
                         Ok(body) => params::from_json_body(&body),
                         Err(rejection) => Err(rejection),
                     };
@@ -469,17 +504,18 @@ impl GraphQL {
         // resolves after the check above could see it (a persisted
         // operation registered since, a custom resolver).
         method.restrict(&mut request);
+        if let Some(b) = budget {
+            request.deadline = Some(b.deadline);
+            if self.config.timeout.is_some() {
+                request.timeout = self.config.timeout;
+            }
+        }
         // Drop `parts` before execution so the incoming `HeaderMap` / `Uri`
         // do not stay live across `execute_stage().await` (nor bloat the
         // future's state machine across execution).
-        let hooked = match &self.config.context {
-            None => {
-                drop(parts);
-                Ok(request)
-            }
-            Some(ContextHook::Sync(hook)) => hook(parts, request),
-            Some(ContextHook::Async(hook)) => hook(parts, request).await,
-        };
+        let hooked = self
+            .run_context_hook(parts, request, budget, effective_timeout, timer)
+            .await;
         let stage = stage.on(Event::Context(hooked.is_ok()));
         match hooked {
             Ok(r) => request = r,
@@ -490,7 +526,71 @@ impl GraphQL {
         self.execute_stage(stage, request).await
     }
 
-    async fn execute_stage(&self, stage: Stage, request: Request) -> Response {
+    async fn read_body_timed<B>(
+        &self,
+        parts: &Parts,
+        body: B,
+        budget: Option<TimeoutBudget>,
+        timer: Option<Arc<dyn Timer>>,
+    ) -> Result<Bytes, GraphQLRejection>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: Into<BoxError>,
+    {
+        if let Some(b) = budget {
+            if b.is_expired() {
+                return Err(GraphQLRejection::request_timeout());
+            }
+            match TimeoutFuture::new(self.read_body(parts, body), b, timer).await {
+                Ok(res) => res,
+                Err(_) => Err(GraphQLRejection::request_timeout()),
+            }
+        } else {
+            self.read_body(parts, body).await
+        }
+    }
+
+    async fn run_context_hook(
+        &self,
+        parts: Parts,
+        request: Request,
+        budget: Option<TimeoutBudget>,
+        effective_timeout: Option<Duration>,
+        timer: Option<Arc<dyn Timer>>,
+    ) -> Result<Request, Response> {
+        match &self.config.context {
+            None => {
+                drop(parts);
+                Ok(request)
+            }
+            Some(ContextHook::Sync(hook)) => hook(parts, request),
+            Some(ContextHook::Async(hook)) => {
+                if let Some(b) = budget {
+                    let rem = resolve_timeout(Some(b.deadline), effective_timeout).unwrap_or(b);
+                    if rem.is_expired() {
+                        Err(timeout_http_response())
+                    } else {
+                        match TimeoutFuture::new(hook(parts, request), rem, timer).await {
+                            Ok(res) => res,
+                            Err(_) => Err(timeout_http_response()),
+                        }
+                    }
+                } else {
+                    hook(parts, request).await
+                }
+            }
+        }
+    }
+
+    async fn execute_stage(&self, stage: Stage, mut request: Request) -> Response {
+        if request.timer.is_none()
+            && self.config.server.timer().is_none()
+            && (request.timeout.is_some()
+                || request.deadline.is_some()
+                || self.config.server.timeout().is_some())
+        {
+            request.timer = crate::timer::transport_timer();
+        }
         // A persisted request (no `query`; `extensions.persistedQuery` or
         // `documentId`) to a server that resolves none is answered with
         // `PersistedQueryNotSupported` so Apollo Client / Apollo Router can
@@ -539,11 +639,9 @@ impl GraphQL {
                 };
                 match result {
                     Ok(stream) => match stage.on(Event::Streamed) {
-                        Stage::Done(Reply::Multipart) => crate::multipart::response(
-                            stream,
-                            #[cfg(feature = "sse")]
-                            self.config.shutdown.as_ref(),
-                        ),
+                        Stage::Done(Reply::Multipart) => {
+                            crate::multipart::response(stream, self.config.shutdown.as_ref())
+                        }
                         stage => unreachable!("after executing: {stage:?}"),
                     },
                     // A request error has no payloads: one GraphQL response.
@@ -627,6 +725,18 @@ impl GraphQL {
         }
         Ok(joined.map_or(first, Bytes::from))
     }
+}
+
+/// A `504 Gateway Timeout` GraphQL error response for an aborted async context
+/// hook.
+fn timeout_http_response() -> Response {
+    crate::response::reply_response(
+        Reply::Executed {
+            format: crate::format::ResponseFormat::GraphQLResponseJson,
+            outcome: Outcome::Timeout,
+        },
+        &request_timeout_response(),
+    )
 }
 
 /// The response for the stage an executed (or refused) request finished

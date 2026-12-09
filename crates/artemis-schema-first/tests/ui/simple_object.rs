@@ -18,16 +18,17 @@ struct Generic<T> {
     x: T,
 }
 
-// Field attribute conflicts & duplicate names.
+// Field attribute conflicts, removed synonyms, & duplicate names.
 #[derive(SimpleObject)]
-struct InternalWithName {
-    #[graphql(internal, name = "x")]
+struct SkipWithName {
+    #[graphql(skip, name = "x")]
     code: String,
 }
 
 #[derive(SimpleObject)]
-struct InternalWithSkip {
-    #[graphql(internal, skip)]
+#[graphql(rename_fields = "snake_case")]
+struct RemovedSynonyms {
+    #[graphql(internal)]
     code: String,
 }
 

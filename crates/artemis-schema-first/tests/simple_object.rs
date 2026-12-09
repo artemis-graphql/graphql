@@ -3,9 +3,8 @@
 //! - returning structs directly, inside `Option`, `Vec`, `Result`, streams
 //!   (`@stream` and subscriptions), `WithLocal<T>`, and `BatchLoader` /
 //!   `entity_loader`;
-//! - `#[graphql(internal)]` and `#[graphql(skip)]` fields (including types
-//!   that are neither `IntoValue` nor `Clone`) never reaching GraphQL
-//!   responses;
+//! - `#[graphql(skip)]` fields (including types that are neither `IntoValue`
+//!   nor `Clone`) never reaching GraphQL responses;
 //! - typed parent accessors (`#[parent] p: &T`, `Arc<T>`, owned `T` in sync
 //!   and async resolvers; `ctx.parent::<T>()` and `ctx.parent_arc::<T>()`
 //!   in closures), alongside `#[parent("field")]`, `ctx.parent_field`, and
@@ -169,7 +168,7 @@ struct InternalToken {
 #[derive(SimpleObject)]
 struct NonCloneItem {
     id: String,
-    #[graphql(internal)]
+    #[graphql(skip)]
     token: InternalToken,
     #[graphql(skip)]
     skipped_flag: bool,
@@ -184,7 +183,7 @@ struct OuterNonClone {
 #[derive(SimpleObject, Clone)]
 struct Tag {
     label: String,
-    #[graphql(internal)]
+    #[graphql(skip)]
     weight: i32,
 }
 
@@ -195,7 +194,7 @@ struct Product {
     status: Status,
     updated_at: Timestamp,
     primary_tag: Tag,
-    #[graphql(internal)]
+    #[graphql(skip)]
     warehouse_code: String,
     #[graphql(skip)]
     internal_rank: u32,
@@ -218,13 +217,13 @@ struct InternalRenamed {
 #[derive(SimpleObject, Clone)]
 struct Overridden {
     name: String,
-    #[graphql(internal)]
+    #[graphql(skip)]
     prefix: String,
 }
 
 #[derive(SimpleObject, Clone)]
 struct WrongParentHost {
-    #[graphql(internal)]
+    #[graphql(skip)]
     _marker: u8,
 }
 

@@ -52,6 +52,107 @@ pub(crate) fn mutation_over_get() -> GraphQLRejection {
     )
 }
 
+/// The `artemis_server::Response` representation of [`mutation_over_get`],
+/// carrying [`artemis_core::OPERATION_NOT_ALLOWED_CODE`] so
+/// [`GraphQLResponse`] classifies decode-time and execution-time refusals
+/// identically from `(&response, format)` alone.
+pub(crate) fn mutation_over_get_response() -> artemis_server::Response {
+    artemis_server::Response::from_errors(vec![
+        artemis_core::GraphQLError::new(mutation_over_get().message()).with_extension(
+            "code",
+            artemis_core::Value::from(artemis_core::OPERATION_NOT_ALLOWED_CODE),
+        ),
+    ])
+}
+
+/// Where an extracted [`GraphQLRequest`] sits in the HTTP request lifecycle
+/// (`src/lifecycle.rs`, `spec/HttpRequest.tla`, `spec/ExtractorResponse.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractStage {
+    /// A POST request, decoded (`Stage::Decoded`); mutations are allowed.
+    Post,
+    /// A GET or HEAD request whose inline `query` was checked at decode time
+    /// (`Stage::Decoded`); mutations remain forbidden (`MethodKind::Safe`).
+    SafeDecoded,
+    /// A GET or HEAD request naming a persisted operation whose decode-time
+    /// mutation check still needs the server (`Stage::DecodingQuery`);
+    /// mutations remain forbidden (`MethodKind::Safe`).
+    SafePendingCheck,
+}
+
+impl ExtractStage {
+    /// Map the decoded `(method, pending)` outcome of `from_request` into the
+    /// explicit stage; `None` for combinations that cannot happen.
+    pub(crate) const fn from_decoded(method: MethodKind, pending: bool) -> Option<Self> {
+        match (method, pending) {
+            (MethodKind::Post, false) => Some(Self::Post),
+            (MethodKind::Safe, false) => Some(Self::SafeDecoded),
+            (MethodKind::Safe, true) => Some(Self::SafePendingCheck),
+            _ => None,
+        }
+    }
+
+    /// The HTTP method class this request arrived with.
+    pub(crate) const fn method(self) -> MethodKind {
+        match self {
+            Self::Post => MethodKind::Post,
+            Self::SafeDecoded | Self::SafePendingCheck => MethodKind::Safe,
+        }
+    }
+
+    /// Advance the lifecycle for [`GraphQLRequest::execute`]: returns the next
+    /// [`Stage`] (`Executing` or `Done(Rejected(MutationOverGet))`) and whether
+    /// `MethodKind::Safe.restrict` must be re-applied before calling
+    /// `Server::execute`. `None` for invalid `(stage, selects_mutation)` pairs.
+    pub(crate) const fn execute_step(
+        self,
+        format: ResponseFormat,
+        selects_mutation: Option<bool>,
+    ) -> Option<(Stage, bool)> {
+        let delivery = Delivery::Single(format);
+        match (self, selects_mutation) {
+            (Self::Post, None) => {
+                let Some(next) =
+                    crate::lifecycle::transition(Stage::Decoded(delivery), Event::Context(true))
+                else {
+                    return None;
+                };
+                Some((next, false))
+            }
+            (Self::SafeDecoded, None) => {
+                let Some(next) =
+                    crate::lifecycle::transition(Stage::Decoded(delivery), Event::Context(true))
+                else {
+                    return None;
+                };
+                Some((next, true))
+            }
+            (Self::SafePendingCheck, Some(true)) => {
+                let Some(next) = crate::lifecycle::transition(
+                    Stage::DecodingQuery(delivery),
+                    Event::QueryDecoded(Selection::Mutation),
+                ) else {
+                    return None;
+                };
+                Some((next, true))
+            }
+            (Self::SafePendingCheck, Some(false)) => {
+                let Some(decoded) = crate::lifecycle::transition(
+                    Stage::DecodingQuery(delivery),
+                    Event::QueryDecoded(Selection::Query),
+                ) else {
+                    return None;
+                };
+                let Some(next) = crate::lifecycle::transition(decoded, Event::Context(true)) else {
+                    return None;
+                };
+                Some((next, true))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Decode a GET (or HEAD) request's parameters, rejecting mutations
 /// (`405`): inline `query` text always, a persisted operation when
 /// `server` is given (else the check is [`GetParams::Pending`]).
@@ -161,10 +262,7 @@ pub(crate) fn finish_decoding(
 pub struct GraphQLRequest {
     request: Request,
     format: ResponseFormat,
-    /// A GET (or HEAD) naming a persisted operation: its mutation check
-    /// needs the server, and runs in [`GraphQLRequest::execute`] (the
-    /// lifecycle's `DecodingQuery` stage, finished there).
-    get_check_pending: bool,
+    stage: ExtractStage,
 }
 
 impl GraphQLRequest {
@@ -203,7 +301,10 @@ impl GraphQLRequest {
     /// refusal as [`GraphQLRequest::execute`] does (`405`, `Allow: POST`).
     /// Keep the restriction: widening `allowed_operations` lets a GET run a
     /// mutation.
-    pub fn into_parts(self) -> (Request, ResponseFormat) {
+    pub fn into_parts(mut self) -> (Request, ResponseFormat) {
+        // Re-apply the GET/HEAD restriction in case the caller replaced or
+        // widened `request` via `request_mut()`.
+        self.stage.method().restrict(&mut self.request);
         (self.request, self.format)
     }
 
@@ -218,33 +319,57 @@ impl GraphQLRequest {
     /// refused by the server and answered the same way. A persisted request
     /// to a server that handles none is answered with
     /// `PERSISTED_QUERY_NOT_SUPPORTED`.
-    pub async fn execute(self, server: &Server) -> GraphQLResponse {
-        if self.get_check_pending {
-            let request = &self.request;
-            let selects = params::selects_mutation_for(
-                &request.query,
-                request.document_id.as_deref(),
-                request.operation_name.as_deref(),
-                &request.extensions,
-                Some(server),
-            );
-            let selection = if selects == Some(true) {
-                Selection::Mutation
-            } else {
-                Selection::Query
-            };
-            let stage = Stage::DecodingQuery(Delivery::Single(self.format))
-                .on(Event::QueryDecoded(selection));
-            if let Stage::Done(Reply::Rejected(_)) = stage {
-                return GraphQLResponse::refused(&mutation_over_get(), self.format);
+    pub async fn execute(mut self, server: &Server) -> GraphQLResponse {
+        let selects_mutation = match self.stage {
+            ExtractStage::SafePendingCheck => {
+                let request = &self.request;
+                Some(
+                    params::selects_mutation_for(
+                        &request.query,
+                        request.document_id.as_deref(),
+                        request.operation_name.as_deref(),
+                        &request.extensions,
+                        Some(server),
+                    ) == Some(true),
+                )
             }
-        }
-        let response = if params::unsupported_persisted(&self.request, server) {
-            persisted_query_not_supported_response()
-        } else {
-            server.execute(self.request).await
+            ExtractStage::Post | ExtractStage::SafeDecoded => None,
         };
-        GraphQLResponse::new(response, self.format)
+        let Some((stage, restrict_safe)) = self.stage.execute_step(self.format, selects_mutation)
+        else {
+            unreachable!(
+                "no execute transition from {:?} with {selects_mutation:?}",
+                self.stage
+            )
+        };
+        if restrict_safe {
+            // Re-apply in case the handler replaced or widened `request` via
+            // `request_mut()`, matching `GraphQL::respond` after the context
+            // hook.
+            self.stage.method().restrict(&mut self.request);
+        }
+        match stage {
+            Stage::Done(Reply::Rejected(Failure::MutationOverGet)) => {
+                GraphQLResponse::new(mutation_over_get_response(), self.format)
+            }
+            Stage::Executing(Delivery::Single(format)) => {
+                if self.request.timer.is_none()
+                    && server.timer().is_none()
+                    && (self.request.timeout.is_some()
+                        || self.request.deadline.is_some()
+                        || server.timeout().is_some())
+                {
+                    self.request.timer = crate::timer::transport_timer();
+                }
+                let response = if params::unsupported_persisted(&self.request, server) {
+                    persisted_query_not_supported_response()
+                } else {
+                    server.execute(self.request).await
+                };
+                GraphQLResponse::new(response, format)
+            }
+            other => unreachable!("unexpected stage in GraphQLRequest::execute: {other:?}"),
+        }
     }
 }
 
@@ -296,7 +421,7 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
             Stage::Done(reply) => return Err(early_rejection(reply, req.method())),
             stage => unreachable!("after negotiation: {stage:?}"),
         };
-        let (delivery, params, get_check_pending) = match (stage, decoded) {
+        let (delivery, params, pending) = match (stage, decoded) {
             // The GET's mutation check finishes in `execute`.
             (Stage::DecodingQuery(delivery), Ok(GetParams::Pending(params))) => {
                 (delivery, params, true)
@@ -306,16 +431,89 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
                 (delivery, params, false)
             }
         };
+        let Some(extract_stage) = ExtractStage::from_decoded(method, pending) else {
+            unreachable!("invalid extract stage for ({method:?}, pending={pending})")
+        };
         let Delivery::Single(format) = delivery else {
             unreachable!("event streams are not negotiated here")
         };
         let mut request = params.into_request();
         // A GET (or HEAD) may not run a mutation, whoever executes it.
-        method.restrict(&mut request);
+        extract_stage.method().restrict(&mut request);
         Ok(Self {
             request,
             format,
-            get_check_pending,
+            stage: extract_stage,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every `(MethodKind, pending)` pair of `ExtractStage::from_decoded`
+    /// to `spec/ExtractorResponse.tla`.
+    #[test]
+    fn extract_stage_from_decoded_is_pinned() {
+        for method in [MethodKind::Safe, MethodKind::Post, MethodKind::Other] {
+            for pending in [false, true] {
+                let expected = match (method, pending) {
+                    (MethodKind::Post, false) => Some(ExtractStage::Post),
+                    (MethodKind::Safe, false) => Some(ExtractStage::SafeDecoded),
+                    (MethodKind::Safe, true) => Some(ExtractStage::SafePendingCheck),
+                    _ => None,
+                };
+                assert_eq!(
+                    ExtractStage::from_decoded(method, pending),
+                    expected,
+                    "({method:?}, {pending})"
+                );
+            }
+        }
+    }
+
+    /// Pins every `(ExtractStage, selects_mutation)` pair of
+    /// `ExtractStage::execute_step` to `spec/ExtractorResponse.tla`.
+    #[test]
+    fn extract_stage_execute_step_is_pinned() {
+        let stages = [
+            ExtractStage::Post,
+            ExtractStage::SafeDecoded,
+            ExtractStage::SafePendingCheck,
+        ];
+        for format in [ResponseFormat::Json, ResponseFormat::GraphQLResponseJson] {
+            for stage in stages {
+                assert_eq!(
+                    stage.method(),
+                    match stage {
+                        ExtractStage::Post => MethodKind::Post,
+                        ExtractStage::SafeDecoded | ExtractStage::SafePendingCheck => {
+                            MethodKind::Safe
+                        }
+                    }
+                );
+                for selects in [None, Some(false), Some(true)] {
+                    let expected = match (stage, selects) {
+                        (ExtractStage::Post, None) => {
+                            Some((Stage::Executing(Delivery::Single(format)), false))
+                        }
+                        (ExtractStage::SafeDecoded, None)
+                        | (ExtractStage::SafePendingCheck, Some(false)) => {
+                            Some((Stage::Executing(Delivery::Single(format)), true))
+                        }
+                        (ExtractStage::SafePendingCheck, Some(true)) => {
+                            Some((Stage::Done(Reply::Rejected(Failure::MutationOverGet)), true))
+                        }
+                        _ => None,
+                    };
+                    assert_eq!(
+                        stage.execute_step(format, selects),
+                        expected,
+                        "({stage:?}, {format:?}, {selects:?})"
+                    );
+                }
+            }
+        }
     }
 }

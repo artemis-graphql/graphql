@@ -35,13 +35,19 @@ where
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
         let ctx = EntityCtx::new(ctx, &self.shared);
-        let out = representations
-            .into_iter()
-            .map(|r| match (self.f)(ctx, r) {
+        let mut out = Vec::with_capacity(representations.len());
+        for r in representations {
+            if ctx.is_cancelled() {
+                return Box::pin(std::future::ready(Err(FieldError::new(
+                    artemis_core::REQUEST_TIMEOUT_MESSAGE,
+                )
+                .with_extension("code", Value::from(artemis_core::REQUEST_TIMEOUT_CODE)))));
+            }
+            out.push(match (self.f)(ctx, r) {
                 Ok(v) => Ok(v.into_resolve_output()),
                 Err(e) => Err(self.shared.policy.map(e)),
-            })
-            .collect();
+            });
+        }
         Box::pin(std::future::ready(Ok(out)))
     }
 }

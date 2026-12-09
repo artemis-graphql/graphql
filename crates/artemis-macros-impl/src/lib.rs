@@ -35,6 +35,7 @@ mod emit;
 mod forms;
 mod func;
 mod item;
+mod meta;
 pub mod names;
 pub mod sdl;
 mod types;
@@ -78,7 +79,7 @@ pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
     item::entity_key(attr, item)
 }
 
-/// `#[derive(SimpleObject)]` (schema-first).
+/// `#[derive(SimpleObject)]`.
 pub fn derive_simple_object(item: TokenStream) -> TokenStream {
     derive::simple_object(item)
 }

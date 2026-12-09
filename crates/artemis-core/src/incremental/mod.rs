@@ -111,9 +111,14 @@ use crate::instrumentation::{
 };
 use crate::map::OrderedMap;
 use crate::subscription::{ResponseStream, SubscribeResult};
+use crate::timeout::{
+    CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
+    resolve_timeout,
+};
 use crate::types::Schema;
 use crate::value::Value;
 use exec::OpCtx;
+pub(crate) use publisher::StreamTimeout;
 use publisher::{Emitter, IncrementalStream, publish};
 
 /// The request error [`execute_incremental`] returns for a subscription.
@@ -143,12 +148,76 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS: &str = "The operation is a subscrip
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn execute_incremental<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+) -> SubscribeResult<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        if budget.is_expired() {
+            return Err(request_timeout_response());
+        }
+        let timer = request.timer.take();
+        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
+        request.data.insert(cancellation);
+        let setup_budget = budget;
+        let setup_timer = timer.clone();
+        // Keep `cancel_guard` inside the setup future when incremental
+        // streaming starts so ownership transfers cleanly to
+        // `IncrementalStream` without disarming or firing it prematurely.
+        let mut cancel_slot = Some(cancel_guard);
+        let setup =
+            execute_incremental_inner(schema, request, Some((budget, timer)), &mut cancel_slot);
+        let result = TimeoutFuture::new(setup, setup_budget, setup_timer).await;
+        return match result {
+            Ok(Ok(stream)) => {
+                // If non-incremental fallback completed normally, disarm the
+                // guard; if incremental, `IncrementalStream` already took it.
+                if let Some(mut guard) = cancel_slot {
+                    if guard.is_cancelled() {
+                        guard.cancel();
+                    } else {
+                        guard.disarm();
+                    }
+                }
+                Ok(stream)
+            }
+            Ok(Err(resp)) => {
+                if let Some(mut guard) = cancel_slot {
+                    if guard.is_cancelled() {
+                        guard.cancel();
+                    } else {
+                        guard.disarm();
+                    }
+                }
+                Err(resp)
+            }
+            Err(_) => {
+                if let Some(mut guard) = cancel_slot {
+                    guard.cancel();
+                }
+                Err(request_timeout_response())
+            }
+        };
+    }
+    let mut no_cancel = None;
+    execute_incremental_inner(schema, request, None, &mut no_cancel).await
+}
+
+#[allow(clippy::result_large_err, clippy::too_many_lines)]
+async fn execute_incremental_inner<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+    stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
+    cancel_slot: &mut Option<CancelGuard>,
+) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
     let masks = if request.has_instrumentations() {
-        PhaseMasks::from_slice(request.effective_instrumentations())
+        PhaseMasks::from_slice(request.normalize_instrumentations())
     } else {
         PhaseMasks::EMPTY
     };
@@ -157,7 +226,14 @@ where
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return Box::pin(execute_incremental_instrumented(schema, request, masks)).await;
+        return Box::pin(execute_incremental_instrumented(
+            schema,
+            request,
+            masks,
+            stream_timeout,
+            cancel_slot,
+        ))
+        .await;
     }
 
     let (document, validated_by) = if masks.active.contains(InstrumentationPhases::PARSE) {
@@ -186,6 +262,15 @@ where
     if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
         let index = prepared.index;
         let variables = prepared.variables;
+        let timeout = stream_timeout.and_then(|(budget, timer)| {
+            cancel_slot.take().map(|cancel| StreamTimeout {
+                budget,
+                timer,
+                sleep: None,
+                cancel,
+                emitted_any: false,
+            })
+        });
         return Ok(response_stream(
             schema,
             request,
@@ -196,6 +281,7 @@ where
             RequestStates::EMPTY,
             PhaseMasks::EMPTY,
             0,
+            timeout,
         ));
     }
     let root_type = schema
@@ -233,6 +319,8 @@ async fn execute_incremental_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
     masks: PhaseMasks,
+    stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
+    cancel_slot: &mut Option<CancelGuard>,
 ) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -367,10 +455,18 @@ where
                         }
                     }
                     Ok((_, Some(mut response))) => {
-                        if let Some(h) = request_hooks {
-                            h.finish(Some(&mut response));
+                        if let Some(cancel) = request.data.get::<Cancellation>()
+                            && cancel.is_cancelled()
+                        {
+                            cancel.trigger();
+                            drop(request_hooks);
+                            Branch::Error(request_timeout_response())
+                        } else {
+                            if let Some(h) = request_hooks {
+                                h.finish(Some(&mut response));
+                            }
+                            Branch::Single(response)
                         }
-                        Branch::Single(response)
                     }
                     Ok((None, None)) => unreachable!(),
                 }
@@ -384,17 +480,29 @@ where
             index,
             variables,
             analysis,
-        } => Ok(response_stream(
-            schema,
-            request,
-            document,
-            index,
-            variables,
-            analysis,
-            states,
-            effective_masks,
-            if has_active_request { started } else { 0 },
-        )),
+        } => {
+            let timeout = stream_timeout.and_then(|(budget, timer)| {
+                cancel_slot.take().map(|cancel| StreamTimeout {
+                    budget,
+                    timer,
+                    sleep: None,
+                    cancel,
+                    emitted_any: false,
+                })
+            });
+            Ok(response_stream(
+                schema,
+                request,
+                document,
+                index,
+                variables,
+                analysis,
+                states,
+                effective_masks,
+                if has_active_request { started } else { 0 },
+                timeout,
+            ))
+        }
         Branch::Single(response) => {
             if response.data.is_some() {
                 Ok(ResponseStream::once(response))
@@ -440,6 +548,7 @@ pub(crate) fn response_stream<'s, S>(
     states: RequestStates,
     masks: PhaseMasks,
     started: usize,
+    timeout: Option<StreamTimeout>,
 ) -> ResponseStream<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -461,7 +570,7 @@ where
     // Construct the owned request-lifecycle guard *before* `async move` so
     // even dropping the `ResponseStream` before its first poll runs
     // `on_request_cancelled`.
-    let mut owned_hooks = OwnedRequestHooks::new(
+    let owned_hooks = OwnedRequestHooks::new(
         schema,
         data,
         extensions,
@@ -471,7 +580,7 @@ where
         started,
     );
     let publisher = Box::pin(async move {
-        {
+        let final_payload = {
             let ast::Definition::Operation(operation) = &document.definitions[index] else {
                 unreachable!("prepare_operation selected an operation definition");
             };
@@ -516,11 +625,24 @@ where
                 general: probe.is_some_and(|p| p.force_general),
                 probe,
             };
-            publish(&op, &root_value, dispatcher, &out).await;
+            publish(&op, &root_value, dispatcher, &out).await
+        };
+        if let Some(cancel) = owned_hooks.data().get::<Cancellation>()
+            && cancel.is_cancelled()
+        {
+            cancel.trigger();
+            return;
         }
+        // Close request hooks before transitioning to `Completed` and handing
+        // over the terminal payload synchronously (no `YieldOnce`): if an
+        // `on_request_end` hook panics, `IncrementalStream::drop` observes the
+        // non-terminal phase and transitions it cleanly to `Failed`; otherwise
+        // `IncrementalStream::poll_next` completes the publisher future and
+        // yields the terminal payload in the same poll.
         owned_hooks.finish(None);
+        out.finish_with(final_payload);
     });
-    ResponseStream::new(IncrementalStream::new(publisher, emitter))
+    ResponseStream::new(IncrementalStream::new(publisher, emitter, timeout))
 }
 
 /// Test support for checking the incremental fast paths against the general

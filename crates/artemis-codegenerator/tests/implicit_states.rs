@@ -224,3 +224,520 @@ fn embedded_sdl_is_the_source_text_inside_a_module() {
         "the SDL literal is not the source:\n{code}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ModelBuild (spec/ModelBuild.tla)
+// ---------------------------------------------------------------------------
+
+/// `FederationTypesAlwaysSkipped`: in a Federation v1 schema (no `@link`),
+/// `Builder::entry` checked `self.model.federated` before `note_federation`
+/// saw later `@key`/`@extends` directives. Putting `scalar _Any`,
+/// `type _Service`, or `union _Entity` before the first `@key` left them in
+/// the model and failed with an unmapped custom scalar `_Any`.
+#[test]
+fn federation_v1_builtin_types_before_key_are_skipped() {
+    let before = r#"
+        scalar _Any
+        type _Service { sdl: String }
+        union _Entity = Product
+        type Query {
+            _service: _Service!
+            _entities(representations: [_Any!]!): [_Entity]!
+            product: Product
+        }
+        type Product @key(fields: "id") {
+            id: ID!
+            name: String!
+        }
+    "#;
+    let after = r#"
+        type Product @key(fields: "id") {
+            id: ID!
+            name: String!
+        }
+        scalar _Any
+        type _Service { sdl: String }
+        union _Entity = Product
+        type Query {
+            _service: _Service!
+            _entities(representations: [_Any!]!): [_Entity]!
+            product: Product
+        }
+    "#;
+    let code_before = Generator::new()
+        .schema_str("s.graphql", before)
+        .config(Config::new().embed_sdl(false))
+        .render()
+        .expect("federation v1 built-in types before @key must be skipped");
+    let code_after = Generator::new()
+        .schema_str("s.graphql", after)
+        .config(Config::new().embed_sdl(false))
+        .render()
+        .expect("federation v1 built-in types after @key must be skipped");
+    assert!(!code_before.contains("_Any"), "{code_before}");
+    assert!(!code_before.contains("_Service"), "{code_before}");
+    assert!(!code_before.contains("_Entity"), "{code_before}");
+    assert!(
+        code_before.contains("pub trait ProductEntity"),
+        "{code_before}"
+    );
+    assert_eq!(code_before, code_after);
+}
+
+/// `ImplicitQueryPreserved` & `SchemaExtensionRootPreserved`:
+/// `extend schema { mutation: CustomMutation }` set `explicit_roots = true`,
+/// dropping the implicit `Query` root when no `schema { ... }` block existed.
+/// Meanwhile, an explicit `extend schema { mutation: CustomMutation }` must
+/// not be overwritten by a `type Mutation` in the schema.
+#[test]
+fn schema_extension_with_mutation_preserves_implicit_query_root() {
+    let sdl = r"
+        extend schema {
+            mutation: CustomMutation
+        }
+        type Query {
+            ok: Boolean!
+        }
+        type CustomMutation {
+            setOk(value: Boolean!): Boolean!
+        }
+        type Mutation {
+            unused: Int
+        }
+    ";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap();
+    assert!(
+        code.contains("pub trait QueryResolvers"),
+        "implicit Query root must get QueryResolvers:\n{code}"
+    );
+    assert!(
+        !code.contains("pub struct Query {"),
+        "bare Query root must not emit a struct:\n{code}"
+    );
+    assert!(
+        code.contains("pub trait CustomMutationResolvers"),
+        "extended mutation root must get CustomMutationResolvers:\n{code}"
+    );
+    assert!(
+        code.contains("pub struct Mutation {"),
+        "non-root `Mutation` object must stay a regular struct:\n{code}"
+    );
+    assert!(
+        !code.contains("pub trait MutationResolvers"),
+        "non-root `Mutation` object must not steal the mutation root:\n{code}"
+    );
+}
+
+/// `RootOpAgreesWithRoots`: when one object type serves more than one root
+/// operation (`schema { query: Root mutation: Root }`), `Model::root_operation`
+/// returned `Query` while `TypeDef::root_op` held `Mutation`, so `plan.rs`
+/// recorded `root_referenced[0] = true` but checked `root_referenced[1]`,
+/// omitting `pub struct Root` even though another type referenced it.
+#[test]
+fn shared_root_type_referenced_as_field_emits_struct() {
+    let sdl = r"
+        schema {
+            query: Root
+            mutation: Root
+        }
+        type Root {
+            ok: Boolean!
+            other: Other
+        }
+        type Other {
+            root: Root
+        }
+    ";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap();
+    assert!(
+        code.contains("pub struct Root {}"),
+        "referenced shared root type must emit its struct:\n{code}"
+    );
+    assert!(
+        code.contains("pub trait RootResolvers"),
+        "shared root type must emit its resolver trait:\n{code}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Plan (typed_default + union dedup)
+// ---------------------------------------------------------------------------
+
+/// `typed_default` recursed into nested `InputObject` values without checking
+/// `Config::field_types`, emitting a `String` literal for a field whose Rust
+/// type was overridden (e.g. `artemis_server::Id`).
+#[test]
+fn typed_default_respects_field_type_on_nested_input_object() {
+    let sdl = r#"
+        type Query {
+            search(outer: Outer): String
+        }
+        input Inner {
+            tag: String = "a"
+        }
+        input Outer {
+            inner: Inner = { tag: "b" }
+        }
+    "#;
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(Config::new().field_type("Inner.tag", "artemis_server::Id"))
+        .render()
+        .unwrap();
+    assert!(
+        code.contains("pub tag: Option<artemis_server::Id>,"),
+        "{code}"
+    );
+    assert!(
+        !code.contains(r#"tag: Some("b".to_owned())"#),
+        "nested input default must not emit a String literal for an overridden field:\n{code}"
+    );
+    assert!(
+        code.contains(r#"input_field_or_default(object, "Outer", "inner","#),
+        "nested input default with an overridden field must fall back to FromValue:\n{code}"
+    );
+}
+
+/// Union member deduplication only compared adjacent entries (`prev != Some`),
+/// so non-adjacent duplicate members (`union Search = A | B` + `extend union
+/// Search = A`) emitted duplicate enum variants.
+#[test]
+fn union_deduplicates_non_adjacent_duplicate_members() {
+    let sdl = r"
+        type Query {
+            item: Search
+        }
+        type A { x: Int }
+        type B { y: Int }
+        union Search = A | B
+        extend union Search = A
+    ";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap();
+    assert_eq!(
+        code.matches("A(A),").count(),
+        1,
+        "duplicate union member variant A(A) emitted:\n{code}"
+    );
+    assert_eq!(
+        code.matches("B(B),").count(),
+        1,
+        "union member variant B(B) missing:\n{code}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Options conformance (spec/Options.tla)
+// ---------------------------------------------------------------------------
+
+/// Table-driven conformance test pinning every `(option, target, twice,
+/// propertyArg)` row of `spec/Options.tla` (188 rows) to the real generator:
+/// every `"error"` row is rejected, every `"effect"` row changes the rendered
+/// output (`NoOptionIgnored`), and every `twice` row matches giving only the
+/// second setting (`LaterReplacesEarlier`).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn options_agree_with_the_model() {
+    use artemis_codegenerator::ScalarType;
+
+    const FULL_SDL: &str = r"
+        scalar Custom
+        enum Status { OK }
+        input Filter { limit: Int }
+        input MappedFilter { limit: Int }
+        interface Node { id: ID! }
+        union Search = Obj | MappedObj
+        type Obj implements Node {
+            id: ID!
+            val: Int
+            items: [Int!]!
+            lookup(n: Int): Int
+            mutRoot: Mutation
+        }
+        type MappedObj implements Node {
+            id: ID!
+            val: Int
+            items: [Int!]!
+            lookup(n: Int): Int
+        }
+        type Query {
+            val: Int
+            items: [Int!]!
+            lookup(n: Int): Int
+            custom: Custom
+            status: Status
+            search: Search
+            node: Node
+            filter(f: Filter, mf: MappedFilter): Obj
+            mapped: MappedObj
+        }
+        type Mutation {
+            val: Int
+            items: [Int!]!
+            lookup(n: Int): Int
+        }
+        type Subscription {
+            val: Int
+            items: [Int!]!
+            lookup(n: Int): Int
+        }
+    ";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Target {
+        Missing,
+        Builtin,
+        Scalar,
+        Enum,
+        Input,
+        MappedInput,
+        Interface,
+        Union,
+        Object,
+        Mapped,
+        MappedResolved,
+        RootBare,
+        RootStruct,
+        Subscription,
+    }
+
+    impl Target {
+        const ALL: [Self; 14] = [
+            Self::Missing,
+            Self::Builtin,
+            Self::Scalar,
+            Self::Enum,
+            Self::Input,
+            Self::MappedInput,
+            Self::Interface,
+            Self::Union,
+            Self::Object,
+            Self::Mapped,
+            Self::MappedResolved,
+            Self::RootBare,
+            Self::RootStruct,
+            Self::Subscription,
+        ];
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Missing => "Missing",
+                Self::Builtin => "Int",
+                Self::Scalar => "Custom",
+                Self::Enum => "Status",
+                Self::Input => "Filter",
+                Self::MappedInput => "MappedFilter",
+                Self::Interface => "Node",
+                Self::Union => "Search",
+                Self::Object => "Obj",
+                Self::Mapped | Self::MappedResolved => "MappedObj",
+                Self::RootBare => "Query",
+                Self::RootStruct => "Mutation",
+                Self::Subscription => "Subscription",
+            }
+        }
+
+        fn field(self) -> &'static str {
+            match self {
+                Self::Input | Self::MappedInput => "limit",
+                _ => "val",
+            }
+        }
+
+        fn is_object(self) -> bool {
+            matches!(
+                self,
+                Self::Object
+                    | Self::Mapped
+                    | Self::MappedResolved
+                    | Self::RootBare
+                    | Self::RootStruct
+                    | Self::Subscription
+            )
+        }
+
+        fn base_config(self, property_arg: bool) -> Config {
+            let mut c = Config::new()
+                .scalar("Custom", ScalarType::new("crate::Custom"))
+                .map_type("MappedFilter", "crate::MappedFilter")
+                .map_type("MappedObj", "crate::MappedObj");
+            if self == Self::MappedResolved {
+                c = c.resolve("MappedObj.val");
+            }
+            if property_arg {
+                c = c.property(format!("{}.lookup", self.name()));
+            }
+            c
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Opt {
+        Scalar,
+        MapType,
+        RenameType,
+        Resolve,
+        ExtraField,
+        TypeAttribute,
+        SubscriptionEvent,
+        ListStream,
+        FieldType,
+        ArgType,
+    }
+
+    impl Opt {
+        const ALL: [Self; 10] = [
+            Self::Scalar,
+            Self::MapType,
+            Self::RenameType,
+            Self::Resolve,
+            Self::ExtraField,
+            Self::TypeAttribute,
+            Self::SubscriptionEvent,
+            Self::ListStream,
+            Self::FieldType,
+            Self::ArgType,
+        ];
+
+        fn expected_effect(self, t: Target, property_arg: bool) -> bool {
+            if t == Target::Missing {
+                return false;
+            }
+            match self {
+                Self::Scalar => matches!(t, Target::Builtin | Target::Scalar),
+                Self::MapType => !matches!(t, Target::Builtin | Target::Scalar),
+                Self::RenameType => t != Target::Builtin,
+                Self::Resolve => t.is_object(),
+                Self::ExtraField => {
+                    t.is_object() && !matches!(t, Target::Mapped | Target::MappedResolved)
+                }
+                Self::TypeAttribute => matches!(
+                    t,
+                    Target::Enum
+                        | Target::Input
+                        | Target::Interface
+                        | Target::Union
+                        | Target::Object
+                        | Target::RootStruct
+                ),
+                Self::SubscriptionEvent => t == Target::Subscription,
+                Self::ListStream => t.is_object() && t != Target::Subscription,
+                Self::FieldType => matches!(
+                    t,
+                    Target::Input
+                        | Target::Object
+                        | Target::MappedResolved
+                        | Target::RootBare
+                        | Target::RootStruct
+                        | Target::Subscription
+                ),
+                Self::ArgType => t.is_object() && !property_arg,
+            }
+        }
+
+        fn apply(self, c: Config, t: Target, second: bool) -> Config {
+            let name = t.name();
+            let field = t.field();
+            match self {
+                Self::Scalar => c.scalar(name, ScalarType::new("crate::AltScalar")),
+                Self::MapType => c.map_type(name, "crate::AltMapped"),
+                Self::RenameType => c.rename_type(name, "AltName"),
+                Self::Resolve => c.resolve_async(format!("{name}.lookup")),
+                Self::ExtraField => {
+                    let ty = if second { "u16" } else { "u8" };
+                    c.extra_field(name, "added", ty)
+                }
+                Self::TypeAttribute => c.type_attribute(name, "#[non_exhaustive]"),
+                Self::SubscriptionEvent => {
+                    c.subscription_event(format!("{name}.{field}"), "crate::Evt")
+                }
+                Self::ListStream => c.list_stream(format!("{name}.items")),
+                Self::FieldType => {
+                    let ty = if second { "u64" } else { "i64" };
+                    c.field_type(format!("{name}.{field}"), ty)
+                }
+                Self::ArgType => {
+                    let ty = if second { "u64" } else { "usize" };
+                    c.arg_type(format!("{name}.lookup"), "n", ty)
+                }
+            }
+        }
+    }
+
+    let render_full = |cfg: Config| {
+        Generator::new()
+            .schema_str("full.graphql", FULL_SDL)
+            .config(cfg)
+            .render()
+    };
+
+    let mut rows = 0usize;
+    for opt in Opt::ALL {
+        for target in Target::ALL {
+            let twice_values: &[bool] = match opt {
+                Opt::ExtraField | Opt::FieldType | Opt::ArgType => &[false, true],
+                _ => &[false],
+            };
+            let prop_arg_values: &[bool] = match (opt, target) {
+                (Opt::ArgType, Target::Object | Target::Mapped | Target::MappedResolved) => {
+                    &[false, true]
+                }
+                _ => &[false],
+            };
+            for &twice in twice_values {
+                for &property_arg in prop_arg_values {
+                    rows += 1;
+                    let base = render_full(target.base_config(property_arg)).unwrap();
+                    let cfg = if twice {
+                        let c = opt.apply(target.base_config(property_arg), target, false);
+                        opt.apply(c, target, true)
+                    } else {
+                        opt.apply(target.base_config(property_arg), target, false)
+                    };
+                    let res = render_full(cfg);
+                    let expect_effect = opt.expected_effect(target, property_arg);
+                    if expect_effect {
+                        let code = res.unwrap_or_else(|e| {
+                            panic!(
+                                "expected effect for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg}), got error: {e}"
+                            )
+                        });
+                        assert_ne!(
+                            code, base,
+                            "NoOptionIgnored violated for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg})"
+                        );
+                        if twice {
+                            let single_second = render_full(opt.apply(
+                                target.base_config(property_arg),
+                                target,
+                                true,
+                            ))
+                            .unwrap();
+                            assert_eq!(
+                                code, single_second,
+                                "LaterReplacesEarlier violated for ({opt:?}, {target:?}, prop_arg={property_arg})"
+                            );
+                        }
+                    } else {
+                        assert!(
+                            res.is_err(),
+                            "expected error for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg}), but succeeded"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        rows, 188,
+        "row count must match Options.tla distinct states"
+    );
+}

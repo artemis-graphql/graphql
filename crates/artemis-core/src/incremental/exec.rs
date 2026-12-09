@@ -45,6 +45,7 @@ use crate::instrumentation::{
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
+use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef};
 use crate::value::Value;
 
@@ -274,8 +275,11 @@ pub(crate) enum StreamBatchEvent {
     AsyncSourceError,
     /// `StreamSource::Async` yielded `Some(Ok(_))` and item completion finished.
     AsyncItem { item_failed: bool },
-    /// `wrap_execute` short-circuited the batch without running its body.
+    /// `wrap_execute` short-circuited the batch without polling its body.
     WrapShortCircuit,
+    /// `wrap_execute` started polling the batch body and cancelled/dropped it
+    /// (or caught an unwind from it) before completion.
+    WrapCancelled,
 }
 
 /// Next lifecycle outcome produced by [`stream_batch_transition`].
@@ -293,7 +297,7 @@ pub(crate) enum StreamBatchOutcome {
     FinishFailed,
 }
 
-/// Pure 32-pair transition table for stream batch continuation, matching
+/// Pure 36-pair transition table for stream batch continuation, matching
 /// `BatchTransition(srcKind, ev)` in `crates/artemis-core/spec/StreamLocal.tla`.
 /// Returns `None` for impossible `(StreamSourceKind, StreamBatchEvent)` pairs.
 pub(crate) const fn stream_batch_transition(
@@ -307,13 +311,209 @@ pub(crate) const fn stream_batch_transition(
     Some(match (source, event) {
         (S::Empty | S::Sync | S::SyncScoped, E::SyncItems { item_failed: false })
         | (S::Async, E::AsyncExhausted)
-        | (_, E::WrapShortCircuit) => O::FinishExhausted,
+        | (_, E::WrapShortCircuit | E::WrapCancelled) => O::FinishExhausted,
         (S::Sync | S::SyncScoped, E::SyncItems { item_failed: true })
         | (S::Async, E::AsyncSourceError | E::AsyncItem { item_failed: true }) => O::FinishFailed,
         (S::Async, E::AsyncPending) => O::HandoffToAsync,
         (S::Async, E::AsyncItem { item_failed: false }) => O::ContinueAsync,
         _ => return None,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Explicit stream batch handoff across `wrap_execute` `.await`
+// (model-checked in crates/artemis-core/spec/StreamBatchHandoff.tla)
+// ---------------------------------------------------------------------------
+
+/// Abstract lifecycle phase of [`StreamBatchHandoff`], used by
+/// [`stream_batch_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamBatchHandoffPhase {
+    /// Holds the live `Box<StreamRecord>` before the base batch future has been
+    /// polled.
+    Pending,
+    /// The base batch future took ownership of `Box<StreamRecord>` and is
+    /// executing (or was cancelled/unwound before writing its completion).
+    Running,
+    /// The base batch future completed and deposited `(BatchEnd, Vec<NewRecord>)`.
+    Completed,
+    /// Post-`run_execute_chain` collection (or outer future drop) has consumed
+    /// the handoff state.
+    Collected,
+}
+
+/// Event driving [`stream_batch_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamBatchHandoffEvent {
+    /// Base batch future entered its first poll and takes `Box<StreamRecord>`.
+    BodyStart,
+    /// `run_stream_batch_body` completed and deposits `(BatchEnd, Vec<NewRecord>)`.
+    BodyFinish,
+    /// `run_execute_chain` returned and `run_stream_batch_instrumented` collects
+    /// the batch outcome.
+    Collect,
+    /// The outer `run_stream_batch_instrumented` future was dropped before
+    /// `Collect` ran.
+    OuterDrop,
+}
+
+/// Pure decision returned by [`stream_batch_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamBatchHandoffAction {
+    /// Move `Box<StreamRecord>` out of `Pending` into `run_stream_batch_body`
+    /// and record its [`StreamSourceKind`] in `Running`.
+    TakeRecord,
+    /// Store `(BatchEnd, Vec<NewRecord>)` into `Completed`.
+    StoreCompletion,
+    /// `wrap_execute` short-circuited without polling the body: transition
+    /// through [`StreamBatchEvent::WrapShortCircuit`], drop the held
+    /// `StreamRecord`, and return `(BatchEnd::Exhausted, Vec::new())`.
+    CollectShortCircuited,
+    /// `wrap_execute` started polling the body and cancelled/dropped it (or
+    /// caught an unwind) before completion: the `StreamRecord` was already
+    /// dropped with the inner future; transition through
+    /// [`StreamBatchEvent::WrapCancelled`] and return
+    /// `(BatchEnd::Exhausted, Vec::new())`.
+    CollectCancelled,
+    /// Return the completed `(BatchEnd, Vec<NewRecord>)` deposited by the body.
+    CollectCompleted,
+    /// Outer future dropped: drop whatever the current state owns.
+    DropOwned,
+}
+
+/// Pure 16-pair transition table for the [`StreamBatchHandoff`] state machine,
+/// matching `HandoffTransition(phase, ev)` in
+/// `crates/artemis-core/spec/StreamBatchHandoff.tla`.
+/// Returns `None` for impossible `(StreamBatchHandoffPhase, StreamBatchHandoffEvent)` pairs.
+pub(crate) const fn stream_batch_handoff_transition(
+    phase: StreamBatchHandoffPhase,
+    event: StreamBatchHandoffEvent,
+) -> Option<(StreamBatchHandoffPhase, StreamBatchHandoffAction)> {
+    use StreamBatchHandoffAction as A;
+    use StreamBatchHandoffEvent as E;
+    use StreamBatchHandoffPhase as P;
+
+    Some(match (phase, event) {
+        (P::Pending, E::BodyStart) => (P::Running, A::TakeRecord),
+        (P::Pending, E::Collect) => (P::Collected, A::CollectShortCircuited),
+        (P::Running, E::BodyFinish) => (P::Completed, A::StoreCompletion),
+        (P::Running, E::Collect) => (P::Collected, A::CollectCancelled),
+        (P::Completed, E::Collect) => (P::Collected, A::CollectCompleted),
+        (P::Pending | P::Running | P::Completed, E::OuterDrop) => (P::Collected, A::DropOwned),
+        _ => return None,
+    })
+}
+
+/// Inner payload of [`StreamBatchHandoff`], separated so [`StreamBatchHandoff`]
+/// can implement [`Drop`] while moving owned payloads out of `self.0`.
+enum StreamBatchHandoffState<'a> {
+    Pending(Box<StreamRecord<'a>>),
+    Running(StreamSourceKind),
+    Completed {
+        end: BatchEnd<'a>,
+        records: Vec<NewRecord<'a>>,
+    },
+    Collected,
+}
+
+/// Explicit single-owner handoff state for `run_stream_batch_instrumented`
+/// across `run_execute_chain(...).await`.
+struct StreamBatchHandoff<'a>(StreamBatchHandoffState<'a>);
+
+impl<'a> StreamBatchHandoff<'a> {
+    const fn pending(record: Box<StreamRecord<'a>>) -> Self {
+        Self(StreamBatchHandoffState::Pending(record))
+    }
+
+    const fn phase(&self) -> StreamBatchHandoffPhase {
+        match &self.0 {
+            StreamBatchHandoffState::Pending(_) => StreamBatchHandoffPhase::Pending,
+            StreamBatchHandoffState::Running(_) => StreamBatchHandoffPhase::Running,
+            StreamBatchHandoffState::Completed { .. } => StreamBatchHandoffPhase::Completed,
+            StreamBatchHandoffState::Collected => StreamBatchHandoffPhase::Collected,
+        }
+    }
+
+    fn take_record(&mut self) -> Box<StreamRecord<'a>> {
+        let phase = self.phase();
+        let (next_phase, action) =
+            stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::BodyStart)
+                .unwrap_or_else(|| panic!("invalid stream batch handoff: {phase:?} on BodyStart"));
+        debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Running);
+        debug_assert_eq!(action, StreamBatchHandoffAction::TakeRecord);
+        let source_kind = match &self.0 {
+            StreamBatchHandoffState::Pending(rec) => rec.source.kind(),
+            _ => unreachable!("verified Pending by stream_batch_handoff_transition"),
+        };
+        match std::mem::replace(&mut self.0, StreamBatchHandoffState::Running(source_kind)) {
+            StreamBatchHandoffState::Pending(rec) => rec,
+            _ => unreachable!("verified Pending by stream_batch_handoff_transition"),
+        }
+    }
+
+    fn store_completion(&mut self, end: BatchEnd<'a>, records: Vec<NewRecord<'a>>) {
+        let phase = self.phase();
+        let (next_phase, action) =
+            stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::BodyFinish)
+                .unwrap_or_else(|| panic!("invalid stream batch handoff: {phase:?} on BodyFinish"));
+        debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Completed);
+        debug_assert_eq!(action, StreamBatchHandoffAction::StoreCompletion);
+        self.0 = StreamBatchHandoffState::Completed { end, records };
+    }
+
+    fn collect(mut self) -> (BatchEnd<'a>, Vec<NewRecord<'a>>) {
+        let phase = self.phase();
+        let (next_phase, action) =
+            stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::Collect)
+                .unwrap_or_else(|| panic!("invalid stream batch handoff: {phase:?} on Collect"));
+        debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Collected);
+        match (
+            std::mem::replace(&mut self.0, StreamBatchHandoffState::Collected),
+            action,
+        ) {
+            (
+                StreamBatchHandoffState::Completed { end, records },
+                StreamBatchHandoffAction::CollectCompleted,
+            ) => (end, records),
+            (
+                StreamBatchHandoffState::Pending(rec),
+                StreamBatchHandoffAction::CollectShortCircuited,
+            ) => {
+                let outcome =
+                    stream_batch_transition(rec.source.kind(), StreamBatchEvent::WrapShortCircuit)
+                        .expect("WrapShortCircuit is valid for every source kind");
+                debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+                drop(rec);
+                (BatchEnd::Exhausted, Vec::new())
+            }
+            (
+                StreamBatchHandoffState::Running(source_kind),
+                StreamBatchHandoffAction::CollectCancelled,
+            ) => {
+                let outcome = stream_batch_transition(source_kind, StreamBatchEvent::WrapCancelled)
+                    .expect("WrapCancelled is valid for every source kind");
+                debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+                (BatchEnd::Exhausted, Vec::new())
+            }
+            _ => unreachable!("phase and action verified by stream_batch_handoff_transition"),
+        }
+    }
+}
+
+impl Drop for StreamBatchHandoff<'_> {
+    fn drop(&mut self) {
+        let phase = self.phase();
+        if phase != StreamBatchHandoffPhase::Collected {
+            let (next_phase, action) =
+                stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::OuterDrop)
+                    .unwrap_or_else(|| {
+                        panic!("invalid stream batch handoff: {phase:?} on OuterDrop")
+                    });
+            debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Collected);
+            debug_assert_eq!(action, StreamBatchHandoffAction::DropOwned);
+            self.0 = StreamBatchHandoffState::Collected;
+        }
+    }
 }
 
 /// A stream discovered by a unit: a `@stream` list field past its
@@ -393,6 +593,7 @@ impl<'a> Unit<'a> {
                     ExecutionId::next()
                 },
                 errors: ErrorSink::new(op.source),
+                cancellation: op.data.get::<Cancellation>(),
             },
             records: Mutex::new(Vec::new()),
         }
@@ -651,6 +852,7 @@ pub(crate) fn start_group_step<'a>(
             has_field_wrappers: false,
             execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
+            cancellation: op.data.get::<Cancellation>(),
         };
         let mut entries: Vec<(String, Value)> = Vec::with_capacity(record.fields.len());
         let mut bubbled = false;
@@ -1400,6 +1602,7 @@ pub(crate) fn start_stream_batch<'a>(
             has_field_wrappers: false,
             execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
+            cancellation: op.data.get::<Cancellation>(),
         };
         let done = match complete_stream_items_step(
             &ctx,
@@ -1522,6 +1725,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
         has_field_wrappers: false,
         execution_id: ExecutionId::NONE,
         errors: ErrorSink::new(op.source),
+        cancellation: op.data.get::<Cancellation>(),
     };
     let plan = record
         .item_plan
@@ -1575,26 +1779,23 @@ async fn run_stream_batch_instrumented<'a>(
         info: unit.info(),
         variables: op.variables,
     };
-    let record_in = Mutex::new(Some(record));
-    let record_in_ref = &record_in;
-    let out_slot = Mutex::new(None::<(BatchEnd<'a>, Vec<NewRecord<'a>>)>);
-    let out_ref = &out_slot;
+    let handoff = Mutex::new(StreamBatchHandoff::pending(record));
+    let handoff_ref = &handoff;
     let response = run_execute_chain(
         op.execute_instrumentations,
         op.request_states,
         op.execute_mask,
         exec_ctx,
         move || async move {
-            let rec = record_in_ref
+            let rec = handoff_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .expect("stream record present");
+                .take_record();
             let done = run_stream_batch_body(unit, rec).await;
-            *out_ref
+            handoff_ref
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some((done.end, done.records));
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store_completion(done.end, done.records);
             ExecutionResponse::new(Some(Value::List(done.items)), done.errors)
         },
     )
@@ -1603,25 +1804,10 @@ async fn run_stream_batch_instrumented<'a>(
         Some(Value::List(items)) => items,
         _ => Vec::new(),
     };
-    let (end, records) = if let Some(parts) = out_slot
+    let (end, records) = handoff
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-    {
-        parts
-    } else {
-        // `wrap_execute` short-circuited this batch without running the stream:
-        // transition through `WrapShortCircuit` and drop the record/source.
-        let rec = record_in
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .expect("stream record still present after short-circuit");
-        let outcome =
-            stream_batch_transition(rec.source.kind(), StreamBatchEvent::WrapShortCircuit)
-                .expect("WrapShortCircuit is valid for every source kind");
-        debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
-        drop(rec);
-        (BatchEnd::Exhausted, Vec::new())
-    };
+        .collect();
     StreamDone {
         items,
         errors: response.errors,
@@ -2310,17 +2496,11 @@ async fn spine_field<'x, 'a: 'x>(
         }
     };
 
-    let list_stream = stream.as_ref().and_then(|_| {
-        u.op.resolvers
-            .and_then(|r| r.get_list_stream(&parent_type.name, field_name))
-            .or_else(|| {
-                ctx.schema
-                    .resolvers()
-                    .get_list_stream(&parent_type.name, field_name)
-            })
-    });
-
-    let custom_resolver = ctx.get_type_resolvers(&parent_type.name).get(field_name);
+    let resolved_resolvers = ctx
+        .get_type_resolvers(&parent_type.name)
+        .resolve_for_stream(field_name, stream.is_some());
+    let custom_resolver = resolved_resolvers.field;
+    let list_stream = resolved_resolvers.list_stream;
     let has_custom_resolver = custom_resolver.is_some();
     let use_wrappers = ctx.has_field_wrappers
         && list_stream.is_none()
@@ -3202,7 +3382,7 @@ mod tests {
         }
     }
 
-    /// Pins every one of the 32 `(StreamSourceKind, StreamBatchEvent)` pairs of
+    /// Pins every one of the 36 `(StreamSourceKind, StreamBatchEvent)` pairs of
     /// `stream_batch_transition` against `BatchTransition(srcKind, ev)` in
     /// `crates/artemis-core/spec/StreamLocal.tla`.
     #[test]
@@ -3225,6 +3405,7 @@ mod tests {
             (S::Empty, E::AsyncItem { item_failed: false }, None),
             (S::Empty, E::AsyncItem { item_failed: true }, None),
             (S::Empty, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            (S::Empty, E::WrapCancelled, Some(O::FinishExhausted)),
             // Sync
             (
                 S::Sync,
@@ -3242,6 +3423,7 @@ mod tests {
             (S::Sync, E::AsyncItem { item_failed: false }, None),
             (S::Sync, E::AsyncItem { item_failed: true }, None),
             (S::Sync, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            (S::Sync, E::WrapCancelled, Some(O::FinishExhausted)),
             // SyncScoped
             (
                 S::SyncScoped,
@@ -3259,6 +3441,7 @@ mod tests {
             (S::SyncScoped, E::AsyncItem { item_failed: false }, None),
             (S::SyncScoped, E::AsyncItem { item_failed: true }, None),
             (S::SyncScoped, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            (S::SyncScoped, E::WrapCancelled, Some(O::FinishExhausted)),
             // Async
             (S::Async, E::SyncItems { item_failed: false }, None),
             (S::Async, E::SyncItems { item_failed: true }, None),
@@ -3276,14 +3459,80 @@ mod tests {
                 Some(O::FinishFailed),
             ),
             (S::Async, E::WrapShortCircuit, Some(O::FinishExhausted)),
+            (S::Async, E::WrapCancelled, Some(O::FinishExhausted)),
         ];
 
-        assert_eq!(table.len(), 32, "4 source kinds x 8 batch events");
+        assert_eq!(table.len(), 36, "4 source kinds x 9 batch events");
         for &(source, event, expected) in table {
             assert_eq!(
                 stream_batch_transition(source, event),
                 expected,
                 "mismatch for ({source:?}, {event:?})"
+            );
+        }
+    }
+
+    /// Pins every one of the 16 `(StreamBatchHandoffPhase, StreamBatchHandoffEvent)`
+    /// pairs of `stream_batch_handoff_transition` against
+    /// `HandoffTransition(phase, ev)` in
+    /// `crates/artemis-core/spec/StreamBatchHandoff.tla`.
+    #[test]
+    fn stream_batch_handoff_transition_agrees_with_spec_on_every_pair() {
+        use StreamBatchHandoffAction as A;
+        use StreamBatchHandoffEvent as E;
+        use StreamBatchHandoffPhase as P;
+
+        type Row = (P, E, Option<(P, A)>);
+
+        let table: &[Row] = &[
+            // Pending
+            (P::Pending, E::BodyStart, Some((P::Running, A::TakeRecord))),
+            (P::Pending, E::BodyFinish, None),
+            (
+                P::Pending,
+                E::Collect,
+                Some((P::Collected, A::CollectShortCircuited)),
+            ),
+            (P::Pending, E::OuterDrop, Some((P::Collected, A::DropOwned))),
+            // Running
+            (P::Running, E::BodyStart, None),
+            (
+                P::Running,
+                E::BodyFinish,
+                Some((P::Completed, A::StoreCompletion)),
+            ),
+            (
+                P::Running,
+                E::Collect,
+                Some((P::Collected, A::CollectCancelled)),
+            ),
+            (P::Running, E::OuterDrop, Some((P::Collected, A::DropOwned))),
+            // Completed
+            (P::Completed, E::BodyStart, None),
+            (P::Completed, E::BodyFinish, None),
+            (
+                P::Completed,
+                E::Collect,
+                Some((P::Collected, A::CollectCompleted)),
+            ),
+            (
+                P::Completed,
+                E::OuterDrop,
+                Some((P::Collected, A::DropOwned)),
+            ),
+            // Collected
+            (P::Collected, E::BodyStart, None),
+            (P::Collected, E::BodyFinish, None),
+            (P::Collected, E::Collect, None),
+            (P::Collected, E::OuterDrop, None),
+        ];
+
+        assert_eq!(table.len(), 16, "4 handoff phases x 4 handoff events");
+        for &(phase, event, expected) in table {
+            assert_eq!(
+                stream_batch_handoff_transition(phase, event),
+                expected,
+                "mismatch for ({phase:?}, {event:?})"
             );
         }
     }

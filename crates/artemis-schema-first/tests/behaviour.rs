@@ -783,12 +783,6 @@ struct Order {
     nested: Option<Box<Order>>,
 }
 
-impl FromValue for Box<Order> {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        Order::from_value(value).map(Box::new)
-    }
-}
-
 #[derive(Scalar, Debug, PartialEq, Clone)]
 struct Sku(String);
 

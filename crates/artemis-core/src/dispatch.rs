@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::resolver::BoxFuture;
+use crate::timeout::Cancellation;
 
 /// Hook implemented by request-scoped batch dispatchers (such as
 /// `artemis_dataloader::LoaderRegistry`) so the GraphQL executor can fire
@@ -262,6 +263,7 @@ pub(crate) const fn driver_transition(
 /// are coalesced into a single `dispatcher.dispatch()` wave.
 pub(crate) struct DispatchDriver<F> {
     dispatcher: Arc<dyn BatchDispatcher>,
+    cancellation: Option<Cancellation>,
     storage: DriverStorage<F>,
 }
 
@@ -300,11 +302,17 @@ impl<F: Future + Unpin> DispatchDriver<F> {
     pub(crate) fn new(inner: F, dispatcher: Arc<dyn BatchDispatcher>) -> Self {
         Self {
             dispatcher,
+            cancellation: None,
             storage: DriverStorage::PollingInner {
                 inner,
                 after_empty_wave: false,
             },
         }
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancellation: Option<Cancellation>) -> Self {
+        self.cancellation = cancellation;
+        self
     }
 }
 
@@ -374,7 +382,11 @@ impl<F: Future + Unpin> Future for DispatchDriver<F> {
                             return Poll::Ready(output);
                         }
                         Poll::Pending => {
-                            let event = if this.dispatcher.has_pending() {
+                            let cancelled = this
+                                .cancellation
+                                .as_ref()
+                                .is_some_and(Cancellation::is_cancelled);
+                            let event = if !cancelled && this.dispatcher.has_pending() {
                                 DriverEvent::InnerPendingWithQueuedKeys
                             } else {
                                 DriverEvent::InnerPendingIdle

@@ -246,8 +246,9 @@ mod multipart {
     /// whose streamed list never ends is closed (close delimiter, pending
     /// work dropped) when the server's `Shutdown` is triggered, as an event
     /// stream is, so that a graceful shutdown waiting for in-flight
-    /// responses finishes. It used to wait for the list.
-    #[cfg(feature = "sse")]
+    /// responses finishes. It used to wait for the list — and without the
+    /// `sse` feature (`--no-default-features`, or `--features ws` only) the
+    /// shutdown wiring was compiled out.
     #[tokio::test(start_paused = true)]
     async fn shutdown_closes_an_open_multipart_response() {
         let (server, probe, _feeds) = server();

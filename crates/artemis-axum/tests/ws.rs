@@ -991,3 +991,286 @@ mod invalid_messages {
         conn.init().await;
     }
 }
+
+/// Regression tests for implicit-state / budget-yield / unpolled-signal bugs
+/// found by `spec/asis/WsDriverBudgetAsIs.tla` (W-3, W-4, W-5).
+mod budget_and_signals {
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use artemis_server::stream::Stream;
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    struct FlushState {
+        flush_blocked: bool,
+        sent: Vec<Message>,
+        flush_waker: Option<Waker>,
+    }
+
+    /// In-memory socket whose `start_send` accepts frames into a buffer (like
+    /// tungstenite's write buffer) while `poll_flush` can be held `Pending`
+    /// (like a full TCP send buffer when the peer stops reading).
+    struct BackpressuredFlushSocket {
+        inbound: mpsc::UnboundedReceiver<Message>,
+        state: Arc<Mutex<FlushState>>,
+    }
+
+    struct BackpressuredHandle {
+        inbound: mpsc::UnboundedSender<Message>,
+        state: Arc<Mutex<FlushState>>,
+    }
+
+    fn flush_socket(flush_blocked: bool) -> (BackpressuredFlushSocket, BackpressuredHandle) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(FlushState {
+            flush_blocked,
+            sent: Vec::new(),
+            flush_waker: None,
+        }));
+        (
+            BackpressuredFlushSocket {
+                inbound: rx,
+                state: Arc::clone(&state),
+            },
+            BackpressuredHandle { inbound: tx, state },
+        )
+    }
+
+    impl BackpressuredHandle {
+        fn send_text(&self, text: &str) {
+            let _ = self.inbound.send(Message::Text(text.into()));
+        }
+
+        fn send(&self, message: Message) {
+            let _ = self.inbound.send(message);
+        }
+
+        fn sent_count(&self) -> usize {
+            self.state.lock().unwrap().sent.len()
+        }
+    }
+
+    impl Stream for BackpressuredFlushSocket {
+        type Item = Result<Message, Infallible>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.inbound.poll_recv(cx).map(|m| m.map(Ok))
+        }
+    }
+
+    impl futures_util::Sink<Message> for BackpressuredFlushSocket {
+        type Error = Infallible;
+
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Infallible> {
+            self.state.lock().unwrap().sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            let mut state = self.state.lock().unwrap();
+            if state.flush_blocked {
+                state.flush_waker = Some(cx.waker().clone());
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    /// W-3a (`ClosingEnds` / `ParkedCloseTimerArmed` in `Phase::Answering`):
+    /// when `budget` (64) hits 0 on reading `Message::Close` while `poll_flush`
+    /// is backpressured, `CloseState.timer` must still be polled/armed so the
+    /// connection times out after `CLOSE_TIMEOUT` (5 s) instead of hanging.
+    #[tokio::test(start_paused = true)]
+    async fn answering_close_timeout_fires_at_budget_zero_with_pending_flush() {
+        let (ws, _) = ws();
+        let (socket, handle) = flush_socket(true);
+        for _ in 0..63 {
+            handle.send_text(r#"{"type":"pong"}"#);
+        }
+        handle.send(Message::Close(None));
+
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move { ws.serve(upgrade_parts(), socket).await });
+
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("connection hung forever instead of hitting CLOSE_TIMEOUT")
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    /// W-3b (`ClosingEnds` / `ParkedCloseTimerArmed` in `Phase::Closing`):
+    /// both when `budget` hits 0 writing the close frame (62 pongs + invalid ->
+    /// write close frame -> flush pending) and when `budget` hits 0 reading the
+    /// closing message with `needs_flush` already true, `CLOSE_TIMEOUT` must fire.
+    #[tokio::test(start_paused = true)]
+    async fn closing_close_timeout_fires_at_budget_zero_with_pending_flush() {
+        // Variant 1: 62 benign reads + 1 invalid -> budget 1 -> write close frame -> budget 0 -> flush pending.
+        let (ws1, _) = ws();
+        let (socket, handle) = flush_socket(true);
+        for _ in 0..62 {
+            handle.send_text(r#"{"type":"pong"}"#);
+        }
+        handle.send_text("nope");
+
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move { ws1.serve(upgrade_parts(), socket).await });
+
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("Closing (budget-0 on close write) hung forever instead of timing out")
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+
+        // Variant 2: prior pending flush (`needs_flush == true`), then 63 pongs + 1 invalid -> budget 0.
+        let (ws2, _) = ws();
+        let (socket, handle) = flush_socket(true);
+        handle.send_text(r#"{"type":"ping"}"#);
+        let task = tokio::spawn(async move { ws2.serve(upgrade_parts(), socket).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.sent_count(), 1, "pong written, flush still pending");
+
+        let started = tokio::time::Instant::now();
+        for _ in 0..63 {
+            handle.send_text(r#"{"type":"pong"}"#);
+        }
+        handle.send_text("nope");
+
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("Closing (budget-0 on read with prior pending flush) hung forever")
+            .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    /// W-4 (`HookStarts` / `ParkedHookArmed` in `Phase::Initialising`):
+    /// when `budget` hits 0 after reading `connection_init` with an async hook
+    /// while `poll_flush` is backpressured and `read_pending` is false (either
+    /// because the read buffer drained or because `control` hit `CONTROL_LIMIT`),
+    /// the async hook must still be polled immediately (and if it rejects, the
+    /// resulting close timer must also be armed).
+    #[tokio::test(start_paused = true)]
+    async fn async_init_hook_runs_at_budget_zero_with_pending_flush() {
+        // Variant 1: 1 ping + 61 pongs + connection_init (63 reads -> poll_next Pending ->
+        // readable=false; poll_write writes pong -> budget=0 -> poll_flush Pending).
+        let polled = Arc::new(AtomicBool::new(false));
+        let polled_hook = Arc::clone(&polled);
+        let (srv, _) = server();
+        let ws = GraphQLWs::new(srv).on_connection_init(move |_| {
+            let polled_hook = Arc::clone(&polled_hook);
+            async move {
+                polled_hook.store(true, Ordering::SeqCst);
+                Err(ConnectionRejected::new("denied"))
+            }
+        });
+
+        let (socket, handle) = flush_socket(true);
+        handle.send_text(r#"{"type":"ping"}"#);
+        for _ in 0..61 {
+            handle.send_text(r#"{"type":"pong"}"#);
+        }
+        handle.send_text(r#"{"type":"connection_init"}"#);
+
+        let started = tokio::time::Instant::now();
+        let task = tokio::spawn(async move { ws.serve(upgrade_parts(), socket).await });
+
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("async init hook was never polled at budget 0 with pending flush")
+            .unwrap();
+        assert!(
+            polled.load(Ordering::SeqCst),
+            "async init hook must be polled"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+
+        // Variant 2: prior pending flush, then 47 pongs + connection_init + 16 pings
+        // (budget=0, control.len() == CONTROL_LIMIT == 16 -> read_pending == false).
+        let polled = Arc::new(AtomicBool::new(false));
+        let polled_hook = Arc::clone(&polled);
+        let (srv, _) = server();
+        let ws = GraphQLWs::new(srv).on_connection_init(move |_| {
+            let polled_hook = Arc::clone(&polled_hook);
+            async move {
+                polled_hook.store(true, Ordering::SeqCst);
+                Err(ConnectionRejected::new("denied"))
+            }
+        });
+
+        let (socket, handle) = flush_socket(true);
+        handle.send_text(r#"{"type":"ping"}"#);
+        let task = tokio::spawn(async move { ws.serve(upgrade_parts(), socket).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(handle.sent_count(), 1);
+
+        let started = tokio::time::Instant::now();
+        for _ in 0..47 {
+            handle.send_text(r#"{"type":"pong"}"#);
+        }
+        handle.send_text(r#"{"type":"connection_init"}"#);
+        for _ in 0..16 {
+            handle.send_text(r#"{"type":"ping"}"#);
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("async init hook was never polled when control hit CONTROL_LIMIT at budget 0")
+            .unwrap();
+        assert!(
+            polled.load(Ordering::SeqCst),
+            "async init hook must be polled"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    /// W-5 (`KeepAliveArmed` / `ParkedKeepAliveArmed` in `Phase::Ready`):
+    /// when `budget` hits 0 after sync `connection_init` + writing `connection_ack`
+    /// with `poll_flush` pending and `read_pending` false, the keep-alive interval
+    /// must still be armed so the first keep-alive ping fires on schedule.
+    #[tokio::test(start_paused = true)]
+    async fn keep_alive_is_armed_at_budget_zero_with_pending_flush() {
+        let (ws, _) = ws();
+        let ws = ws.keep_alive(Some(Duration::from_secs(1)));
+        let (socket, handle) = flush_socket(true);
+        for _ in 0..62 {
+            handle.send_text(r#"{"type":"pong"}"#);
+        }
+        handle.send_text(r#"{"type":"connection_init"}"#);
+
+        let task = tokio::spawn(async move { ws.serve(upgrade_parts(), socket).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            handle.sent_count(),
+            1,
+            "connection_ack written, flush pending"
+        );
+
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            handle.sent_count(),
+            2,
+            "keep-alive timer should have fired and sent a ping while flush remained pending"
+        );
+        task.abort();
+    }
+}
