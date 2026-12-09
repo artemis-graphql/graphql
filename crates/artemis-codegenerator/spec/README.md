@@ -9,6 +9,27 @@ chosen when renames and generated names collide, what each configuration
 option does to each kind of type, and how the output file is replaced while
 other builds read it.
 
+- [`ModelBuild.tla`](ModelBuild.tla): `Model::build` federation detection and
+  root-operation resolution (`src/model.rs`: `FederationMode`, `RootState`,
+  `RootEvent`, `detect_federation`, `Model::build`). Upfront federation
+  detection classifies every document into `Plain`, `V1` (`@key` / `@extends`),
+  or `V2` (`@link`) before any type is merged; root resolution is a 3-state
+  machine (`Implicit`, `Explicit`, `Resolved`) where `schema { ... }` enters
+  `Explicit`, `extend schema { op: T }` records bindings without leaving
+  `Implicit`, and `Finish` fills only unbound `None` slots when `Implicit`;
+  `Model::roots` is the single source of truth for root operations. Rules:
+  federation built-in types (`_Any`, `_Service`, ...) are never added in a
+  federated subgraph regardless of definition order
+  (`FederationTypesAlwaysSkipped`), `extend schema { mutation: ... }` never
+  drops implicit `Query` (`ImplicitQueryPreserved`) nor is overwritten by
+  default `type Mutation` (`SchemaExtensionRootPreserved`), explicit `schema`
+  ignores default names (`ExplicitSchemaIgnoresDefaults`), a shared root type
+  is recognized for both operations (`SharedRootRecognizedForBothOps`),
+  `_service` is stripped from `Query` (`ServiceFieldStripped`), and `@external`
+  is never true outside federation (`ExternalOnlyInFederation`). Pinned by
+  `model::tests::root_state_transitions_agree_with_the_model`,
+  `model::tests::model_build_agrees_with_the_model_across_all_orders`, and
+  `tests/implicit_states.rs`.
 - [`Classification.tla`](Classification.tla): per field, what the
   generator emits and which builder call the generated registration makes,
   against what `artemis-server`'s startup verification requires with the
@@ -50,16 +71,21 @@ other builds read it.
   `naming::tests::type_names_agree_with_the_model` (2,744 rows, each in all
   6 orders).
 - [`Options.tla`](Options.tla): each `Config` option (`scalar`,
-  `map_type`, `rename_type`, a field mode, `extra_field` once or twice,
-  `type_attribute`, `subscription_event`, `list_stream`) on each kind of type (missing, built-in scalar, custom
-  scalar, enum, input, interface, union, object, mapped object, root with
-  and without a struct, subscription root). Rules: no option is accepted
-  and dropped (`NoOptionIgnored`), and an option given twice replaces the
-  earlier setting (`LaterReplacesEarlier`). Pinned by `tests/options.rs`,
-  which renders all 108 rows with and without the option and compares
-  (`subscription_event` has an effect only on a subscription root field,
-  `list_stream` only on a list field of an object that is not the
-  subscription root).
+  `map_type`, `rename_type`, a field mode, `extra_field`, `type_attribute`,
+  `subscription_event`, `list_stream`, `field_type`, `arg_type`, with
+  duplicate settings for `extra_field` / `field_type` / `arg_type` and
+  `propertyArg` for `arg_type` on a `Config::property` field) on each kind of
+  type (missing, built-in scalar, custom scalar, enum, input, mapped input,
+  interface, union, object, mapped object property field, mapped object
+  resolved field, root with and without a struct, subscription root). Rules:
+  no option is accepted and dropped (`NoOptionIgnored`), and an option given
+  twice replaces the earlier setting (`LaterReplacesEarlier`). Pinned by
+  `tests/implicit_states.rs` `options_agree_with_the_model`, which renders
+  all 188 rows with and without the option and compares (`subscription_event`
+  has an effect only on a subscription root field, `list_stream` only on a
+  list field of an object that is not the subscription root, `field_type` on
+  unmapped input objects, non-mapped objects, roots, and mapped-object
+  resolver/entity-key fields, and `arg_type` on object resolver methods).
 - [`Output.tla`](Output.tla): one build-script run (`generate`,
   `src/output.rs`): generate, print `cargo:rerun-if-changed`, compare with
   the file, write a temporary file of this process, rename it over the
@@ -73,9 +99,16 @@ other builds read it.
   `output::tests::transitions_agree_with_the_model` and the `write_to`
   tests in `tests/generator.rs` and `tests/implicit_states.rs`.
 
-The as-is models in [`asis/`](asis/) are the code of PR #26, kept as
-evidence:
+The as-is models in [`asis/`](asis/) are kept as evidence:
 
+- `asis/ModelBuildAsIs.tla` violates `FederationTypesAlwaysSkipped` (12
+  states: in a Federation v1 schema without `@link`, `scalar _Any` /
+  `type _Service` placed before the first `@key`/`@extends` was added before
+  `note_federation` set `federated = true`), `ImplicitQueryPreserved` (32
+  states: `extend schema { mutation: ... }` set `explicit_roots = true`,
+  dropping the default `Query` root), and `RootOpAgreesWithRoots` (16 states:
+  `Model::root_operation` returned `Query` while `TypeDef::root_op` held
+  `Mutation` when one type served both operations).
 - `asis/ClassificationAsIs.tla` violates `RequiredIsRegistered` (160 rows)
   and `ModeHonoured`: the subscription root was skipped entirely, but the
   server requires its fields' resolvers (it executes a subscription
@@ -122,10 +155,10 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 
 ```bash
 cd crates/artemis-codegenerator/spec
-for spec in Classification Naming Options Output \
-            asis/ClassificationAsIs asis/NamingAsIs asis/OptionsAsIs asis/OutputAsIs; do
+for spec in ModelBuild Classification Naming Options Output \
+            asis/ModelBuildAsIs asis/ClassificationAsIs asis/NamingAsIs asis/OptionsAsIs asis/OutputAsIs; do
   echo "== $spec"
-  npx --yes tla@0.0.11 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
+  npx --yes tla@0.0.15 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
 done
 ```
 
@@ -133,9 +166,9 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
 fixed model's `.cfg` must appear). Any other name is a bug in the code or
 in the model; drop the `grep` to see its shortest counterexample. The
-as-is models must list the rules above. Sizes: Classification 1,536 rows,
-Naming 2,744, Options 108, Output 1,044 states (as-is 5,206) with two runs;
-each runs in seconds.
+as-is models must list the rules above. Sizes: ModelBuild 1,716 states
+(as-is 1,818), Classification 1,536 rows, Naming 2,744, Options 188,
+Output 1,044 states (as-is 5,206) with two runs; each runs in seconds.
 
 ## Limits
 
@@ -155,6 +188,9 @@ each runs in seconds.
 
 ## Rerun when
 
+- `ModelBuild.tla`: `detect_federation`, `RootState::transition`,
+  `Builder::add_document`, `Builder::entry`, `Builder::finish`, or
+  `Model::is_root` / `is_root_op` (`src/model.rs`) change.
 - `Classification.tla`: `classify` (`src/classify.rs`), how `model.rs`
   sets `external` or the roots, the `properties` loop in `plan.rs`, or
   `artemis-server`'s `check_required` / `ResolverRequirements` or its

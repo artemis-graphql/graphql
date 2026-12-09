@@ -223,8 +223,6 @@ impl Kind {
 pub(crate) struct TypeDef {
     pub(crate) name: Sym,
     pub(crate) kind: Kind,
-    /// Which root operation this type serves, if any (populated in `finish()`).
-    pub(crate) root_op: Option<OperationType>,
     pub(crate) description: Option<Sym>,
     pub(crate) pos: Pos,
     /// A built-in scalar (`Int`, `Float`, `String`, `Boolean`, `ID`).
@@ -245,7 +243,6 @@ impl TypeDef {
         Self {
             name,
             kind,
-            root_op: None,
             description: None,
             pos,
             builtin: false,
@@ -273,6 +270,98 @@ impl TypeDef {
 
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
+/// Whether the schema is a plain GraphQL schema or an Apollo Federation
+/// subgraph, detected up front across every document before merging types so
+/// federation type skipping and `@external` handling are order-independent
+/// (spec/ModelBuild.tla).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum FederationMode {
+    #[default]
+    Plain,
+    /// Apollo Federation v1 (detected from `@key` or `@extends` on any type or
+    /// type extension).
+    V1,
+    /// Apollo Federation v2 (detected from `@link(url: "...specs.apollo.dev/federation/...")`).
+    V2,
+}
+
+impl FederationMode {
+    #[inline]
+    pub(crate) const fn is_federated(self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+}
+
+/// Explicit root-operation resolution state during [`Model::build`]
+/// (spec/ModelBuild.tla).
+///
+/// - [`Implicit`](Self::Implicit): no `schema { ... }` definition has been
+///   seen yet. `extend schema { op: T }` records explicit bindings while
+///   keeping default names (`Query`, `Mutation`, `Subscription`) active for
+///   any unbound operation.
+/// - [`Explicit`](Self::Explicit): a `schema { ... }` definition was seen;
+///   only explicitly declared root operations are bound, never default names.
+/// - [`Resolved`](Self::Resolved): `finish()` has applied defaults (if
+///   `Implicit`, only to `None` slots) and frozen the root bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootState<T> {
+    Implicit { roots: [Option<T>; 3] },
+    Explicit { roots: [Option<T>; 3] },
+    Resolved { roots: [Option<T>; 3] },
+}
+
+/// Events that advance [`RootState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootEvent<T> {
+    /// A `schema { ... }` definition was encountered.
+    SchemaDef,
+    /// A `schema { op: T }` or `extend schema { op: T }` root binding.
+    Bind(OperationType, T),
+    /// End of all documents: default object types `[Query, Mutation, Subscription]`.
+    Finish([Option<T>; 3]),
+}
+
+impl<T: Copy> RootState<T> {
+    pub(crate) const fn new() -> Self {
+        Self::Implicit {
+            roots: [None, None, None],
+        }
+    }
+
+    pub(crate) fn transition(self, event: RootEvent<T>) -> Self {
+        match (self, event) {
+            (Self::Implicit { roots } | Self::Explicit { roots }, RootEvent::SchemaDef) => {
+                Self::Explicit { roots }
+            }
+            (Self::Implicit { mut roots }, RootEvent::Bind(op, ty)) => {
+                roots[op_index(op)] = Some(ty);
+                Self::Implicit { roots }
+            }
+            (Self::Explicit { mut roots }, RootEvent::Bind(op, ty)) => {
+                roots[op_index(op)] = Some(ty);
+                Self::Explicit { roots }
+            }
+            (Self::Implicit { mut roots }, RootEvent::Finish(defaults)) => {
+                for i in 0..3 {
+                    if roots[i].is_none() {
+                        roots[i] = defaults[i];
+                    }
+                }
+                Self::Resolved { roots }
+            }
+            (Self::Explicit { roots }, RootEvent::Finish(_)) | (Self::Resolved { roots }, _) => {
+                Self::Resolved { roots }
+            }
+        }
+    }
+
+    pub(crate) const fn roots(&self) -> [Option<T>; 3] {
+        match *self {
+            Self::Implicit { roots } | Self::Explicit { roots } | Self::Resolved { roots } => roots,
+        }
+    }
+}
+
 /// The merged schema.
 #[derive(Debug, Default)]
 pub(crate) struct Model {
@@ -282,9 +371,10 @@ pub(crate) struct Model {
     /// Flat pool of all field arguments, indexed by [`Field::args`].
     pub(crate) all_args: Vec<InputValue>,
     index: FxHashMap<CompactStr, usize>,
+    /// Single source of truth for root operation bindings `[Query, Mutation, Subscription]`.
     roots: [Option<Sym>; 3],
-    /// A federation subgraph (links the federation spec or uses `@key`).
-    pub(crate) federated: bool,
+    /// Whether the schema is a federation subgraph, detected before merging.
+    pub(crate) federation: FederationMode,
 }
 
 /// The local names of the federation directives the generator reads.
@@ -394,6 +484,53 @@ fn federation_names(docs: &[(usize, ast::Document)]) -> (FederationNames, bool) 
     (names, linked)
 }
 
+/// Directives on a type definition or type extension.
+fn type_or_ext_directives(def: &ast::Definition) -> &[ast::Directive] {
+    match def {
+        ast::Definition::Type(t) => match t {
+            ast::TypeDefinition::Scalar(s) => &s.directives,
+            ast::TypeDefinition::Object(o) => &o.directives,
+            ast::TypeDefinition::Interface(i) => &i.directives,
+            ast::TypeDefinition::Union(u) => &u.directives,
+            ast::TypeDefinition::Enum(e) => &e.directives,
+            ast::TypeDefinition::InputObject(i) => &i.directives,
+        },
+        ast::Definition::TypeExtension(t) => match t {
+            ast::TypeExtension::Scalar(s) => &s.directives,
+            ast::TypeExtension::Object(o) => &o.directives,
+            ast::TypeExtension::Interface(i) => &i.directives,
+            ast::TypeExtension::Union(u) => &u.directives,
+            ast::TypeExtension::Enum(e) => &e.directives,
+            ast::TypeExtension::InputObject(i) => &i.directives,
+        },
+        _ => &[],
+    }
+}
+
+/// Detect federation mode and directive names across all documents before
+/// merging any type definitions, so skipping federation built-in types and
+/// recording `@external` do not depend on definition order.
+fn detect_federation(docs: &[(usize, ast::Document)]) -> (FederationNames, FederationMode) {
+    let (names, linked) = federation_names(docs);
+    if linked {
+        return (names, FederationMode::V2);
+    }
+    let has_v1_directive = docs
+        .iter()
+        .flat_map(|(_, d)| &d.definitions)
+        .flat_map(type_or_ext_directives)
+        .any(|d| {
+            let n = d.name.value.as_str();
+            is_one_of(&names.key, n) || is_one_of(&names.extends, n)
+        });
+    let mode = if has_v1_directive {
+        FederationMode::V1
+    } else {
+        FederationMode::Plain
+    };
+    (names, mode)
+}
+
 /// Types the federation transform adds (or that federation v1 subgraphs
 /// declare themselves); the generator leaves them alone.
 fn is_federation_type(name: &str) -> bool {
@@ -416,7 +553,7 @@ struct Builder<'a> {
     sources: &'a [Source<'a>],
     diags: Vec<Diagnostic>,
     source: usize,
-    explicit_roots: bool,
+    root_state: RootState<Sym>,
 }
 
 impl Model {
@@ -447,7 +584,7 @@ impl Model {
         if !diags.is_empty() {
             return (Self::default(), diags);
         }
-        let (names, linked) = federation_names(&docs);
+        let (names, federation) = detect_federation(&docs);
         let cap = total_defs + BUILTIN_SCALARS.len();
         let mut b = Builder {
             model: Self {
@@ -456,13 +593,13 @@ impl Model {
                 all_args: Vec::with_capacity(cap),
                 index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::default()),
                 roots: [None, None, None],
-                federated: linked,
+                federation,
             },
             names,
             sources,
             diags,
             source: 0,
-            explicit_roots: false,
+            root_state: RootState::new(),
         };
         for (i, doc) in docs {
             b.source = i;
@@ -492,18 +629,20 @@ impl Model {
         self.roots[op_index(op)].map(|sym| self.arena.get(sym))
     }
 
-    /// The operation `name` is the root type of, if any.
+    /// Is `name` bound to at least one root operation (`Query`, `Mutation`, or
+    /// `Subscription`)? Derived directly from [`Self::roots`].
     #[inline]
-    pub(crate) fn root_operation(&self, name: &str) -> Option<OperationType> {
-        if self.root(OperationType::Query) == Some(name) {
-            Some(OperationType::Query)
-        } else if self.root(OperationType::Mutation) == Some(name) {
-            Some(OperationType::Mutation)
-        } else if self.root(OperationType::Subscription) == Some(name) {
-            Some(OperationType::Subscription)
-        } else {
-            None
-        }
+    pub(crate) fn is_root(&self, name: &str) -> bool {
+        self.roots
+            .iter()
+            .any(|r| r.is_some_and(|sym| self.arena.get(sym) == name))
+    }
+
+    /// Is `name` bound as the root type for `op`? Derived directly from
+    /// [`Self::roots`].
+    #[inline]
+    pub(crate) fn is_root_op(&self, name: &str, op: OperationType) -> bool {
+        self.root(op) == Some(name)
     }
 }
 
@@ -536,11 +675,10 @@ impl Builder<'_> {
         for def in doc.definitions {
             match def {
                 ast::Definition::Schema(s) => {
-                    self.explicit_roots = true;
+                    self.root_state = self.root_state.transition(RootEvent::SchemaDef);
                     self.add_roots(s.root_operation_types);
                 }
                 ast::Definition::SchemaExtension(s) => {
-                    self.explicit_roots |= !s.root_operation_types.is_empty();
                     self.add_roots(s.root_operation_types);
                 }
                 ast::Definition::Type(t) => self.add_type(t),
@@ -553,7 +691,9 @@ impl Builder<'_> {
     fn add_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
             let sym = self.model.arena.push(r.named_type.value.as_str());
-            self.model.roots[op_index(r.operation_type)] = Some(sym);
+            self.root_state = self
+                .root_state
+                .transition(RootEvent::Bind(r.operation_type, sym));
         }
     }
 
@@ -561,7 +701,7 @@ impl Builder<'_> {
     /// another kind does not already exist. `None` for federation types.
     fn entry(&mut self, name: ast::Name, kind: Kind, definition: bool) -> Option<usize> {
         let key = name.value.as_str();
-        if self.model.federated && is_federation_type(key) {
+        if self.model.federation.is_federated() && is_federation_type(key) {
             return None;
         }
         let pos = self.pos(name.span);
@@ -605,15 +745,6 @@ impl Builder<'_> {
         self.model.index.insert(name.value, idx);
         self.model.types.push(t);
         Some(idx)
-    }
-
-    fn note_federation(&mut self, directives: &[ast::Directive]) {
-        if directives.iter().any(|d| {
-            let n = d.name.value.as_str();
-            is_one_of(&self.names.key, n) || is_one_of(&self.names.extends, n)
-        }) {
-            self.model.federated = true;
-        }
     }
 
     fn input_value(&mut self, v: ast::InputValueDefinition) -> InputValue {
@@ -755,7 +886,6 @@ impl Builder<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn add_body(&mut self, i: usize, body: Body) {
-        self.note_federation(&body.directives);
         for d in &body.directives {
             let dname = d.name.value.as_str();
             if dname == "oneOf" {
@@ -778,14 +908,19 @@ impl Builder<'_> {
             }
         }
         if !body.fields.is_empty() {
+            let is_federated = self.model.federation.is_federated();
             self.model.types[i].fields.reserve(body.fields.len());
             for f in body.fields {
                 let ty_pos = self.pos(f.ty.span());
                 let pos = self.pos(f.name.span);
-                let external = f
-                    .directives
-                    .iter()
-                    .any(|d| is_one_of(&self.names.external, d.name.value.as_str()));
+                // `@external` means something only in a federation subgraph: in
+                // a plain schema (one that declares the directive itself) the
+                // server treats it as any other directive, and so does
+                // classification.
+                let external = is_federated
+                    && f.directives
+                        .iter()
+                        .any(|d| is_one_of(&self.names.external, d.name.value.as_str()));
                 let args_start = self.model.all_args.len();
                 for a in f.arguments {
                     let arg = self.input_value(a);
@@ -911,41 +1046,21 @@ impl Builder<'_> {
                 self.model.types.push(t);
             }
         }
-        if !self.explicit_roots {
-            for (i, name) in ["Query", "Mutation", "Subscription"]
-                .into_iter()
-                .enumerate()
-            {
-                if let Some(&idx) = self.model.index.get(name)
-                    && self.model.types[idx].kind == Kind::Object
-                {
-                    self.model.roots[i] = Some(self.model.types[idx].name);
-                }
-            }
-        }
-        for (i, op) in [
-            OperationType::Query,
-            OperationType::Mutation,
-            OperationType::Subscription,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if let Some(sym) = self.model.roots[i]
-                && let Some(&idx) = self.model.index.get(self.model.arena.get(sym))
-            {
-                self.model.types[idx].root_op = Some(op);
-            }
-        }
-        // `@external` means something only in a federation subgraph: in a
-        // plain schema (one that declares the directive itself) the server
-        // treats it as any other directive, and so does classification.
-        if !self.model.federated {
-            for f in self.model.types.iter_mut().flat_map(|t| &mut t.fields) {
-                f.external = false;
-            }
-        }
-        if self.model.federated
+        let default_root = |name: &str| {
+            self.model
+                .index
+                .get(name)
+                .filter(|&&idx| self.model.types[idx].kind == Kind::Object)
+                .map(|&idx| self.model.types[idx].name)
+        };
+        let defaults = [
+            default_root("Query"),
+            default_root("Mutation"),
+            default_root("Subscription"),
+        ];
+        self.root_state = self.root_state.transition(RootEvent::Finish(defaults));
+        self.model.roots = self.root_state.roots();
+        if self.model.federation.is_federated()
             && let Some(query_sym) = self.model.roots[0]
             && let Some(&i) = self.model.index.get(self.model.arena.get(query_sym))
         {
@@ -1105,5 +1220,229 @@ impl Body {
             values: Vec::new(),
             input_fields: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    fn src(text: &str) -> Source<'_> {
+        Source {
+            name: Cow::Borrowed("s.graphql"),
+            text: Cow::Borrowed(text),
+            path: None,
+        }
+    }
+
+    /// Table-driven conformance test pinning `RootState::transition` to
+    /// `spec/ModelBuild.tla` for every `(state, event)` pair.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn root_state_transitions_agree_with_the_model() {
+        let defaults = [Some("Query"), Some("Mutation"), Some("Subscription")];
+        let cases: &[(RootState<&str>, RootEvent<&str>, RootState<&str>)] = &[
+            // Implicit state
+            (
+                RootState::Implicit {
+                    roots: [None, None, None],
+                },
+                RootEvent::SchemaDef,
+                RootState::Explicit {
+                    roots: [None, None, None],
+                },
+            ),
+            (
+                RootState::Implicit {
+                    roots: [None, Some("CustomM"), None],
+                },
+                RootEvent::SchemaDef,
+                RootState::Explicit {
+                    roots: [None, Some("CustomM"), None],
+                },
+            ),
+            (
+                RootState::Implicit {
+                    roots: [None, None, None],
+                },
+                RootEvent::Bind(OperationType::Mutation, "CustomM"),
+                RootState::Implicit {
+                    roots: [None, Some("CustomM"), None],
+                },
+            ),
+            (
+                RootState::Implicit {
+                    roots: [None, Some("CustomM"), None],
+                },
+                RootEvent::Finish(defaults),
+                RootState::Resolved {
+                    roots: [Some("Query"), Some("CustomM"), Some("Subscription")],
+                },
+            ),
+            (
+                RootState::Implicit {
+                    roots: [None, None, None],
+                },
+                RootEvent::Finish([Some("Query"), None, None]),
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+            ),
+            // Explicit state
+            (
+                RootState::Explicit {
+                    roots: [Some("CustomQ"), None, None],
+                },
+                RootEvent::SchemaDef,
+                RootState::Explicit {
+                    roots: [Some("CustomQ"), None, None],
+                },
+            ),
+            (
+                RootState::Explicit {
+                    roots: [Some("CustomQ"), None, None],
+                },
+                RootEvent::Bind(OperationType::Mutation, "CustomQ"),
+                RootState::Explicit {
+                    roots: [Some("CustomQ"), Some("CustomQ"), None],
+                },
+            ),
+            (
+                RootState::Explicit {
+                    roots: [Some("CustomQ"), None, None],
+                },
+                RootEvent::Finish(defaults),
+                RootState::Resolved {
+                    roots: [Some("CustomQ"), None, None],
+                },
+            ),
+            // Resolved state is absorbing
+            (
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+                RootEvent::SchemaDef,
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+            ),
+            (
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+                RootEvent::Bind(OperationType::Mutation, "M"),
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+            ),
+            (
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+                RootEvent::Finish(defaults),
+                RootState::Resolved {
+                    roots: [Some("Query"), None, None],
+                },
+            ),
+        ];
+
+        for &(start, event, expected) in cases {
+            assert_eq!(
+                start.transition(event),
+                expected,
+                "transition({start:?}, {event:?})"
+            );
+        }
+    }
+
+    fn permutations<T: Copy>(items: &[T]) -> Vec<Vec<T>> {
+        if items.is_empty() {
+            return vec![Vec::new()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let picked = rest.remove(i);
+            for mut p in permutations(&rest) {
+                p.insert(0, picked);
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Conformance test pinning `Model::build` to `spec/ModelBuild.tla` across
+    /// every permutation of SDL definitions.
+    #[test]
+    fn model_build_agrees_with_the_model_across_all_orders() {
+        // 1. Federation v1: `_Any`, `_Service`, `Query`, `Entity @key`, `extend schema { mutation: CustomM }`.
+        let fed_v1_defs = [
+            "scalar _Any",
+            "type _Service { sdl: String }",
+            "type Query { _service: _Service! ok: Boolean }",
+            "type Entity @key(fields: \"id\") { id: ID! ext: String @external }",
+            "extend schema { mutation: CustomM }\ntype CustomM { go: Boolean }",
+        ];
+        for perm in permutations(&fed_v1_defs) {
+            let sdl = perm.join("\n");
+            let (model, diags) = Model::build(&[src(&sdl)]);
+            assert!(diags.is_empty(), "diags {diags:?} for:\n{sdl}");
+            assert_eq!(model.federation, FederationMode::V1);
+            // FederationTypesAlwaysSkipped
+            assert!(model.get("_Any").is_none());
+            assert!(model.get("_Service").is_none());
+            // ImplicitQueryPreserved & SchemaExtensionRootPreserved
+            assert_eq!(model.root(OperationType::Query), Some("Query"));
+            assert_eq!(model.root(OperationType::Mutation), Some("CustomM"));
+            assert!(model.is_root("Query"));
+            assert!(model.is_root("CustomM"));
+            // ServiceFieldStripped
+            let q = model.get("Query").unwrap();
+            assert!(q.field("_service", &model.arena).is_none());
+            assert!(q.field("ok", &model.arena).is_some());
+            // `@external` kept in federation
+            let e = model.get("Entity").unwrap();
+            assert!(e.field("ext", &model.arena).unwrap().external);
+        }
+
+        // 2. Explicit `schema { query: CustomQ }` + `extend schema { mutation: CustomQ }`
+        //    alongside `type Query` and `type Mutation`: shared root recognized for both ops,
+        //    defaults ignored.
+        let shared_root_defs = [
+            "schema { query: CustomQ }",
+            "extend schema { mutation: CustomQ }",
+            "type CustomQ { ok: Boolean }",
+            "type Query { ignored: Int }",
+            "type Mutation { ignored: Int }",
+        ];
+        for perm in permutations(&shared_root_defs) {
+            let sdl = perm.join("\n");
+            let (model, diags) = Model::build(&[src(&sdl)]);
+            assert!(diags.is_empty(), "diags {diags:?} for:\n{sdl}");
+            assert_eq!(model.federation, FederationMode::Plain);
+            assert_eq!(model.root(OperationType::Query), Some("CustomQ"));
+            assert_eq!(model.root(OperationType::Mutation), Some("CustomQ"));
+            assert!(model.is_root("CustomQ"));
+            assert!(model.is_root_op("CustomQ", OperationType::Query));
+            assert!(model.is_root_op("CustomQ", OperationType::Mutation));
+            assert!(!model.is_root("Query"));
+            assert!(!model.is_root("Mutation"));
+        }
+
+        // 3. Plain schema with `@external` directive: `ExternalOnlyInFederation`.
+        let plain_sdl = "type Query { a: A }\ntype A { x: String @external }";
+        let (model, diags) = Model::build(&[src(plain_sdl)]);
+        assert!(diags.is_empty(), "diags {diags:?}");
+        assert_eq!(model.federation, FederationMode::Plain);
+        assert!(
+            !model
+                .get("A")
+                .unwrap()
+                .field("x", &model.arena)
+                .unwrap()
+                .external
+        );
     }
 }
