@@ -25,13 +25,12 @@ default = ["sse"]
 graphiql = []
 # Server-Sent Events (GraphQL over SSE, distinct connections mode) on the
 # `GraphQL` service, negotiated with `Accept: text/event-stream`. On by
-# default: it only adds tokio's timer (keep-alive comments), which every
-# axum server already links.
-sse = ["dep:tokio"]
+# default: it adds the SSE response body and keep-alive timer.
+sse = []
 # WebSocket subscriptions (`graphql-transport-ws`): `artemis_axum::ws`.
 # Off by default, like axum's own `ws` feature: it adds axum's WebSocket
 # stack (tokio-tungstenite, sha1, base64, hyper's upgrades).
-ws = ["axum/ws", "dep:tokio", "dep:futures-core", "dep:futures-sink"]
+ws = ["axum/ws", "dep:futures-core", "dep:futures-sink"]
 
 [dependencies]
 artemis-core = { workspace = true }
@@ -44,7 +43,7 @@ futures-sink = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true }
 tower = { workspace = true }
 
 [dev-dependencies]

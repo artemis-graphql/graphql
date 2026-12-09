@@ -342,14 +342,65 @@ streaming transports. "§" is the
   `MaxParts = 3` (62 before the buffer), all 9 probes reached. The framing
   is checked against the RFC text (see the module docs of
   `src/multipart.rs`, which quote it).
+- [`ExtractorResponse.tla`](ExtractorResponse.tla) (`ExtractorResponse.cfg`,
+  `Fixed = TRUE`) models `GraphQLRequest` (`src/extract.rs`) and
+  `GraphQLResponse` (`src/response.rs`) across handler mutations
+  (`request_mut`, `into_parts`, mutating `pub GraphQLResponse.response` /
+  `.format`, and re-wrapping via `GraphQLResponse::new`), complementing
+  `HttpRequest.tla`:
+  - `GraphQLRequest` carries an explicit `ExtractStage` (`Post`,
+    `SafeDecoded`, `SafePendingCheck`) instead of `get_check_pending: bool`,
+    so `execute` and `into_parts` both re-apply `MethodKind::Safe.restrict`
+    even after `request_mut()` replaces or widens the request (matching
+    `GraphQL::respond` after the context hook in `src/service.rs`). Pinned
+    by `extract::tests::extract_stage_from_decoded_is_pinned` and
+    `extract::tests::extract_stage_execute_step_is_pinned`.
+  - `GraphQLResponse` has no private `refused: Option<Failure>` shadow field;
+    early decode-time refusals in `GraphQLRequest::execute` construct the
+    `Response` with `OPERATION_NOT_ALLOWED_CODE` (`mutation_over_get_response`),
+    so `reply()`, `status()`, `content_format()`, and `IntoResponse` always
+    derive from the single source of truth `(&self.response, self.format)`.
+    Pinned by `response::tests::response_reply_table_matches_model`.
+  - Checked (3,900 distinct states, depth 6, all 11 probes reached):
+    `NoMutationOverSafeMethod`, `SafePartsRestricted`,
+    `StatusMatchesResponse`, `TwoTrackParity`, `RewrapPreservesStatus`,
+    `DataIs2xx`, `RequestErrorIs400`, `AllowIff405`,
+    `RefusedBodyMatchesStatus`, `NoStaleRefusedField`.
+- [`asis/ExtractorResponseAsIs.cfg`](asis/ExtractorResponseAsIs.cfg)
+  (`Fixed = FALSE`, 5,216 distinct states, depth 6) models the code before
+  those two machines were made explicit. It reports:
+  - `StatusMatchesResponse` and `RefusedBodyMatchesStatus` (R-1): mutating
+    `pub GraphQLResponse.response` on an early GET persisted-mutation refusal
+    left the private `refused: Some(Failure::MutationOverGet)` field stale,
+    emitting HTTP `405` + `Allow: POST` while serializing the mutated
+    `{"data":...}` or plain error body. Reproduced by
+    `tests/implicit_states.rs`
+    `extractor_response::r1_mutating_refused_response_updates_status_and_headers`.
+  - `TwoTrackParity` and `RewrapPreservesStatus` (R-2): early refusal in
+    `GraphQLRequest::execute` omitted `OPERATION_NOT_ALLOWED_CODE` while late
+    server refusal carried it, so `GraphQLResponse::new(resp.response, resp.format)`
+    silently downgraded an early `405` refusal to `400` without `Allow: POST`.
+    Reproduced by `tests/implicit_states.rs`
+    `extractor_response::r2_rewrapping_early_and_late_refusals_preserves_405_and_matches`.
+  - `NoMutationOverSafeMethod` and `SafePartsRestricted` (E-1, E-2, E-3):
+    `get_check_pending: bool` collapsed `Post` and inline-checked `Safe` GET
+    into `false` and discarded `MethodKind::Safe`, so replacing `*req.request_mut() = Request::new(...)`
+    before `execute()` (on an inline GET or a persisted GET with an opaque
+    resolver) or `into_parts()` let a GET execute a mutation (`200 OK`).
+    Reproduced by `tests/get_mutation_guard.rs`
+    `request_mut_replacement_keeps_the_get_mutation_restriction`.
 - [`asis/MultipartBodyAsIs.cfg`](asis/MultipartBodyAsIs.cfg)
-  (`Fixes = FALSE`): the body as PR #39 wrote it, which did not
-  watch the server's `Shutdown`. `ShutdownEnds` fails (T-1): a multipart
-  response whose deferred or streamed work never finishes kept
-  `axum::serve`'s graceful shutdown waiting, as SSE did before PR #37.
-  Reproduced by `tests/incremental.rs`
-  `multipart::shutdown_closes_an_open_multipart_response`. Fixed: the body
-  checks the `Shutdown` before the response stream (`PartEvent::Shutdown`,
+  (`Fixes = FALSE`): the body as PR #39 wrote it — and also the crate when
+  compiled with `--no-default-features` or `--no-default-features --features ws`
+  while `Shutdown`, `GraphQL::shutdown`, and `MultipartBody.shutdown` were
+  gated on `#[cfg(feature = "sse")]` (feature-gate drift). `ShutdownEnds`
+  fails (T-1): a multipart response whose deferred or streamed work never
+  finishes kept `axum::serve`'s graceful shutdown waiting, as SSE did before
+  PR #37. Reproduced by `tests/incremental.rs`
+  `multipart::shutdown_closes_an_open_multipart_response` (now unconditional,
+  running under `--no-default-features` and `--features ws` too). Fixed:
+  `Shutdown`, `GraphQL::shutdown`, and `MultipartBody`'s shutdown polling
+  are unconditional across all feature combinations (`PartEvent::Shutdown`,
   `Streaming --Shutdown--> Done` writing the close delimiter).
 - The `Accept` decision for incremental delivery was re-derived from the
   code for this pass, independently of `Negotiation.tla`'s table: only an
@@ -583,6 +634,9 @@ npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq
 npx --yes tla@0.0.11 -continue -config "$PWD/asis/MultipartBodyAsIs.cfg" MultipartBody.tla \
   | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
+npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/ExtractorResponseAsIs.cfg" ExtractorResponse.tla \
+  | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
 # shared-waker socket (ReadNoticed), then each probe (each "is violated").
@@ -601,8 +655,7 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that outcome (all 29 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
-`MultipartBody.cfg`; `ProbeKeptAfterClose` comes after the stage probes,
-so check it alone with a `.cfg` listing only it). `MultipartBodyNoRefCheck.cfg`
+`MultipartBody.cfg`, all 11 in `ExtractorResponse.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
@@ -651,7 +704,11 @@ probe. The others take seconds.
   stream and the keep-alive).
 - `MultipartBody.tla`: `part_transition` or `MultipartBody::poll_frame`
   change (including the order in which it checks shutdown and the response
-  stream), or the part framing changes.
+  stream), feature gates on `Shutdown` / `GraphQL::shutdown` / `MultipartBody`,
+  or the part framing changes.
+- `ExtractorResponse.tla`: `ExtractStage`, `GraphQLRequest::from_request` /
+  `request_mut` / `into_parts` / `execute`, `mutation_over_get_response`, or
+  `GraphQLResponse`'s fields / `reply` / `IntoResponse` change.
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
   `connection.rs`'s poll loop, or when operations are polled (only once
   the socket is ready) change.

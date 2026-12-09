@@ -276,6 +276,76 @@ async fn the_extractor_and_into_parts_answer_the_late_refusal_as_the_early_one()
     assert_eq!(bumps.load(Ordering::SeqCst), 0, "a mutation ran over GET");
 }
 
+/// E-1 / E-2 / E-3 (`spec/ExtractorResponse.tla`, `NoMutationOverSafeMethod` &
+/// `SafePartsRestricted`): a handler that uses `GraphQLRequest::request_mut()`
+/// to replace the `Request` (resetting `allowed_operations` to `ALL`) still
+/// cannot execute a mutation over GET/HEAD — neither via `execute()` on an
+/// inline-checked GET (E-1) or a persisted GET (E-2), nor via `into_parts()`
+/// (E-3).
+#[tokio::test]
+async fn request_mut_replacement_keeps_the_get_mutation_restriction() {
+    async fn replace_and_execute(
+        State(server): State<Server>,
+        mut request: GraphQLRequest,
+    ) -> GraphQLResponse {
+        *request.request_mut() = GqlRequest::new(BUMP);
+        request.execute(&server).await
+    }
+
+    async fn replace_with_persisted_and_execute(
+        State(server): State<Server>,
+        mut request: GraphQLRequest,
+    ) -> GraphQLResponse {
+        *request.request_mut() = GqlRequest::new("").document_id("bump-op");
+        request.execute(&server).await
+    }
+
+    async fn replace_and_into_parts(
+        State(server): State<Server>,
+        mut request: GraphQLRequest,
+    ) -> axum::response::Response {
+        *request.request_mut() = GqlRequest::new(BUMP);
+        let (req, format) = request.into_parts();
+        assert_eq!(
+            req.allowed_operations,
+            OperationTypes::ALL.without(OperationTypes::MUTATION)
+        );
+        let response = server.execute(req).await;
+        GraphQLResponse::new(response, format).into_response()
+    }
+
+    let bumps = Arc::new(AtomicUsize::new(0));
+    let server = server(&bumps);
+    let early = early_refusal(&GraphQL::new(server.clone()), "GET", GQL).await;
+
+    // E-1: inline GET (`SafeDecoded`) replaced with mutation via `request_mut()`.
+    let e1_app: Router = Router::new()
+        .route("/graphql", get(replace_and_execute))
+        .with_state(server.clone());
+    assert_eq!(
+        send(e1_app, req("GET", "/graphql?query=%7B%20hello%20%7D", GQL)).await,
+        early
+    );
+
+    // E-2: persisted GET (`SafePendingCheck`) replaced with opaque custom-resolved
+    // mutation via `request_mut()`.
+    let e2_app: Router = Router::new()
+        .route("/graphql", get(replace_with_persisted_and_execute))
+        .with_state(server.clone());
+    assert_eq!(send(e2_app, req("GET", LATE, GQL)).await, early);
+
+    // E-3: GET replaced via `request_mut()` then split with `into_parts()`.
+    let e3_app: Router = Router::new()
+        .route("/graphql", get(replace_and_into_parts))
+        .with_state(server.clone());
+    assert_eq!(
+        send(e3_app, req("GET", "/graphql?query=%7B%20hello%20%7D", GQL)).await,
+        early
+    );
+
+    assert_eq!(bumps.load(Ordering::SeqCst), 0, "a mutation ran over GET");
+}
+
 fn apq_ext(query: &str) -> String {
     format!(
         r#"{{"persistedQuery":{{"version":1,"sha256Hash":"{}"}}}}"#,

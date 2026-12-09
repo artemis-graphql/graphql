@@ -13,9 +13,11 @@ use tokio::sync::futures::OwnedNotified;
 /// request: when [triggered](Shutdown::trigger), every WebSocket connection
 /// of the `ws::GraphQLWs` services it was given to (feature `ws`) cancels
 /// its operations and closes with `1001 Going Away` (new connections close
-/// at once), and every event stream of the [`crate::GraphQL`] services it
-/// was given to (feature `sse`) ends with a `complete` event (a stream
-/// opened afterwards ends at once). Cloning shares the signal.
+/// at once), every `multipart/mixed` incremental response of the
+/// [`crate::GraphQL`] services it was given to ends with its close
+/// delimiter (one opened afterwards closes at once), and every event stream
+/// (feature `sse`) ends with a `complete` event (a stream opened afterwards
+/// ends at once). Cloning shares the signal.
 ///
 /// `axum::serve`'s graceful shutdown waits for in-flight HTTP responses,
 /// which a subscription's event stream never finishes by itself, and does
