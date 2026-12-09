@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
@@ -1145,6 +1145,188 @@ impl ParseResult {
     }
 }
 
+/// Lifecycle phase of parse-chain validation attribution.
+///
+/// Model-checked in `spec/ParseValidation.tla`; [`parse_validation_transition`]
+/// is pinned to that spec's transition table on every `(phase, event)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseValidationPhase {
+    /// No validated document is currently attributed (initial state, or the
+    /// latest returning layer produced an unvalidated `Ok` document).
+    Unvalidated,
+    /// A parse hook returned `Ok(doc)` with `validated: true`, and no enclosing
+    /// hook has downgraded, errored, or replaced that `Arc<ast::Document>`.
+    Validated,
+    /// The latest returning layer produced `Err(...)` (regardless of
+    /// `ParseResult::validated`), clearing any inner attribution so an
+    /// enclosing recovery hook cannot inherit a stale `validated_by`.
+    Error,
+}
+
+/// Event observed when a parse hook returns a [`ParseResult`].
+///
+/// Mirrors `ValidationEvents` in `spec/ParseValidation.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseValidationEvent {
+    /// Returned `Ok(doc)` with `validated: false`.
+    Unvalidated,
+    /// Returned `Ok(doc)` with `validated: true` and the exact same
+    /// `Arc<ast::Document>` allocation as the currently attributed document
+    /// (pass-through).
+    ValidatedSameDoc,
+    /// Returned `Ok(doc)` with `validated: true` for a document that is not
+    /// the currently attributed `Arc<ast::Document>` (initial cache hit,
+    /// upgrade from unvalidated/error, or document replacement).
+    ValidatedNewDoc,
+    /// Returned `Err(...)` (whether `validated` is `false` or `true`).
+    Error,
+}
+
+/// Action executed by [`ParseValidationState::on_hook_return`] for one
+/// `(phase, event)` transition.
+///
+/// Mirrors `ValidationTransition` in `spec/ParseValidation.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParseValidationAction {
+    /// Clear any stored attribution and enter `Unvalidated`.
+    ClearToUnvalidated,
+    /// Clear any stored attribution and enter `Error`.
+    ClearToError,
+    /// Keep the existing `Validated { by, doc }` attribution unchanged.
+    PreserveAttribution,
+    /// Attribute `Validated { by: idx, doc: Arc::downgrade(doc) }` to the
+    /// returning hook `idx`.
+    AttributeToHook,
+}
+
+/// Pure transition function of parse-chain validation attribution
+/// (`spec/ParseValidation.tla`).
+#[allow(clippy::match_same_arms)] // one row per row of the spec's table
+pub(crate) const fn parse_validation_transition(
+    phase: ParseValidationPhase,
+    event: ParseValidationEvent,
+) -> (ParseValidationPhase, ParseValidationAction) {
+    use ParseValidationAction as A;
+    use ParseValidationEvent as E;
+    use ParseValidationPhase as P;
+    match (phase, event) {
+        (P::Unvalidated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+        (P::Unvalidated, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
+        (P::Unvalidated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+        (P::Unvalidated, E::Error) => (P::Error, A::ClearToError),
+        (P::Validated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+        (P::Validated, E::ValidatedSameDoc) => (P::Validated, A::PreserveAttribution),
+        (P::Validated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+        (P::Validated, E::Error) => (P::Error, A::ClearToError),
+        (P::Error, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+        (P::Error, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
+        (P::Error, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+        (P::Error, E::Error) => (P::Error, A::ClearToError),
+    }
+}
+
+/// Explicit parse-chain validation attribution state threaded through
+/// [`NextParse`] inside [`run_parse_chain`].
+///
+/// Only [`Self::Validated`] carries a validator hook index and a [`Weak`]
+/// identity anchor for the exact `Arc<ast::Document>` that hook vouched for.
+/// Keeping the `Weak` alive prevents the `ArcInner` heap block from being
+/// reused at the same address (eliminating ABA false positives when an outer
+/// hook drops `doc_a` and allocates `doc_b`) and ensures `Arc::make_mut`
+/// allocates a distinct `Arc` address if an outer hook mutates a unique `Arc`.
+#[derive(Default)]
+pub(crate) enum ParseValidationState {
+    #[default]
+    Unvalidated,
+    Validated {
+        by: usize,
+        doc: Weak<ast::Document>,
+    },
+    Error,
+}
+
+impl ParseValidationState {
+    #[inline]
+    pub(crate) const fn phase(&self) -> ParseValidationPhase {
+        match self {
+            Self::Unvalidated => ParseValidationPhase::Unvalidated,
+            Self::Validated { .. } => ParseValidationPhase::Validated,
+            Self::Error => ParseValidationPhase::Error,
+        }
+    }
+
+    /// The attributed validator hook index, present iff in [`Self::Validated`].
+    #[inline]
+    pub(crate) const fn validated_by(&self) -> Option<usize> {
+        match self {
+            Self::Validated { by, .. } => Some(*by),
+            Self::Unvalidated | Self::Error => None,
+        }
+    }
+
+    /// Record the default parser's outcome at the bottom of the parse chain.
+    #[inline]
+    pub(crate) fn on_default_parse(&mut self, is_ok: bool) {
+        let event = if is_ok {
+            ParseValidationEvent::Unvalidated
+        } else {
+            ParseValidationEvent::Error
+        };
+        let (next_phase, action) = parse_validation_transition(self.phase(), event);
+        match action {
+            ParseValidationAction::ClearToUnvalidated => *self = Self::Unvalidated,
+            ParseValidationAction::ClearToError => *self = Self::Error,
+            ParseValidationAction::PreserveAttribution | ParseValidationAction::AttributeToHook => {
+                unreachable!("default parser never produces a validated event")
+            }
+        }
+        debug_assert_eq!(self.phase(), next_phase);
+    }
+
+    /// Classify a returning parse hook's [`ParseResult`] against the current
+    /// state and apply [`parse_validation_transition`].
+    #[inline]
+    pub(crate) fn on_hook_return(&mut self, idx: usize, result: &ParseResult) {
+        const {
+            assert!(
+                size_of::<ast::Document>() > 0,
+                "Weak::as_ptr identity check requires non-ZST ast::Document"
+            );
+        }
+        let event = match (&result.result, result.validated) {
+            (Err(_), _) => ParseValidationEvent::Error,
+            (Ok(_), false) => ParseValidationEvent::Unvalidated,
+            (Ok(doc), true) => match self {
+                Self::Validated { doc: prev, .. }
+                    if std::ptr::eq(prev.as_ptr(), Arc::as_ptr(doc)) =>
+                {
+                    ParseValidationEvent::ValidatedSameDoc
+                }
+                _ => ParseValidationEvent::ValidatedNewDoc,
+            },
+        };
+        let (next_phase, action) = parse_validation_transition(self.phase(), event);
+        match action {
+            ParseValidationAction::ClearToUnvalidated => {
+                *self = Self::Unvalidated;
+            }
+            ParseValidationAction::ClearToError => {
+                *self = Self::Error;
+            }
+            ParseValidationAction::PreserveAttribution => {}
+            ParseValidationAction::AttributeToHook => {
+                if let Ok(doc) = &result.result {
+                    *self = Self::Validated {
+                        by: idx,
+                        doc: Arc::downgrade(doc),
+                    };
+                }
+            }
+        }
+        debug_assert_eq!(self.phase(), next_phase);
+    }
+}
+
 /// Continuation invoking the next [`Instrumentation::wrap_parse`] layer or the
 /// default GraphQL parser.
 pub struct NextParse<'a> {
@@ -1152,7 +1334,7 @@ pub struct NextParse<'a> {
     states: &'a RequestStates,
     index: usize,
     parse_mask: u64,
-    validated_by: &'a Cell<Option<usize>>,
+    validation: &'a Cell<ParseValidationState>,
 }
 
 impl<'a> NextParse<'a> {
@@ -1166,7 +1348,7 @@ impl<'a> NextParse<'a> {
             InstrumentationPhases::PARSE,
         );
         if idx >= self.instrumentations.len() {
-            return match ast::parse(ctx.source).into_result() {
+            let result = match ast::parse(ctx.source).into_result() {
                 Ok(doc) => ParseResult::parsed(Arc::new(doc)),
                 Err(parse_errs) => ParseResult::errors(
                     parse_errs
@@ -1175,6 +1357,10 @@ impl<'a> NextParse<'a> {
                         .collect(),
                 ),
             };
+            let mut state = self.validation.take();
+            state.on_default_parse(result.is_ok());
+            self.validation.set(state);
+            return result;
         }
         let inst = &self.instrumentations[idx];
         inst.on_parse_start(ctx.source);
@@ -1186,12 +1372,12 @@ impl<'a> NextParse<'a> {
                 states: self.states,
                 index: idx + 1,
                 parse_mask: self.parse_mask,
-                validated_by: self.validated_by,
+                validation: self.validation,
             },
         );
-        if result.validated && self.validated_by.get().is_none() {
-            self.validated_by.set(Some(idx));
-        }
+        let mut state = self.validation.take();
+        state.on_hook_return(idx, &result);
+        self.validation.set(state);
         match &result.result {
             Ok(_) => inst.on_parse_end(&[]),
             Err(errs) => inst.on_parse_end(errs),
@@ -2288,15 +2474,16 @@ pub(crate) fn start_request_ref<'a>(
 }
 
 /// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`),
-/// returning the parse result together with the index of the layer that marked
-/// it validated (when `result.validated` is `true`).
+/// returning the parse result together with the index of the layer that vouched
+/// for the final document as validated (`Some(idx)` iff `result.result.is_ok()`
+/// and `result.validated`).
 pub(crate) fn run_parse_chain<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
     states: &'a RequestStates,
     parse_mask: u64,
 ) -> (ParseResult, Option<usize>) {
-    let validated_by = Cell::new(None);
+    let validation = Cell::new(ParseValidationState::Unvalidated);
     let ctx = ParseContext {
         schema,
         source: &request.query,
@@ -2310,10 +2497,12 @@ pub(crate) fn run_parse_chain<'a>(
         states,
         index: 0,
         parse_mask,
-        validated_by: &validated_by,
+        validation: &validation,
     }
     .run(ctx);
-    (res, validated_by.get())
+    let validated_by = validation.into_inner().validated_by();
+    debug_assert_eq!(validated_by.is_some(), res.result.is_ok() && res.validated);
+    (res, validated_by)
 }
 
 /// Run the validation hook chain (`on_validate_start` / `wrap_validate` /
@@ -4261,5 +4450,132 @@ mod arc_unwrap_tests {
         assert_eq!(Arc::as_ptr(&from_dyn).cast::<()>(), dyn_ptr);
         assert_eq!(Arc::strong_count(&concrete), 2);
         assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every row of `parse_validation_transition` against
+    /// `ValidationTransition(p, ev)` in `spec/ParseValidation.tla`.
+    #[test]
+    fn parse_validation_transition_agrees_with_spec_on_every_pair() {
+        use ParseValidationAction as A;
+        use ParseValidationEvent as E;
+        use ParseValidationPhase as P;
+
+        let spec_table: &[(P, E, P, A)] = &[
+            (
+                P::Unvalidated,
+                E::Unvalidated,
+                P::Unvalidated,
+                A::ClearToUnvalidated,
+            ),
+            (
+                P::Unvalidated,
+                E::ValidatedSameDoc,
+                P::Validated,
+                A::AttributeToHook,
+            ),
+            (
+                P::Unvalidated,
+                E::ValidatedNewDoc,
+                P::Validated,
+                A::AttributeToHook,
+            ),
+            (P::Unvalidated, E::Error, P::Error, A::ClearToError),
+            (
+                P::Validated,
+                E::Unvalidated,
+                P::Unvalidated,
+                A::ClearToUnvalidated,
+            ),
+            (
+                P::Validated,
+                E::ValidatedSameDoc,
+                P::Validated,
+                A::PreserveAttribution,
+            ),
+            (
+                P::Validated,
+                E::ValidatedNewDoc,
+                P::Validated,
+                A::AttributeToHook,
+            ),
+            (P::Validated, E::Error, P::Error, A::ClearToError),
+            (
+                P::Error,
+                E::Unvalidated,
+                P::Unvalidated,
+                A::ClearToUnvalidated,
+            ),
+            (
+                P::Error,
+                E::ValidatedSameDoc,
+                P::Validated,
+                A::AttributeToHook,
+            ),
+            (
+                P::Error,
+                E::ValidatedNewDoc,
+                P::Validated,
+                A::AttributeToHook,
+            ),
+            (P::Error, E::Error, P::Error, A::ClearToError),
+        ];
+
+        let all_phases = [P::Unvalidated, P::Validated, P::Error];
+        let all_events = [
+            E::Unvalidated,
+            E::ValidatedSameDoc,
+            E::ValidatedNewDoc,
+            E::Error,
+        ];
+        assert_eq!(spec_table.len(), all_phases.len() * all_events.len());
+
+        for &(phase, event, expected_next, expected_action) in spec_table {
+            assert_eq!(
+                parse_validation_transition(phase, event),
+                (expected_next, expected_action),
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_validation_state_detects_drop_realloc_and_make_mut() {
+        let mut state = ParseValidationState::Unvalidated;
+
+        // Inner hook (2) produces a unique validated Arc<Document>.
+        let doc_a = Arc::new(ast::parse("{ a }").into_result().expect("valid"));
+        let res_inner = ParseResult::validated(doc_a);
+        state.on_hook_return(2, &res_inner);
+        assert_eq!(state.phase(), ParseValidationPhase::Validated);
+        assert_eq!(state.validated_by(), Some(2));
+
+        // Pass-through of the exact same Arc preserves inner attribution (2).
+        state.on_hook_return(1, &res_inner);
+        assert_eq!(state.validated_by(), Some(2));
+
+        // Dropping `res_inner` while `state` holds a `Weak` prevents address reuse
+        // (ABA); allocating a fresh Arc must re-attribute to hook 0.
+        drop(res_inner);
+        let doc_b = Arc::new(ast::parse("{ b }").into_result().expect("valid"));
+        let mut res_outer = ParseResult::validated(doc_b);
+        state.on_hook_return(0, &res_outer);
+        assert_eq!(state.phase(), ParseValidationPhase::Validated);
+        assert_eq!(state.validated_by(), Some(0));
+
+        // Calling `Arc::make_mut` on the unique `Arc` while `state` holds a `Weak`
+        // forces a new `ArcInner` allocation, so returning it re-attributes.
+        let mut state2 = ParseValidationState::Unvalidated;
+        state2.on_hook_return(2, &res_outer);
+        assert_eq!(state2.validated_by(), Some(2));
+        if let Ok(doc_arc) = &mut res_outer.result {
+            let _mut_doc = Arc::make_mut(doc_arc);
+        }
+        state2.on_hook_return(0, &res_outer);
+        assert_eq!(state2.validated_by(), Some(0));
     }
 }

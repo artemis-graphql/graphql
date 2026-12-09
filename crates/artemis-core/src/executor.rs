@@ -2242,7 +2242,9 @@ pub(crate) fn parse_query_uninstrumented(query: &str) -> Result<ast::Document, E
 
 /// Parse `request.query`, running the parse hooks; a syntax error is a
 /// request error. Returns `(document, validated_by)` where `validated_by` is
-/// `Some(index)` if the parse hook at `index` returned [`crate::ParseResult::validated`].
+/// `Some(index)` if the parse hook at `index` vouched for the final document
+/// with [`crate::ParseResult::validated`] (and no enclosing hook downgraded,
+/// errored, or replaced it).
 // A request error is the response itself, returned once per request.
 #[allow(clippy::result_large_err)]
 pub(crate) fn parse_request(
@@ -2256,6 +2258,10 @@ pub(crate) fn parse_request(
     }
 
     let (parsed, validated_by) = run_parse_chain(schema, request, states, masks.parse);
+    debug_assert_eq!(
+        validated_by.is_some(),
+        parsed.result.is_ok() && parsed.validated
+    );
     match parsed.result {
         Ok(doc) => Ok((ParsedDoc::Shared(doc), validated_by)),
         Err(errors) => Err(ExecutionResponse::from_errors(errors)),
