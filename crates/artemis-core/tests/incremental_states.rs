@@ -431,3 +431,590 @@ async fn a_running_group_cancelled_by_failures_closes_its_hooks() {
         "no second close on drop"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Stream batch handoff across `wrap_execute` `.await`
+// (`spec/StreamBatchHandoff.tla`, `src/incremental/exec.rs`)
+// ---------------------------------------------------------------------------
+
+/// Polls an inner future once. If it returns `Poll::Pending`, drops it
+/// immediately and returns `None`; if it completes on the first poll, returns
+/// `Some(output)`.
+struct PollOnceOrCancel<F>(Option<F>);
+
+impl<F: Future + Unpin> Future for PollOnceOrCancel<F> {
+    type Output = Option<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut fut = self.0.take().expect("polled after completion");
+        match Pin::new(&mut fut).poll(cx) {
+            Poll::Ready(out) => Poll::Ready(Some(out)),
+            Poll::Pending => {
+                drop(fut);
+                Poll::Ready(None)
+            }
+        }
+    }
+}
+
+/// Polls an inner future under `std::panic::catch_unwind`, turning a panic
+/// unwind into `Err(())`.
+struct CatchUnwindFuture<F>(F);
+
+impl<F: Future + Unpin> Future for CatchUnwindFuture<F> {
+    type Output = Result<F::Output, ()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Pin::new(&mut self.0).poll(cx)
+        }));
+        match res {
+            Ok(Poll::Ready(out)) => Poll::Ready(Ok(out)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(_) => Poll::Ready(Err(())),
+        }
+    }
+}
+
+/// Regression test for `StreamBatchHandoffAsIs` (`NoPanic` violation):
+/// an async `wrap_execute` hook polls `next.run(ctx)` once on a pending async
+/// `@stream` batch (past taking `StreamRecord`), drops the inner future on
+/// `Poll::Pending`, and returns a fallback `ExecutionResponse`.
+///
+/// As-is: `run_stream_batch_instrumented` saw `(record_in: None, out_slot: None)`
+/// and panicked with `"stream record still present after short-circuit"`.
+#[tokio::test]
+async fn wrap_execute_cancelling_pending_async_stream_batch_does_not_panic() {
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, NextExecute,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct CancelStreamBatch {
+        calls: AtomicUsize,
+        cancelled: AtomicBool,
+    }
+
+    impl Instrumentation for CancelStreamBatch {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                // Pass through the initial execution.
+                return ExecuteControl::Continue(ctx, next);
+            }
+            ExecuteControl::future(async move {
+                let inner = next.run(ctx);
+                if let Some(resp) = PollOnceOrCancel(Some(inner)).await {
+                    resp
+                } else {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    let mut resp =
+                        ExecutionResponse::new(Some(Value::List(vec![Value::Int(99)])), Vec::new());
+                    resp.extensions
+                        .insert("fallback".to_owned(), Value::Boolean(true));
+                    resp
+                }
+            })
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let source_dropped = Arc::clone(&dropped);
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { items: [Int!] }")
+        .incremental_delivery(true)
+        .sync_list_stream("Query", "items", move |_| {
+            Ok(endless(Arc::clone(&source_dropped)))
+        })
+        .build()
+        .unwrap();
+
+    let hook = Arc::new(CancelStreamBatch {
+        calls: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+    });
+    let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) }");
+    req.instrumentations.push(hook.clone());
+
+    let mut stream = execute_incremental(&schema, req).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(payload) = stream.next().await {
+        out.push(payload.to_json_string());
+    }
+
+    assert_well_formed(&out);
+    assert!(
+        hook.cancelled.load(Ordering::SeqCst),
+        "wrapper must have polled and cancelled the pending stream batch"
+    );
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "cancelling the inner future must drop the underlying ItemStream"
+    );
+    assert_eq!(
+        out,
+        [
+            r#"{"data":{"items":[]},"pending":[{"id":"0","path":["items"]}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"0","items":[99]}],"completed":[{"id":"0"}],"hasNext":false,"extensions":{"fallback":true}}"#,
+        ]
+    );
+}
+
+/// Regression test for `StreamBatchHandoffAsIs` (`NoPanic` violation) on both
+/// `StreamSource::Sync` and `StreamSource::SyncScoped` batches whose item field
+/// resolver suspends: polling `next.run(ctx)` once takes `StreamRecord`,
+/// suspends on the async item resolver, and dropping the inner future must not
+/// panic at collection.
+#[tokio::test]
+async fn wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic() {
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, LocalContextTree,
+        LocalContextUpdate, NextExecute, ResolvedValue,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct CancelSyncBatch {
+        calls: AtomicUsize,
+        cancelled: AtomicBool,
+    }
+
+    impl Instrumentation for CancelSyncBatch {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return ExecuteControl::Continue(ctx, next);
+            }
+            ExecuteControl::future(async move {
+                let inner = next.run(ctx);
+                if let Some(resp) = PollOnceOrCancel(Some(inner)).await {
+                    resp
+                } else {
+                    self.cancelled.store(true, Ordering::SeqCst);
+                    ExecutionResponse::new(None, Vec::new())
+                }
+            })
+        }
+    }
+
+    for scoped in [false, true] {
+        let resolver_dropped = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&resolver_dropped);
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Item { id: Int! slow: String } type Query { items: [Item!] }")
+            .incremental_delivery(true)
+            .sync_scoped_resolver("Query", "items", move |_| {
+                let val = Value::List(vec![Value::object([("id", Value::Int(1))])]);
+                if scoped {
+                    let tree = LocalContextTree::List(Box::new([Some(LocalContextTree::scoped(
+                        LocalContextUpdate::extend(7u32),
+                    ))]));
+                    Ok(ResolvedValue::with_tree(val, Some(Box::new(tree))))
+                } else {
+                    Ok(ResolvedValue::new(val))
+                }
+            })
+            .async_resolver("Item", "slow", move |_| {
+                let guard = DropFlag(Arc::clone(&flag));
+                async move {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                    Ok(Value::from("never"))
+                }
+            })
+            .build()
+            .unwrap();
+
+        let hook = Arc::new(CancelSyncBatch {
+            calls: AtomicUsize::new(0),
+            cancelled: AtomicBool::new(false),
+        });
+        let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) { id slow } }");
+        req.instrumentations.push(hook.clone());
+
+        let mut stream = execute_incremental(&schema, req).await.unwrap();
+        let mut out = Vec::new();
+        while let Some(payload) = stream.next().await {
+            out.push(payload.to_json_string());
+        }
+
+        assert_well_formed(&out);
+        assert!(hook.cancelled.load(Ordering::SeqCst));
+        assert!(
+            resolver_dropped.load(Ordering::SeqCst),
+            "cancelling the inner future (scoped={scoped}) must drop the pending item resolver"
+        );
+        assert_eq!(
+            out,
+            [
+                r#"{"data":{"items":[]},"pending":[{"id":"0","path":["items"]}],"hasNext":true}"#,
+                r#"{"completed":[{"id":"0"}],"hasNext":false}"#,
+            ]
+        );
+    }
+}
+
+/// Regression test for `StreamBatchHandoffAsIs` (`NoPanic` violation) when a
+/// `wrap_execute` middleware catches a panic unwind from `run_stream_batch_body`
+/// and returns a fallback `ExecutionResponse`.
+#[tokio::test]
+async fn wrap_execute_catching_panic_in_stream_batch_does_not_panic() {
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, NextExecute,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct CatchStreamPanic {
+        calls: AtomicUsize,
+        caught: AtomicBool,
+    }
+
+    impl Instrumentation for CatchStreamPanic {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return ExecuteControl::Continue(ctx, next);
+            }
+            ExecuteControl::future(async move {
+                if let Ok(resp) = CatchUnwindFuture(next.run(ctx)).await {
+                    resp
+                } else {
+                    self.caught.store(true, Ordering::SeqCst);
+                    ExecutionResponse::new(
+                        Some(Value::List(vec![Value::object([("id", Value::Int(-1))])])),
+                        Vec::new(),
+                    )
+                }
+            })
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Item { id: Int! boom: String } type Query { items: [Item!] }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![Value::object([("id", Value::Int(1))])]))
+        })
+        .async_resolver("Item", "boom", |_| async {
+            YieldOnce(false).await;
+            panic!("boom inside stream batch");
+        })
+        .build()
+        .unwrap();
+
+    let hook = Arc::new(CatchStreamPanic {
+        calls: AtomicUsize::new(0),
+        caught: AtomicBool::new(false),
+    });
+    let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) { id boom } }");
+    req.instrumentations.push(hook.clone());
+
+    let mut stream = execute_incremental(&schema, req).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(payload) = stream.next().await {
+        out.push(payload.to_json_string());
+    }
+
+    assert_well_formed(&out);
+    assert!(hook.caught.load(Ordering::SeqCst));
+    assert_eq!(
+        out,
+        [
+            r#"{"data":{"items":[]},"pending":[{"id":"0","path":["items"]}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"0","items":[{"id":-1}]}],"completed":[{"id":"0"}],"hasNext":false}"#,
+        ]
+    );
+}
+
+/// Verifies both sync `ExecuteControl::Respond` short-circuit and calling
+/// `next.run(ctx)` without polling it: the `Pending` `StreamRecord` and its
+/// `ItemStream` are dropped cleanly and the stream completes as exhausted.
+#[tokio::test]
+async fn wrap_execute_short_circuit_and_unpolled_future_drop_stream_record_cleanly() {
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, ExecutionResponse, Instrumentation, NextExecute,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct ShortCircuitStream {
+        calls: AtomicUsize,
+        call_next_without_polling: bool,
+    }
+
+    impl Instrumentation for ShortCircuitStream {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return ExecuteControl::Continue(ctx, next);
+            }
+            if self.call_next_without_polling {
+                ExecuteControl::future(async move {
+                    let unpolled = next.run(ctx);
+                    drop(unpolled);
+                    ExecutionResponse::new(Some(Value::List(vec![Value::Int(7)])), Vec::new())
+                })
+            } else {
+                ExecuteControl::Respond(ExecutionResponse::new(
+                    Some(Value::List(vec![Value::Int(5)])),
+                    Vec::new(),
+                ))
+            }
+        }
+    }
+
+    for call_next_without_polling in [false, true] {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source_dropped = Arc::clone(&dropped);
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { items: [Int!] }")
+            .incremental_delivery(true)
+            .sync_list_stream("Query", "items", move |_| {
+                Ok(endless(Arc::clone(&source_dropped)))
+            })
+            .build()
+            .unwrap();
+
+        let hook = Arc::new(ShortCircuitStream {
+            calls: AtomicUsize::new(0),
+            call_next_without_polling,
+        });
+        let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) }");
+        req.instrumentations.push(hook);
+
+        let mut stream = execute_incremental(&schema, req).await.unwrap();
+        let mut out = Vec::new();
+        while let Some(payload) = stream.next().await {
+            out.push(payload.to_json_string());
+        }
+
+        assert_well_formed(&out);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "short-circuit (unpolled={call_next_without_polling}) must drop ItemStream"
+        );
+        let expected_item = if call_next_without_polling { 7 } else { 5 };
+        assert_eq!(
+            out,
+            [
+                r#"{"data":{"items":[]},"pending":[{"id":"0","path":["items"]}],"hasNext":true}"#,
+                &format!(
+                    r#"{{"incremental":[{{"id":"0","items":[{expected_item}]}}],"completed":[{{"id":"0"}}],"hasNext":false}}"#
+                ),
+            ]
+        );
+    }
+}
+
+/// Verifies normal completion through async `wrap_execute`: multi-batch
+/// `BatchEnd::More` continuation and nested `@defer` records discovered inside
+/// streamed items are preserved accurately.
+#[tokio::test]
+async fn wrap_execute_async_stream_completion_preserves_continuation_and_records() {
+    use artemis_core::{
+        ExecuteContext, ExecuteControl, Instrumentation, NextExecute, subscription,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    struct PassThroughAndTag {
+        batch_calls: AtomicUsize,
+    }
+
+    impl Instrumentation for PassThroughAndTag {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            let n = self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return ExecuteControl::Continue(ctx, next);
+            }
+            ExecuteControl::future(async move {
+                let mut resp = next.run(ctx).await;
+                resp.extensions
+                    .insert(format!("batch{n}"), Value::Boolean(true));
+                resp
+            })
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Item { id: Int! extra: String } type Query { items: [Item!] }")
+        .incremental_delivery(true)
+        .sync_list_stream("Query", "items", |_| {
+            let vals = vec![
+                Ok(Value::object([("id", Value::Int(1))])),
+                Ok(Value::object([("id", Value::Int(2))])),
+            ];
+            Ok(item_stream(subscription::iter(vals)))
+        })
+        .async_resolver("Item", "extra", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            async move {
+                YieldOnce(false).await;
+                Ok(Value::from(format!("e{id}")))
+            }
+        })
+        .build()
+        .unwrap();
+
+    let hook = Arc::new(PassThroughAndTag {
+        batch_calls: AtomicUsize::new(0),
+    });
+    let mut req = ExecutionRequest::new(
+        r#"{ items @stream(initialCount: 0) { id ... @defer(label: "d") { extra } } }"#,
+    );
+    req.instrumentations.push(hook.clone());
+
+    let mut stream = execute_incremental(&schema, req).await.unwrap();
+    let mut out = Vec::new();
+    while let Some(payload) = stream.next().await {
+        out.push(payload.to_json_string());
+    }
+
+    assert_well_formed(&out);
+    let joined = out.join("\n");
+    assert!(joined.contains(r#""id":1"#), "{out:?}");
+    assert!(joined.contains(r#""id":2"#), "{out:?}");
+    assert!(joined.contains(r#""extra":"e1""#), "{out:?}");
+    assert!(joined.contains(r#""extra":"e2""#), "{out:?}");
+    assert!(joined.contains(r#""batch1":true"#), "{out:?}");
+    assert!(joined.contains(r#""batch2":true"#), "{out:?}");
+}
+
+/// Verifies `OuterDrop` in `Completed` phase (`StreamBatchHandoff::Completed`
+/// holding `BatchEnd::More(record)`): if the consumer drops the response stream
+/// while `wrap_execute` is suspended after `next.run(ctx).await` finished, the
+/// held `StreamRecord` and its `ItemStream` are dropped cleanly.
+#[tokio::test]
+async fn dropping_stream_while_wrap_execute_awaits_after_body_drops_item_stream() {
+    use artemis_core::{ExecuteContext, ExecuteControl, Instrumentation, NextExecute};
+    use std::sync::atomic::AtomicUsize;
+
+    struct OneThenPending {
+        yielded: bool,
+        dropped: Arc<AtomicBool>,
+    }
+    impl Stream for OneThenPending {
+        type Item = Result<Value, FieldError>;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.yielded {
+                Poll::Pending
+            } else {
+                self.yielded = true;
+                Poll::Ready(Some(Ok(Value::Int(1))))
+            }
+        }
+    }
+    impl Drop for OneThenPending {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct SuspendAfterBody {
+        calls: AtomicUsize,
+        reached_after_body: AtomicBool,
+    }
+    impl Instrumentation for SuspendAfterBody {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteControl<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                return ExecuteControl::Continue(ctx, next);
+            }
+            ExecuteControl::future(async move {
+                let resp = next.run(ctx).await;
+                // Body has now written `Completed { end: BatchEnd::More(rec), .. }`.
+                self.reached_after_body.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+                resp
+            })
+        }
+    }
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let source_dropped = Arc::clone(&dropped);
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { items: [Int!] }")
+        .incremental_delivery(true)
+        .sync_list_stream("Query", "items", move |_| {
+            Ok(item_stream(OneThenPending {
+                yielded: false,
+                dropped: Arc::clone(&source_dropped),
+            }))
+        })
+        .build()
+        .unwrap();
+
+    let hook = Arc::new(SuspendAfterBody {
+        calls: AtomicUsize::new(0),
+        reached_after_body: AtomicBool::new(false),
+    });
+    let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) }");
+    req.instrumentations.push(hook.clone());
+
+    let mut stream = execute_incremental(&schema, req).await.unwrap();
+    // Consume initial payload.
+    let first = stream
+        .next()
+        .await
+        .expect("initial payload")
+        .to_json_string();
+    assert_eq!(
+        first,
+        r#"{"data":{"items":[]},"pending":[{"id":"0","path":["items"]}],"hasNext":true}"#
+    );
+
+    // Poll once to drive the first stream batch through `BodyFinish` into the
+    // post-body `.await`.
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    assert!(
+        hook.reached_after_body.load(Ordering::SeqCst),
+        "stream batch body must have completed into StreamBatchHandoff::Completed"
+    );
+    assert!(
+        !dropped.load(Ordering::SeqCst),
+        "ItemStream is still held in Completed(BatchEnd::More)"
+    );
+
+    // Dropping the response stream drops `StreamBatchHandoff::Completed`,
+    // releasing `BatchEnd::More(record)` and its `ItemStream`.
+    drop(stream);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "dropping outer stream in Completed phase must drop ItemStream"
+    );
+}

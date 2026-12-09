@@ -2,7 +2,7 @@
 \* Explicit canonical state machine for `@stream` list splitting and batch
 \* continuation with `LocalContext` in `crates/artemis-core/src/incremental/exec.rs`:
 \*   - `stream_split_plan` (12-row table over `(StreamSplitMode, LocalPresence, LocalPresence)`)
-\*   - `stream_batch_transition` (32-pair table over `(StreamSourceKind, StreamBatchEvent)`)
+\*   - `stream_batch_transition` (36-pair table over `(StreamSourceKind, StreamBatchEvent)`)
 \*   - `split_sync_list`, `canonicalize_item_locals`, `canonicalize_single_item_local`
 \*   - `pull_sync_source`, `pull_async_ready`, `finish_stream_batch`
 \*   - `start_stream_batch`, `run_stream_batch`, `run_stream_batch_body`
@@ -151,11 +151,11 @@ SplitPlan(mode, prefixPres, tailPres) ==
 
 \* ---------------------------------------------------------------------------
 \* EXPLICIT TRANSITION TABLE 2: stream_batch_transition (exec.rs)
-\* Exact 32-pair table over (StreamSourceKind, StreamBatchEvent).
+\* Exact 36-pair table over (StreamSourceKind, StreamBatchEvent).
 \* Returns "Invalid" for impossible pairs (Rust returns None).
 \* ---------------------------------------------------------------------------
 BatchTransition(srcKind, ev) ==
-    IF ev = "WrapShortCircuit" THEN "FinishExhausted"
+    IF ev \in {"WrapShortCircuit", "WrapCancelled"} THEN "FinishExhausted"
     ELSE IF srcKind = "Empty" THEN
         IF ev = "SyncItemsOk" THEN "FinishExhausted"
         ELSE "Invalid"
@@ -202,6 +202,7 @@ VARIABLES
     delivered,              \* Seq([idx |-> 1..MaxItems, listCtx |-> ..., itemCtx |-> ...])
     failed,                 \* BOOLEAN
     shortCircuited,         \* BOOLEAN
+    wrapCancelled,          \* BOOLEAN
     asyncCursor             \* 0..(MaxItems + 1)
 
 vars == <<
@@ -211,7 +212,7 @@ vars == <<
     recordSourceKind, recordSourceVals, recordSourceLocals, recordLocal,
     recordNextIndex, batchEnd, lastBatchVals, lastBatchLocalsPresent,
     lastBatchLocals, lastOutcome, delivered, failed, shortCircuited,
-    asyncCursor
+    wrapCancelled, asyncCursor
 >>
 
 Init ==
@@ -247,6 +248,7 @@ Init ==
     /\ delivered = <<>>
     /\ failed = FALSE
     /\ shortCircuited = FALSE
+    /\ wrapCancelled = FALSE
     /\ asyncCursor = 0
 
 \* ---------------------------------------------------------------------------
@@ -330,7 +332,7 @@ CompleteSyncList ==
         srcKind, initialCount, itemCount, itemOutcomes, listUpd, perItemPresent,
         perItem, inlineEligible, batchEnd, lastBatchVals,
         lastBatchLocalsPresent, lastBatchLocals, lastOutcome, shortCircuited,
-        asyncCursor
+        wrapCancelled, asyncCursor
        >>
 
 \* ---------------------------------------------------------------------------
@@ -419,7 +421,8 @@ CompleteAsyncList ==
     /\ UNCHANGED <<
         srcKind, initialCount, itemCount, itemOutcomes, listUpd, perItemPresent,
         perItem, inlineEligible, batchEnd, lastBatchVals,
-        lastBatchLocalsPresent, lastBatchLocals, lastOutcome, shortCircuited
+        lastBatchLocalsPresent, lastBatchLocals, lastOutcome, shortCircuited,
+        wrapCancelled
        >>
 
 \* ---------------------------------------------------------------------------
@@ -440,7 +443,7 @@ InlineAsyncPending ==
         initialLocals, streamAnnounced, recordAlive, recordSourceKind,
         recordSourceVals, recordSourceLocals, recordLocal, recordNextIndex,
         batchEnd, lastBatchVals, lastBatchLocalsPresent, lastBatchLocals,
-        delivered, failed, shortCircuited, asyncCursor
+        delivered, failed, shortCircuited, wrapCancelled, asyncCursor
        >>
 
 \* ---------------------------------------------------------------------------
@@ -482,7 +485,8 @@ PollSyncBatch ==
     /\ UNCHANGED <<
         srcKind, initialCount, itemCount, itemOutcomes, listUpd, perItemPresent,
         perItem, inlineEligible, listLocal, initialVals, initialLocalsPresent,
-        initialLocals, streamAnnounced, recordLocal, shortCircuited, asyncCursor
+        initialLocals, streamAnnounced, recordLocal, shortCircuited,
+        wrapCancelled, asyncCursor
        >>
 
 \* ---------------------------------------------------------------------------
@@ -556,7 +560,7 @@ PollAsyncBatch ==
         srcKind, initialCount, itemCount, itemOutcomes, listUpd, perItemPresent,
         perItem, inlineEligible, listLocal, initialVals, initialLocalsPresent,
         initialLocals, streamAnnounced, recordSourceVals, recordSourceLocals,
-        recordLocal, shortCircuited
+        recordLocal, shortCircuited, wrapCancelled
        >>
 
 \* ---------------------------------------------------------------------------
@@ -581,7 +585,34 @@ WrapExecuteShortCircuit ==
         perItem, inlineEligible, listLocal, initialVals, initialLocalsPresent,
         initialLocals, streamAnnounced, recordLocal, recordNextIndex,
         lastBatchVals, lastBatchLocalsPresent, lastBatchLocals, delivered,
-        failed, asyncCursor
+        failed, wrapCancelled, asyncCursor
+       >>
+
+\* ---------------------------------------------------------------------------
+\* ACTION 7: wrap_execute cancels/drops pending batch body mid-flight (or
+\* catches an unwind) in run_stream_batch_instrumented.
+\* Driven by BatchTransition(recordSourceKind, "WrapCancelled").
+\* ---------------------------------------------------------------------------
+WrapExecuteCancelled ==
+    /\ phase = "Streaming"
+    /\ ~inlineEligible
+    /\ recordAlive
+    /\ recordSourceKind \in {"Sync", "SyncScoped", "Async"}
+    /\ LET outcome == BatchTransition(recordSourceKind, "WrapCancelled") IN
+       /\ lastOutcome' = outcome
+       /\ phase' = "Done"
+       /\ recordAlive' = FALSE
+       /\ recordSourceKind' = "None"
+       /\ recordSourceVals' = <<>>
+       /\ recordSourceLocals' = <<>>
+       /\ batchEnd' = "Exhausted"
+       /\ wrapCancelled' = TRUE
+    /\ UNCHANGED <<
+        srcKind, initialCount, itemCount, itemOutcomes, listUpd, perItemPresent,
+        perItem, inlineEligible, listLocal, initialVals, initialLocalsPresent,
+        initialLocals, streamAnnounced, recordLocal, recordNextIndex,
+        lastBatchVals, lastBatchLocalsPresent, lastBatchLocals, delivered,
+        failed, shortCircuited, asyncCursor
        >>
 
 Terminated ==
@@ -595,6 +626,7 @@ Next ==
     \/ PollSyncBatch
     \/ PollAsyncBatch
     \/ WrapExecuteShortCircuit
+    \/ WrapExecuteCancelled
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars
@@ -656,25 +688,26 @@ CanonicalBatchItemLocals ==
         /\ AnyRealUpTo(lastBatchLocals, Len(lastBatchVals))
 
 ExactTerminalCount ==
-    (phase = "Done" /\ ~failed /\ ~shortCircuited) => Len(delivered) = itemCount
+    (phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled) => Len(delivered) = itemCount
 
 \* ---------------------------------------------------------------------------
 \* PROBES (ordered most-specific to least-specific; all must be REACHABLE)
 \* ---------------------------------------------------------------------------
 
-ProbeAsyncMultiBatch == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ srcKind = "AsyncStream" /\ itemCount = 2 /\ initialCount = 0)
+ProbeAsyncMultiBatch == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled /\ srcKind = "AsyncStream" /\ itemCount = 2 /\ initialCount = 0)
 ProbeInlinePendingHandoff == ~(phase = "PendingHandoff")
 ProbeBatchBubbleFailure == ~(phase = "Done" /\ failed /\ batchEnd = "Failed" /\ Len(delivered) = 1)
 ProbeAsyncSourceError == ~(phase = "Done" /\ failed /\ srcKind = "AsyncStream" /\ batchEnd = "Failed" /\ Len(lastBatchVals) = 0)
 ProbeWrapShortCircuit == ~(phase = "Done" /\ shortCircuited)
+ProbeWrapCancelled == ~(phase = "Done" /\ wrapCancelled)
 ProbeNoopCollapsed == ~(phase = "Streaming" /\ srcKind = "SyncList" /\ perItemPresent /\ perItem = <<"Noop", "Noop">> /\ ~initialLocalsPresent /\ recordSourceKind = "Sync")
 ProbeSyncSplitEmpty == ~(phase = "Streaming" /\ recordSourceKind = "Empty")
 ProbeSyncSplitScoped == ~(phase = "Streaming" /\ recordSourceKind = "SyncScoped")
 ProbeSyncSplitPlain == ~(phase = "Streaming" /\ recordSourceKind = "Sync")
-ProbeInitialEqualsLen == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ streamAnnounced /\ initialCount = itemCount /\ itemCount = 2)
-ProbeInitialExceedsLen == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~streamAnnounced /\ initialCount > itemCount /\ itemCount = 2)
-ProbeShorterPerItem == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ srcKind = "SyncList" /\ perItemPresent /\ Len(perItem) = 1 /\ itemCount = 2 /\ streamAnnounced)
-ProbeLongerPerItem == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ srcKind = "SyncList" /\ perItemPresent /\ Len(perItem) = 3 /\ itemCount = 2 /\ streamAnnounced)
-ProbeInitialZero == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ initialCount = 0 /\ itemCount = 2)
+ProbeInitialEqualsLen == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled /\ streamAnnounced /\ initialCount = itemCount /\ itemCount = 2)
+ProbeInitialExceedsLen == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled /\ ~streamAnnounced /\ initialCount > itemCount /\ itemCount = 2)
+ProbeShorterPerItem == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled /\ srcKind = "SyncList" /\ perItemPresent /\ Len(perItem) = 1 /\ itemCount = 2 /\ streamAnnounced)
+ProbeLongerPerItem == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled /\ srcKind = "SyncList" /\ perItemPresent /\ Len(perItem) = 3 /\ itemCount = 2 /\ streamAnnounced)
+ProbeInitialZero == ~(phase = "Done" /\ ~failed /\ ~shortCircuited /\ ~wrapCancelled /\ initialCount = 0 /\ itemCount = 2)
 
 =============================================================================

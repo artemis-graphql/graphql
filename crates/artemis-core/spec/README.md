@@ -438,7 +438,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   batch continuation with `LocalContext` (`src/incremental/exec.rs`,
   `src/incremental/publisher.rs`). `SplitPlan(mode, prefix, tail)` is the exact
   12-row transition table of `stream_split_plan` and
-  `BatchTransition(srcKind, ev)` is the exact 32-pair transition table of
+  `BatchTransition(srcKind, ev)` is the exact 36-pair transition table of
   `stream_batch_transition` (`src/incremental/exec.rs`), pinned on every row
   by `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`
   and `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`.
@@ -456,8 +456,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`RecordOwnershipValid`, `NoInvalidBatchTransition`), terminal item count
   (`ExactTerminalCount`), and canonical representation
   (`CanonicalInitialLocals`, `CanonicalSyncSource`,
-  `CanonicalBatchItemLocals`). 6,260 distinct states with `MaxItems = 2`
-  (10,968 at `MaxItems = 3`), all 14 probes reached.
+  `CanonicalBatchItemLocals`). 6,648 distinct states with `MaxItems = 2`, all 15
+  probes reached.
   [`asis/StreamLocalAsIs.tla`](asis/StreamLocalAsIs.tla) models the code before
   the refactor (12,916 distinct states, all 12 probes reached). It violates:
   - `CanonicalInitialLocals` (SL-1): `complete_list` kept raw `per_item` when
@@ -484,6 +484,41 @@ This directory holds TLA+ specifications for the explicit state machines in
     `incremental::exec::tests::canonical_batch_item_locals_drops_noop_async_item_tree`.
     Fixed: `canonicalize_single_item_local` canonicalizes async item trees on
     extraction and `SyncScoped` stores pre-canonicalized `locals`.
+- [`StreamBatchHandoff.tla`](StreamBatchHandoff.tla) models the single-owner
+  handoff of `Box<StreamRecord>` and `(BatchEnd, Vec<NewRecord>)` across
+  `run_execute_chain(...).await` in `run_stream_batch_instrumented`
+  (`src/incremental/exec.rs`). `HandoffTransition(p, ev)` is the exact 16-pair
+  transition table of `stream_batch_handoff_transition`, pinned on every row by
+  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`.
+  A single `Mutex<StreamBatchHandoff>` (`Pending(Box<StreamRecord>) |
+  Running(StreamSourceKind) | Completed { end, records } | Collected`, with
+  `Drop` driving `OuterDrop`) replaces the two separate `record_in` / `out_slot`
+  mutexes, making `(Some(record), Some(output))` unrepresentable and handling
+  mid-flight cancellation / caught unwinds explicitly via
+  `StreamBatchEvent::WrapCancelled`. It checks transition validity
+  (`NoInvalidHandoffTransition`, `NoInvalidBatchTransition`), variant/payload
+  alignment (`VariantPayloadMatchesPhase`), single-owner `StreamRecord` /
+  `ItemStream` discipline across every `.await` and drop point
+  (`RecordOwnershipExact`), preservation of completed `(end, records)`
+  (`CompletedPreservesEndAndRecords`), and clean exhaustion on abort
+  (`AbortedEndsExhausted`). 106 distinct states, depth 5, all 12 probes reached.
+  [`asis/StreamBatchHandoffAsIs.tla`](asis/StreamBatchHandoffAsIs.tla) models
+  the old dual `record_in` / `out_slot` mutexes, kept as evidence (106 distinct
+  states, depth 5); it violates `NoPanic` (SBH-1, 6 violating states): if an
+  async `wrap_execute` hook polls `next.run(ctx)` past `record_in.take()` while
+  `run_stream_batch_body` suspends (on an async `ItemStream` or an async child
+  resolver for `Sync`, `SyncScoped`, or `Async`) and then cancels/drops the
+  inner future or catches an unwind and returns a fallback `ExecutionResponse`,
+  the post-`await` collector saw `(record_in: None, out_slot: None)` and
+  panicked (`"stream record still present after short-circuit"`), masking
+  `ProbeCancelAsyncBody`, `ProbeCancelSyncBody`, and `ProbeCaughtUnwind`.
+  Reproduced by `tests/incremental_states.rs::wrap_execute_cancelling_pending_async_stream_batch_does_not_panic`,
+  `wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic`, and
+  `wrap_execute_catching_panic_in_stream_batch_does_not_panic`. Fixed:
+  `StreamBatchHandoff` tracks `Running(StreamSourceKind)` once `take_record()`
+  moves `StreamRecord` into the body future, and `collect()` transitions
+  `Running` through `StreamBatchEvent::WrapCancelled -> FinishExhausted`
+  without panicking.
 
 - [`SubscriptionEventLocal.tla`](SubscriptionEventLocal.tla) models the
   explicit per-event `LocalContext` routing state machine for subscriptions
@@ -633,10 +668,24 @@ node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
   "$PWD/crates/artemis-core/spec/asis/StreamLocalAsIs.tla"
 ```
 
-Expected: `StreamLocal.tla` passes with all 14 probes reached;
+Expected: `StreamLocal.tla` passes with all 15 probes reached;
 `asis/StreamLocalAsIs.tla` violates `CanonicalInitialLocals`,
 `CanonicalSyncSource`, and `CanonicalBatchItemLocals` with all 12 probes
 reached.
+
+The `StreamBatchHandoff` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/StreamBatchHandoff.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/StreamBatchHandoffAsIs.tla"
+```
+
+Expected: `StreamBatchHandoff.tla` passes with all 12 probes reached;
+`asis/StreamBatchHandoffAsIs.tla` violates `NoPanic` (masking
+`ProbeCancelAsyncBody`, `ProbeCancelSyncBody`, and `ProbeCaughtUnwind`).
 
 The `SubscriptionEventLocal` models run the same way:
 
@@ -760,6 +809,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`,
   `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
   and `tests/local_context_stream.rs`).
+- `StreamBatchHandoffPhase`, `StreamBatchHandoffEvent`,
+  `StreamBatchHandoffAction`, `stream_batch_handoff_transition`,
+  `StreamBatchHandoff`, or `run_stream_batch_instrumented` in
+  `src/incremental/exec.rs` (or `run_execute_chain` / `NextExecute::run` in
+  `src/instrumentation.rs`) change (rerun `StreamBatchHandoff.tla`,
+  `StreamLocal.tla`,
+  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`,
+  `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
+  and `tests/incremental_states.rs`).
 - `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
   `RoutedEventLocal`, `Subscription::execute_event_direct`,
   `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
@@ -838,6 +896,16 @@ Any other name in the list is a bug in the code or in the model; drop the
   abstract `Interface` items, `@defer` inside `@stream`, `@stream` inside
   `@defer`, and exact payload equivalence across `execute`, fast paths, and
   `force_general` are covered by `tests/local_context_stream.rs`.
+- `StreamBatchHandoff.tla` models one instrumented stream batch execution
+  across `run_execute_chain` for all four `StreamSourceKind`s (`Empty`, `Sync`,
+  `SyncScoped`, `Async`) and abstracts `run_stream_batch_body`'s internal
+  suspension points (async `ItemStream` and async child resolvers) into a
+  single suspendable `BodyPending` step and `done.records` into a boolean
+  presence flag; it assumes `NextExecute::run` invokes the base closure at most
+  once (enforced by Rust ownership via `NextExecute::run(self, ...)` and
+  `FnExecuteBase(Option<F>)`), while multi-batch publisher handling and
+  execute-hook close pairing are covered by `Publisher.tla`, `HookClose.tla`,
+  and `tests/incremental_states.rs`.
 - `SubscriptionEventLocal.tla` bounds the type universe to 2 concrete
   `TypeId`s (`"A"`, `"B"`), 2 list items at 1 level of list nesting, one
   wrapper layer, and `MaxEvents = 2` sequential events (also checked at
