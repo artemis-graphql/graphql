@@ -9,19 +9,13 @@ use artemis_core::RequestData;
 use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable};
 
 /// A type-erased per-request [`DataLoader`] stored inside [`crate::context::RequestScope`].
-pub(crate) trait ScopedLoader: Dispatchable + Any + Send + Sync {
-    fn as_any(&self) -> &dyn Any;
-}
+///
+/// Relies on Rust 1.86+ trait upcasting (`&dyn ScopedLoader as &dyn Any`) so
+/// downcasting avoids an extra `as_any` virtual dispatch on every `Ctx::loader`
+/// call.
+pub(crate) trait ScopedLoader: Dispatchable + Any + Send + Sync {}
 
-impl<L> ScopedLoader for DataLoader<L>
-where
-    L: BatchLoader + 'static,
-{
-    #[inline]
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-}
+impl<L> ScopedLoader for DataLoader<L> where L: BatchLoader + 'static {}
 
 /// How a loader is looked up: by its loader type `L` or by name.
 #[derive(Clone, PartialEq, Eq, Hash)]

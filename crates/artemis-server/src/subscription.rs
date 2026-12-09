@@ -267,10 +267,7 @@ pub(crate) struct EventLoaders;
 impl EventScope for EventLoaders {
     fn event_context(&self, subscription_data: &RequestData) -> EventContext {
         let mut data = subscription_data.clone();
-        let extensions = data
-            .get::<RequestScope>()
-            .and_then(|s| s.extensions.as_ref().map(Arc::clone));
-        let scope = Arc::new(RequestScope::with_shared_extensions(extensions));
+        let scope = Arc::new(RequestScope::new());
         data.insert_arc(Arc::clone(&scope));
         EventContext {
             data,

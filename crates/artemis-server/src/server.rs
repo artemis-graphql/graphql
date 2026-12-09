@@ -1,6 +1,6 @@
 //! [`Server`], [`Request`] and request execution.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,11 @@ use artemis_core::{
 use artemis_federation::{Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
-use crate::context::{RequestExtensions, RequestScope, Shared};
+pub(crate) use crate::context::INST_STRIPES;
+use crate::context::{
+    RecycleScope, RequestExtensions, RequestScope, ScopeGuard, Shared, take_spare_scope,
+    thread_inst_stripe,
+};
 use crate::error::{Error, ErrorPolicy};
 use crate::pipeline::{Pipeline, Route};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
@@ -255,15 +259,6 @@ impl BuiltSchema {
     }
 }
 
-pub(crate) const INST_STRIPES: usize = 16;
-
-static NEXT_INST_STRIPE: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    static THREAD_INST_STRIPE: usize =
-        NEXT_INST_STRIPE.fetch_add(1, Ordering::Relaxed) & (INST_STRIPES - 1);
-}
-
 pub(crate) type SharedInstrumentations = Arc<[Arc<dyn Instrumentation>]>;
 
 enum ExecInstrumentations {
@@ -361,55 +356,71 @@ impl Server {
         // `Route::Resolve` only for `Pipeline::Persisted`, which has the
         // persisted operations; if they ever disagreed, the full route is
         // the safe one.
-        if self.inner.pipeline.execute_route() == Route::Resolve
-            && let Some(persisted) = &self.inner.persisted_operations
-        {
-            if resolve_timeout(request.deadline, request.timeout.or(self.inner.timeout))
-                .is_some_and(TimeoutBudget::is_expired)
-            {
-                return request_timeout_response();
+        let (exec, scope) = if self.inner.pipeline.execute_route() == Route::Resolve {
+            match self.prepare_persisted_execute(request) {
+                Ok(pair) => pair,
+                Err(resp) => return resp,
             }
-            match persisted.__resolve_for_server(
-                &request.query,
-                request.document_id.as_deref(),
-                &request.extensions,
-            ) {
-                ServerPersistedResolution::Respond(resp) => return resp,
-                ServerPersistedResolution::ValidatedSharedHit(shared_insts) => {
-                    let exec = self.execution_request_with(
-                        request,
-                        ExecInstrumentations::Shared(shared_insts),
-                        false,
-                    );
-                    return execute(self.inner.built.schema(), exec).await;
-                }
-                ServerPersistedResolution::ValidatedHit(parse_hit) => {
-                    let exec = self.execution_request_with(
-                        request,
-                        ExecInstrumentations::Owned(vec![parse_hit]),
-                        false,
-                    );
-                    return execute(self.inner.built.schema(), exec).await;
-                }
-                ServerPersistedResolution::PlainQuery => {
-                    let insts = match &self.inner.cache_only_inst {
-                        Some(shared_cache) => {
-                            ExecInstrumentations::Shared(Arc::clone(shared_cache))
-                        }
-                        None => ExecInstrumentations::Owned(Vec::new()),
-                    };
-                    let exec = self.execution_request_with(request, insts, false);
-                    return execute(self.inner.built.schema(), exec).await;
-                }
-                ServerPersistedResolution::NeedsFullPipeline(decision) => {
-                    let mut exec = self.execution_request(request);
-                    decision.attach(&mut exec);
-                    return execute(self.inner.built.schema(), exec).await;
-                }
+        } else {
+            self.execution_request_for_execute(request)
+        };
+        // Declared before `fut` so Rust's LIFO drop order drops `fut` (and
+        // `exec.dispatcher`'s `Arc`) before `scope` checks `Arc::strong_count == 1`.
+        let mut scope = RecycleScope(scope);
+        let mut fut = std::pin::pin!(execute(self.inner.built.schema(), exec));
+        std::future::poll_fn(|cx| {
+            let _guard = ScopeGuard::enter(&mut scope.0);
+            fut.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    #[inline(never)]
+    #[allow(clippy::result_large_err)]
+    fn prepare_persisted_execute(
+        &self,
+        request: Request,
+    ) -> Result<(ExecutionRequest, Option<Arc<RequestScope>>), Response> {
+        let Some(persisted) = &self.inner.persisted_operations else {
+            return Ok(self.execution_request_for_execute(request));
+        };
+        if resolve_timeout(request.deadline, request.timeout.or(self.inner.timeout))
+            .is_some_and(TimeoutBudget::is_expired)
+        {
+            return Err(request_timeout_response());
+        }
+        match persisted.__resolve_for_server(
+            &request.query,
+            request.document_id.as_deref(),
+            &request.extensions,
+        ) {
+            ServerPersistedResolution::Respond(resp) => Err(resp),
+            ServerPersistedResolution::ValidatedSharedHit(shared_insts) => Ok(self
+                .execution_request_with(
+                    request,
+                    ExecInstrumentations::Shared(shared_insts),
+                    false,
+                    false,
+                )),
+            ServerPersistedResolution::ValidatedHit(parse_hit) => Ok(self.execution_request_with(
+                request,
+                ExecInstrumentations::Owned(vec![parse_hit]),
+                false,
+                false,
+            )),
+            ServerPersistedResolution::PlainQuery => {
+                let insts = match &self.inner.cache_only_inst {
+                    Some(shared_cache) => ExecInstrumentations::Shared(Arc::clone(shared_cache)),
+                    None => ExecInstrumentations::Owned(Vec::new()),
+                };
+                Ok(self.execution_request_with(request, insts, false, false))
+            }
+            ServerPersistedResolution::NeedsFullPipeline(decision) => {
+                let (mut exec, scope) = self.execution_request_for_execute(request);
+                decision.attach(&mut exec);
+                Ok((exec, scope))
             }
         }
-        let exec = self.execution_request(request);
-        execute(self.inner.built.schema(), exec).await
     }
 
     /// Run `request` as a stream of responses: the entry point for
@@ -510,29 +521,46 @@ impl Server {
     }
 
     /// Turn `request` into `artemis-core`'s request on the full route
-    /// (`Route::Full`, `spec/Pipeline.tla`): the server's whole
-    /// instrumentation list, with the request's `extensions` copied for it
-    /// when an instrumentation can read them.
+    /// (`Route::Full`, `spec/Pipeline.tla`) with the loader scope stored in
+    /// `RequestData` (for streaming entry points whose streams are polled
+    /// directly by callers).
     fn execution_request(&self, request: Request) -> ExecutionRequest {
         self.execution_request_with(
             request,
             ExecInstrumentations::ServerDefault,
             self.inner.pipeline.copies_extensions(),
+            true,
+        )
+        .0
+    }
+
+    /// Turn `request` into `artemis-core`'s request on the full route for
+    /// [`Server::execute`], keeping the loader scope out of `RequestData` so
+    /// requests that never touch a loader avoid both `Arc<RequestScope>` and
+    /// `RequestData` heap allocations.
+    #[inline]
+    fn execution_request_for_execute(
+        &self,
+        request: Request,
+    ) -> (ExecutionRequest, Option<Arc<RequestScope>>) {
+        self.execution_request_with(
+            request,
+            ExecInstrumentations::ServerDefault,
+            self.inner.pipeline.copies_extensions(),
+            false,
         )
     }
 
     /// Build the `ExecutionRequest` with `instrumentations` and the request
-    /// scope (`spec/RequestScope.tla`, `spec/SubscriptionScope.tla`): a
-    /// [`RequestScope`] (the request's dataloader registry and dispatcher,
-    /// holding its `extensions`) when the server has loaders; otherwise only
-    /// the `extensions`, when there are any, as [`RequestExtensions`].
-    /// [`crate::Ctx::request_extensions`] reads whichever is there.
+    /// scope (`spec/RequestScope.tla`, `spec/SubscriptionScope.tla`).
+    #[inline]
     fn execution_request_with(
         &self,
         request: Request,
         instrumentations: ExecInstrumentations,
         needs_exec_extensions: bool,
-    ) -> ExecutionRequest {
+        scope_in_data: bool,
+    ) -> (ExecutionRequest, Option<Arc<RequestScope>>) {
         let Request {
             query,
             document_id,
@@ -553,16 +581,27 @@ impl Server {
         exec.operation_name = operation_name;
         exec.variables = variables;
         exec.local_context = local_context;
-        if needs_exec_extensions && !extensions.is_empty() {
-            exec.extensions = extensions.clone();
-        }
-        if has_loaders {
-            let scope = Arc::new(RequestScope::new(extensions));
-            data.insert_arc(Arc::clone(&scope));
-            exec.dispatcher = Some(scope);
-        } else if !extensions.is_empty() {
+        if !extensions.is_empty() {
+            if needs_exec_extensions {
+                exec.extensions = extensions.clone();
+            }
             data.insert(RequestExtensions(extensions));
         }
+        let out_scope = if has_loaders {
+            if scope_in_data {
+                let scope = Arc::new(RequestScope::new());
+                data.insert_arc(Arc::clone(&scope));
+                exec.dispatcher = Some(scope);
+                None
+            } else {
+                let scope = take_spare_scope();
+                let cloned = Arc::clone(&scope);
+                exec.dispatcher = Some(cloned);
+                Some(scope)
+            }
+        } else {
+            None
+        };
         exec.data = data;
         exec.max_depth = self.inner.max_depth;
         exec.allowed_operations = allowed_operations;
@@ -572,7 +611,7 @@ impl Server {
         match instrumentations {
             ExecInstrumentations::ServerDefault => {
                 if let Some(insts) = &self.inner.instrumentations {
-                    let stripe = THREAD_INST_STRIPE.with(|&i| i);
+                    let stripe = thread_inst_stripe();
                     let shared_insts =
                         self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
                     exec = exec.with_shared_instrumentations(Arc::clone(shared_insts));
@@ -585,7 +624,7 @@ impl Server {
                 exec.instrumentations = insts;
             }
         }
-        exec
+        (exec, out_scope)
     }
 
     /// `true` if any [`Instrumentation`] is installed on this server.
