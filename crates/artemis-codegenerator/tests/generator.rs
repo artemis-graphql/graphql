@@ -176,9 +176,9 @@ fn configuration_maps_types_scalars_and_fields() {
     );
     // `resolve` moves a field to the trait; `property` keeps one with
     // arguments on the struct, served by the default resolver.
-    assert!(code.contains(
-        "fn title(&self, ctx: &Ctx<'_>, parent: WebPageRef<'_>) -> Result<String, Error>;"
-    ));
+    assert!(
+        code.contains("fn title(&self, ctx: &Ctx<'_>, parent: &WebPage) -> Result<String, Error>;")
+    );
     assert!(code.contains("pub links: Vec<WebPage>,"));
     assert!(
         code.contains(r#".default_resolver("Page", "links")"#),
@@ -365,7 +365,7 @@ fn id_scalar_and_field_arg_type_overrides() {
     assert!(code.contains("pub limit: Option<usize>,"), "{code}");
     assert!(code.contains("pub first: Option<usize>,"), "{code}");
     assert!(
-        code.contains("fn numbers(&self, ctx: &Ctx<'_>) -> Result<EventStream<u64>, Error>;"),
+        code.contains("-> Result<impl Stream<Item: StreamItem<u64>> + Send + use<Self>, Error>;"),
         "{code}"
     );
     // Input default on overridden field falls back to `input_field_or_default`.
@@ -404,6 +404,18 @@ fn map_type_uses_typed_parent_fast_path() {
     assert!(!code.contains("pub struct ProductRef"), "{code}");
     assert!(
         code.contains("fn label(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<String, Error>;"),
+        "{code}"
+    );
+    assert!(
+        code.contains("-> impl Future<Output = Result<String, Error>> + Send;"),
+        "{code}"
+    );
+    assert!(!code.contains("DetachedAsyncResolver"), "{code}");
+    assert!(!code.contains("use<'a"), "{code}");
+    assert!(
+        code.contains(
+            "-> impl Future<Output = Result<impl Stream<Item: StreamItem<String>> + Send + use<Self>, Error>> + Send;"
+        ),
         "{code}"
     );
     assert!(code.contains("ctx.parent::<Product>()?"), "{code}");

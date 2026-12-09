@@ -182,7 +182,7 @@ pub use resolver::{
     map_future_ok,
 };
 pub use server::{Request, Response, Server};
-pub use subscription::{AsyncStreamResolver, EventStream, IntoEvent, ResponseStream};
+pub use subscription::{AsyncStreamResolver, EventStream, IntoEvent, ResponseStream, StreamItem};
 
 /// Streams for subscriptions: the [`Stream`](stream::Stream) trait
 /// (`futures-core`'s) and [`iter`](stream::iter), a stream over an
@@ -193,7 +193,7 @@ pub mod stream {
 }
 pub use value::{
     AsFieldValue, FromValue, FromValueRef, IntoValue, TakeFieldValue, enum_value, input_field,
-    input_field_or_else, input_field_ref, input_object, unknown_enum_value,
+    input_field_or_else, input_field_ref, input_object, object_field, unknown_enum_value,
 };
 
 /// Internal dispatch helpers used by `artemis-schema-first` and

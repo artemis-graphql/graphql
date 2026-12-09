@@ -6,7 +6,7 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use artemis_parser as ast;
 
@@ -31,8 +31,8 @@ use crate::introspection::{
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{
-    BoxFuture, FieldResolver, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
-    default_type_resolver,
+    BorrowedPathSeg, BoxFuture, FieldResolver, OwnedFieldNodes, OwnedResolveContext, RequestData,
+    ResolveContext, ResolveFuture, ResolverRegistry, SavedPath, default_type_resolver,
 };
 use crate::subscription::EventScope;
 use crate::types::{
@@ -971,59 +971,21 @@ impl<'a> FieldNodes<'a> {
             Self::Many(v) => Self::Many(v.clone()),
         }
     }
-}
-
-/// Single borrowed response-path segment referencing an AST response name or list index.
-#[derive(Clone, Copy)]
-enum BorrowedPathSeg<'a> {
-    Field(&'a str),
-    Index(usize),
-}
-
-/// Zero-allocation snapshot of a response path for depths `<= 3`, spilling to
-/// the heap only for deeper async continuations.
-enum SavedPath<'a> {
-    Inline {
-        len: u8,
-        segs: [BorrowedPathSeg<'a>; 3],
-    },
-    Heap(Vec<BorrowedPathSeg<'a>>),
-}
-
-impl<'a> SavedPath<'a> {
-    #[inline]
-    fn from_borrowed_slice(slice: &[BorrowedPathSeg<'a>]) -> Self {
-        if slice.len() <= 3 {
-            let mut segs = [BorrowedPathSeg::Index(0); 3];
-            segs[..slice.len()].copy_from_slice(slice);
-            #[allow(clippy::cast_possible_truncation)]
-            Self::Inline {
-                len: slice.len() as u8,
-                segs,
-            }
-        } else {
-            Self::Heap(slice.to_vec())
-        }
-    }
 
     #[inline]
-    fn as_slice(&self) -> &[BorrowedPathSeg<'a>] {
+    fn to_owned_nodes(&self) -> OwnedFieldNodes<'a> {
         match self {
-            Self::Inline { len, segs } => &segs[..usize::from(*len)],
-            Self::Heap(v) => v.as_slice(),
+            Self::One(f) => OwnedFieldNodes::One(f),
+            Self::Many(v) => OwnedFieldNodes::Many(v.clone()),
         }
     }
 
-    fn to_vec(&self) -> Vec<PathSegment> {
-        let slice = self.as_slice();
-        let mut out = Vec::with_capacity(slice.len());
-        for seg in slice {
-            match *seg {
-                BorrowedPathSeg::Field(name) => out.push(PathSegment::Field(name.to_owned())),
-                BorrowedPathSeg::Index(idx) => out.push(PathSegment::Index(idx)),
-            }
+    #[inline]
+    fn from_owned_nodes(nodes: OwnedFieldNodes<'a>) -> Self {
+        match nodes {
+            OwnedFieldNodes::One(f) => Self::One(f),
+            OwnedFieldNodes::Many(v) => Self::Many(v),
         }
-        out
     }
 }
 
@@ -5400,116 +5362,61 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
                 errors: &ctx.errors,
             };
 
-            if let Some(detached) = resolver.resolve_detached_borrowed(rctx) {
-                match detached {
-                    ResolveFuture::Ready(res) => match finish_resolved_value_step(
+            match resolver.resolve_detached_borrowed(rctx) {
+                Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    InstStates::None,
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+                ) {
+                    StepResult::Ready(o) => {
+                        if matches!(o, FieldOutcome::NullBubble) {
+                            phase1_bubbled = true;
+                        }
+                        HybridSlot::Ready(o)
+                    }
+                    StepResult::Pending(f) => HybridSlot::PendingFuture(f),
+                },
+                Some(ResolveFuture::Pending(fut)) => {
+                    let pd = PendingDetachedField {
+                        fut,
+                        parent_type: object_type,
+                        field_def,
+                        response_name: cf.response_name,
+                        field_nodes: cf.nodes.clone_ref(),
+                        named_return_type: cf.named_return_type,
+                        child_selection: cf.child_selection.clone(),
+                        path: field_path.to_saved(),
+                        local_context: local.clone(),
+                        inst_states: InstStates::None,
+                    };
+                    if single_detached.is_none() {
+                        single_detached = Some(pd);
+                        HybridSlot::PendingDetached
+                    } else {
+                        HybridSlot::PendingFuture(pd.into_boxed(ctx))
+                    }
+                }
+                None => {
+                    drop(p_cow);
+                    resolve_hybrid_owned_or_borrowed_async(
                         ctx,
+                        &parent_val,
                         object_type,
                         field_def,
                         cf,
                         field_path,
                         local,
-                        InstStates::None,
-                        res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
-                    ) {
-                        StepResult::Ready(o) => {
-                            if matches!(o, FieldOutcome::NullBubble) {
-                                phase1_bubbled = true;
-                            }
-                            HybridSlot::Ready(o)
-                        }
-                        StepResult::Pending(f) => HybridSlot::PendingFuture(f),
-                    },
-                    ResolveFuture::Pending(fut) => {
-                        let pd = PendingDetachedField {
-                            fut,
-                            parent_type: object_type,
-                            field_def,
-                            response_name: cf.response_name,
-                            field_nodes: cf.nodes.clone_ref(),
-                            named_return_type: cf.named_return_type,
-                            child_selection: cf.child_selection.clone(),
-                            path: field_path.to_saved(),
-                            local_context: local.clone(),
-                            inst_states: InstStates::None,
-                        };
-                        if single_detached.is_none() {
-                            single_detached = Some(pd);
-                            HybridSlot::PendingDetached
-                        } else {
-                            HybridSlot::PendingFuture(pd.into_boxed(ctx))
-                        }
-                    }
-                }
-            } else {
-                let owned_parent = parent_val.clone();
-                let owned_local = local.clone();
-                let owned_path = p_cow.into_owned();
-                let saved_path = field_path.to_saved();
-                let owned_nodes = cf.nodes.clone_ref();
-                let named_return_type = cf.named_return_type;
-                let child_selection = cf.child_selection.clone();
-                let response_name = cf.response_name;
-                let field_name = cf.field_name;
-                HybridSlot::PendingFuture(Box::pin(async move {
-                    let rctx = ResolveContext {
-                        schema: ctx.schema,
-                        parent: &owned_parent,
-                        parent_type: object_type,
-                        field_def,
-                        field_node: owned_nodes.first(),
-                        field_nodes: owned_nodes.as_slice(),
-                        arguments: &EMPTY_ARGS,
-                        variables: ctx.variables,
-                        path: &owned_path,
-                        data: ctx.data,
-                        local_context: &owned_local,
-                        operation: ctx.operation,
-                        fragments: ctx.fragments,
-                        errors: &ctx.errors,
-                    };
-                    let outcome_res = match resolver.resolve_taking_args(rctx, arguments) {
-                        Ok(ResolveFuture::Ready(res)) => res,
-                        Ok(ResolveFuture::Pending(fut)) => fut.await,
-                        Err(arguments) => {
-                            let rctx = ResolveContext {
-                                schema: ctx.schema,
-                                parent: &owned_parent,
-                                parent_type: object_type,
-                                field_def,
-                                field_node: owned_nodes.first(),
-                                field_nodes: owned_nodes.as_slice(),
-                                arguments: &arguments,
-                                variables: ctx.variables,
-                                path: &owned_path,
-                                data: ctx.data,
-                                local_context: &owned_local,
-                                operation: ctx.operation,
-                                fragments: ctx.fragments,
-                                errors: &ctx.errors,
-                            };
-                            match resolver.resolve(rctx) {
-                                ResolveFuture::Ready(res) => res,
-                                ResolveFuture::Pending(fut) => fut.await,
-                            }
-                        }
-                    };
-                    finish_resolved_saved_async(
-                        ctx,
-                        object_type,
-                        field_def,
-                        response_name,
-                        field_name,
-                        owned_nodes,
-                        named_return_type,
-                        child_selection.as_deref(),
-                        saved_path,
-                        &owned_local,
-                        InstStates::None,
-                        outcome_res,
+                        resolver,
+                        arguments,
+                        &mut single_detached,
+                        &mut phase1_bubbled,
                     )
-                    .await
-                }))
+                }
             }
         });
         custom_results.push(idx, slot);
@@ -5799,116 +5706,61 @@ fn execute_compiled_fields_hybrid_typed_raw<'a>(
                 errors: &ctx.errors,
             };
 
-            if let Some(detached) = resolver.resolve_detached_borrowed(rctx) {
-                match detached {
-                    ResolveFuture::Ready(res) => match finish_resolved_value_step(
+            match resolver.resolve_detached_borrowed(rctx) {
+                Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    InstStates::None,
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+                ) {
+                    StepResult::Ready(o) => {
+                        if matches!(o, FieldOutcome::NullBubble) {
+                            phase1_bubbled = true;
+                        }
+                        HybridSlot::Ready(o)
+                    }
+                    StepResult::Pending(f) => HybridSlot::PendingFuture(f),
+                },
+                Some(ResolveFuture::Pending(fut)) => {
+                    let pd = PendingDetachedField {
+                        fut,
+                        parent_type: object_type,
+                        field_def,
+                        response_name: cf.response_name,
+                        field_nodes: cf.nodes.clone_ref(),
+                        named_return_type: cf.named_return_type,
+                        child_selection: cf.child_selection.clone(),
+                        path: field_path.to_saved(),
+                        local_context: local.clone(),
+                        inst_states: InstStates::None,
+                    };
+                    if single_detached.is_none() {
+                        single_detached = Some(pd);
+                        HybridSlot::PendingDetached
+                    } else {
+                        HybridSlot::PendingFuture(pd.into_boxed(ctx))
+                    }
+                }
+                None => {
+                    drop(p_cow);
+                    resolve_hybrid_owned_or_borrowed_async(
                         ctx,
+                        &parent_val,
                         object_type,
                         field_def,
                         cf,
                         field_path,
                         local,
-                        InstStates::None,
-                        res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
-                    ) {
-                        StepResult::Ready(o) => {
-                            if matches!(o, FieldOutcome::NullBubble) {
-                                phase1_bubbled = true;
-                            }
-                            HybridSlot::Ready(o)
-                        }
-                        StepResult::Pending(f) => HybridSlot::PendingFuture(f),
-                    },
-                    ResolveFuture::Pending(fut) => {
-                        let pd = PendingDetachedField {
-                            fut,
-                            parent_type: object_type,
-                            field_def,
-                            response_name: cf.response_name,
-                            field_nodes: cf.nodes.clone_ref(),
-                            named_return_type: cf.named_return_type,
-                            child_selection: cf.child_selection.clone(),
-                            path: field_path.to_saved(),
-                            local_context: local.clone(),
-                            inst_states: InstStates::None,
-                        };
-                        if single_detached.is_none() {
-                            single_detached = Some(pd);
-                            HybridSlot::PendingDetached
-                        } else {
-                            HybridSlot::PendingFuture(pd.into_boxed(ctx))
-                        }
-                    }
-                }
-            } else {
-                let owned_parent = parent_val.clone();
-                let owned_local = local.clone();
-                let owned_path = p_cow.into_owned();
-                let saved_path = field_path.to_saved();
-                let owned_nodes = cf.nodes.clone_ref();
-                let named_return_type = cf.named_return_type;
-                let child_selection = cf.child_selection.clone();
-                let response_name = cf.response_name;
-                let field_name = cf.field_name;
-                HybridSlot::PendingFuture(Box::pin(async move {
-                    let rctx = ResolveContext {
-                        schema: ctx.schema,
-                        parent: &owned_parent,
-                        parent_type: object_type,
-                        field_def,
-                        field_node: owned_nodes.first(),
-                        field_nodes: owned_nodes.as_slice(),
-                        arguments: &EMPTY_ARGS,
-                        variables: ctx.variables,
-                        path: &owned_path,
-                        data: ctx.data,
-                        local_context: &owned_local,
-                        operation: ctx.operation,
-                        fragments: ctx.fragments,
-                        errors: &ctx.errors,
-                    };
-                    let outcome_res = match resolver.resolve_taking_args(rctx, arguments) {
-                        Ok(ResolveFuture::Ready(res)) => res,
-                        Ok(ResolveFuture::Pending(fut)) => fut.await,
-                        Err(arguments) => {
-                            let rctx = ResolveContext {
-                                schema: ctx.schema,
-                                parent: &owned_parent,
-                                parent_type: object_type,
-                                field_def,
-                                field_node: owned_nodes.first(),
-                                field_nodes: owned_nodes.as_slice(),
-                                arguments: &arguments,
-                                variables: ctx.variables,
-                                path: &owned_path,
-                                data: ctx.data,
-                                local_context: &owned_local,
-                                operation: ctx.operation,
-                                fragments: ctx.fragments,
-                                errors: &ctx.errors,
-                            };
-                            match resolver.resolve(rctx) {
-                                ResolveFuture::Ready(res) => res,
-                                ResolveFuture::Pending(fut) => fut.await,
-                            }
-                        }
-                    };
-                    finish_resolved_saved_async(
-                        ctx,
-                        object_type,
-                        field_def,
-                        response_name,
-                        field_name,
-                        owned_nodes,
-                        named_return_type,
-                        child_selection.as_deref(),
-                        saved_path,
-                        &owned_local,
-                        InstStates::None,
-                        outcome_res,
+                        resolver,
+                        arguments,
+                        &mut single_detached,
+                        &mut phase1_bubbled,
                     )
-                    .await
-                }))
+                }
             }
         });
         custom_results.push(idx, slot);
@@ -6394,58 +6246,59 @@ fn execute_field_step<'a>(
             errors: &ctx.errors,
         };
 
-        if let Some(detached) = resolver.resolve_detached_borrowed(rctx) {
-            match detached {
-                ResolveFuture::Ready(res) => {
-                    return match finish_resolved_value_step(
-                        ctx,
-                        parent_type,
-                        field_def,
-                        cf,
-                        path,
-                        local,
-                        inst_states,
-                        res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
-                    ) {
-                        StepResult::Ready(o) => FieldStep::Ready(o),
-                        StepResult::Pending(f) => FieldStep::PendingFuture(f),
-                    };
-                }
-                ResolveFuture::Pending(fut) => {
-                    *detached_out = Some(PendingDetachedField {
-                        fut,
-                        parent_type,
-                        field_def,
-                        response_name,
-                        field_nodes: cf.nodes.clone_ref(),
-                        named_return_type: cf.named_return_type,
-                        child_selection: cf.child_selection.clone(),
-                        path: path.to_saved(),
-                        local_context: local.clone(),
-                        inst_states,
-                    });
-                    return FieldStep::PendingDetached;
-                }
+        match resolver.resolve_detached_borrowed(rctx) {
+            Some(ResolveFuture::Ready(res)) => {
+                return match finish_resolved_value_step(
+                    ctx,
+                    parent_type,
+                    field_def,
+                    cf,
+                    path,
+                    local,
+                    inst_states,
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+                ) {
+                    StepResult::Ready(o) => FieldStep::Ready(o),
+                    StepResult::Pending(f) => FieldStep::PendingFuture(f),
+                };
+            }
+            Some(ResolveFuture::Pending(fut)) => {
+                *detached_out = Some(PendingDetachedField {
+                    fut,
+                    parent_type,
+                    field_def,
+                    response_name,
+                    field_nodes: cf.nodes.clone_ref(),
+                    named_return_type: cf.named_return_type,
+                    child_selection: cf.child_selection.clone(),
+                    path: path.to_saved(),
+                    local_context: local.clone(),
+                    inst_states,
+                });
+                return FieldStep::PendingDetached;
+            }
+            None => {
+                // Out-of-line path for owned-context async resolvers (`resolve_owned`) and
+                // custom `FieldResolver` implementations whose `resolve()` future may borrow
+                // from `ResolveContext`. Kept out-of-line so neither `OwnedResolveContext`
+                // nor the fallback `async move` state machine bloats `execute_field_step`'s
+                // stack frame on deep recursive queries in debug builds.
+                drop(p_cow);
+                return execute_field_step_owned_or_borrowed_async(
+                    ctx,
+                    parent_value,
+                    parent_type,
+                    field_def,
+                    cf,
+                    path,
+                    local,
+                    resolver,
+                    arguments,
+                    inst_states,
+                    detached_out,
+                );
             }
         }
-
-        // Fallback for custom `FieldResolver` implementations whose `resolve()` future
-        // may borrow from `ResolveContext` (e.g. `parent`, `arguments`, `path`).
-        // Kept out-of-line so its `async move` state machine does not bloat
-        // `execute_field_step`'s stack frame on deep recursive queries in debug builds.
-        return execute_field_step_borrowed_async_fallback(
-            ctx,
-            parent_type,
-            parent_value,
-            field_def,
-            cf,
-            resolver,
-            arguments,
-            p_cow,
-            path,
-            local,
-            inst_states,
-        );
     }
 
     // 3. Default property resolver (zero-clone borrowed lookup!).
@@ -6473,29 +6326,30 @@ fn execute_field_step<'a>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn execute_field_step_borrowed_async_fallback<'a>(
+fn box_borrowed_async_fallback<'a>(
     ctx: &'a ExecCtx<'a>,
     parent_type: &'a ObjectType,
-    parent_value: &Value,
     field_def: &'a FieldDef,
     cf: &CollectedField<'a>,
     resolver: &'a Arc<dyn FieldResolver>,
-    arguments: OrderedMap<String, Value>,
-    p_cow: std::borrow::Cow<'_, [PathSegment]>,
-    path: &ExecPath<'_, '_, 'a>,
-    local: &LocalContext,
+    owned: OwnedResolveContext<'a>,
     inst_states: InstStates,
-) -> FieldStep<'a> {
-    let response_name = cf.response_name;
-    let field_name = cf.field_name;
-    let owned_parent = parent_value.clone();
-    let owned_local = local.clone();
-    let owned_path = p_cow.into_owned();
-    let saved_path = path.to_saved();
-    let owned_nodes = cf.nodes.clone_ref();
+) -> BoxFuture<'a, FieldOutcome> {
+    let OwnedResolveContext {
+        parent: owned_parent,
+        field_nodes,
+        arguments,
+        saved_path,
+        local_context: owned_local,
+        ..
+    } = owned;
+    let owned_path = saved_path.to_vec();
+    let owned_nodes = FieldNodes::from_owned_nodes(field_nodes);
     let named_return_type = cf.named_return_type;
     let child_selection = cf.child_selection.clone();
-    FieldStep::PendingFuture(Box::pin(async move {
+    let response_name = cf.response_name;
+    let field_name = cf.field_name;
+    Box::pin(async move {
         let rctx = ResolveContext {
             schema: ctx.schema,
             parent: &owned_parent,
@@ -6553,7 +6407,161 @@ fn execute_field_step_borrowed_async_fallback<'a>(
             outcome,
         )
         .await
-    }))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn resolve_hybrid_owned_or_borrowed_async<'a>(
+    ctx: &'a ExecCtx<'a>,
+    parent_val: &Value,
+    object_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    cf: &CollectedField<'a>,
+    field_path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    resolver: &'a Arc<dyn FieldResolver>,
+    arguments: OrderedMap<String, Value>,
+    single_detached: &mut Option<PendingDetachedField<'a>>,
+    phase1_bubbled: &mut bool,
+) -> HybridSlot<'a> {
+    let mut owned_slot = Some(OwnedResolveContext {
+        schema: ctx.schema,
+        parent: parent_val.clone(),
+        parent_type: object_type,
+        field_def,
+        field_nodes: cf.nodes.to_owned_nodes(),
+        arguments,
+        variables: ctx.variables,
+        saved_path: field_path.to_saved(),
+        path_cache: OnceLock::new(),
+        data: ctx.data,
+        local_context: local.clone(),
+        operation: ctx.operation,
+        fragments: ctx.fragments,
+        errors: &ctx.errors,
+    });
+    match resolver.resolve_owned(&mut owned_slot) {
+        Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+            ctx,
+            object_type,
+            field_def,
+            cf,
+            field_path,
+            local,
+            InstStates::None,
+            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+        ) {
+            StepResult::Ready(o) => {
+                if matches!(o, FieldOutcome::NullBubble) {
+                    *phase1_bubbled = true;
+                }
+                HybridSlot::Ready(o)
+            }
+            StepResult::Pending(f) => HybridSlot::PendingFuture(f),
+        },
+        Some(ResolveFuture::Pending(fut)) => {
+            let pd = PendingDetachedField {
+                fut,
+                parent_type: object_type,
+                field_def,
+                response_name: cf.response_name,
+                field_nodes: cf.nodes.clone_ref(),
+                named_return_type: cf.named_return_type,
+                child_selection: cf.child_selection.clone(),
+                path: field_path.to_saved(),
+                local_context: local.clone(),
+                inst_states: InstStates::None,
+            };
+            if single_detached.is_none() {
+                *single_detached = Some(pd);
+                HybridSlot::PendingDetached
+            } else {
+                HybridSlot::PendingFuture(pd.into_boxed(ctx))
+            }
+        }
+        None => HybridSlot::PendingFuture(box_borrowed_async_fallback(
+            ctx,
+            object_type,
+            field_def,
+            cf,
+            resolver,
+            owned_slot.expect("owned_slot populated when resolve_owned returns None"),
+            InstStates::None,
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_field_step_owned_or_borrowed_async<'a>(
+    ctx: &'a ExecCtx<'a>,
+    parent_value: &Value,
+    parent_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    cf: &CollectedField<'a>,
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    resolver: &'a Arc<dyn FieldResolver>,
+    arguments: OrderedMap<String, Value>,
+    inst_states: InstStates,
+    detached_out: &mut Option<PendingDetachedField<'a>>,
+) -> FieldStep<'a> {
+    let mut owned_slot = Some(OwnedResolveContext {
+        schema: ctx.schema,
+        parent: parent_value.clone(),
+        parent_type,
+        field_def,
+        field_nodes: cf.nodes.to_owned_nodes(),
+        arguments,
+        variables: ctx.variables,
+        saved_path: path.to_saved(),
+        path_cache: OnceLock::new(),
+        data: ctx.data,
+        local_context: local.clone(),
+        operation: ctx.operation,
+        fragments: ctx.fragments,
+        errors: &ctx.errors,
+    });
+    match resolver.resolve_owned(&mut owned_slot) {
+        Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+            ctx,
+            parent_type,
+            field_def,
+            cf,
+            path,
+            local,
+            inst_states,
+            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+        ) {
+            StepResult::Ready(o) => FieldStep::Ready(o),
+            StepResult::Pending(f) => FieldStep::PendingFuture(f),
+        },
+        Some(ResolveFuture::Pending(fut)) => {
+            *detached_out = Some(PendingDetachedField {
+                fut,
+                parent_type,
+                field_def,
+                response_name: cf.response_name,
+                field_nodes: cf.nodes.clone_ref(),
+                named_return_type: cf.named_return_type,
+                child_selection: cf.child_selection.clone(),
+                path: path.to_saved(),
+                local_context: local.clone(),
+                inst_states,
+            });
+            FieldStep::PendingDetached
+        }
+        None => FieldStep::PendingFuture(box_borrowed_async_fallback(
+            ctx,
+            parent_type,
+            field_def,
+            cf,
+            resolver,
+            owned_slot.expect("owned_slot populated when resolve_owned returns None"),
+            inst_states,
+        )),
+    }
 }
 
 #[inline(never)]

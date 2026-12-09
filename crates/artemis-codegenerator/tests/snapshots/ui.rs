@@ -18,10 +18,11 @@
     unreachable_pub,
 )]
 
+use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
-    Ctx, Error, FromValue, FromValueRef, IntoValue, OrderedMap, Registration, ServerBuilder, Value,
-    input_field, input_field_ref, input_object,
+    AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, OrderedMap, Registration,
+    ServerBuilder, TakeFieldValue, TypedObject, Value, input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -35,48 +36,62 @@ pub struct Book {
     pub id: String,
 }
 
+impl TypedObject for Book {
+    fn type_name(&self) -> &'static str {
+        "Book"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(AsFieldValue::as_field_value(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
+        map
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 impl IntoValue for Book {
     fn into_value(self) -> Value {
-        Value::object_unique([("id", self.id.into_value())])
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Book {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
     }
 }
 
 impl FromValue for Book {
     fn from_value(value: &Value) -> Result<Self, Error> {
-        Self::try_from(BookRef::from_value_ref(value)?)
-    }
-}
-
-/// A borrowed view of a [`Book`] parent value: reads fields from the underlying object on demand without decoding or cloning the rest.
-#[derive(Debug, Clone, Copy)]
-pub struct BookRef<'a> {
-    object: &'a OrderedMap<String, Value>,
-}
-
-impl<'a> BookRef<'a> {
-    /// Read the field `id`.
-    pub fn id(self) -> Result<&'a str, Error> {
-        input_field_ref(self.object, "Book", "id")
-    }
-}
-
-impl<'a> FromValueRef<'a> for BookRef<'a> {
-    fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        Ok(Self { object: input_object(value, "Book")? })
-    }
-}
-
-impl<'a> From<BookRef<'a>> for &'a OrderedMap<String, Value> {
-    fn from(value: BookRef<'a>) -> Self {
-        value.object
-    }
-}
-
-impl TryFrom<BookRef<'_>> for Book {
-    type Error = Error;
-
-    fn try_from(value: BookRef<'_>) -> Result<Self, Error> {
-        let object = value.object;
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Book")?;
         Ok(Self {
             id: input_field(object, "Book", "id")?,
         })
@@ -128,12 +143,7 @@ impl QueryBookArgs {
 /// Resolvers of `Book`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait BookResolvers {
     /// Resolves `Book.title: String!`.
-    fn title(
-        &self,
-        ctx: &Ctx<'_>,
-        parent: BookRef<'_>,
-        args: BookTitleArgs,
-    ) -> Result<String, Error>;
+    fn title(&self, ctx: &Ctx<'_>, parent: &Book, args: BookTitleArgs) -> Result<String, Error>;
 }
 
 /// Resolvers of `Query`: every root field. A method missing from the implementation, or with the wrong signature, is a compile error.
@@ -164,9 +174,7 @@ where
     R: BookResolvers + Send + Sync + 'static,
 {
     builder.resolver("Book", "title", move |ctx| {
-        let parent = BookRef::from_value_ref(ctx.parent_value())?;
-        let args = BookTitleArgs::from_ctx(&ctx)?;
-        resolvers.title(&ctx, parent, args)
+        resolvers.title(&ctx, ctx.parent::<Book>()?, BookTitleArgs::from_ctx(&ctx)?)
     })
 }
 

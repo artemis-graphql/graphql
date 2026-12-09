@@ -25,20 +25,20 @@
 //!   method out, or giving it the wrong signature, does not compile;
 //! - `schema::register` adds the SDL, the `DateTime` coercion and every
 //!   resolver in one [`Registration`](artemis_server::Registration);
-//! - `SubscriptionResolvers::stock_changed` returns the store's changes as
-//!   a typed `EventStream<Product>`, and `QueryResolvers::products`
-//!   (`Config::list_stream`) the stream of its items.
+//! - `SubscriptionResolvers::stock_changed` returns the store's changes as an
+//!   unboxed stream of `Product`s, and `QueryResolvers::products`
+//!   (`Config::list_stream`) returns the stream of its items directly.
 //!
 //! The transports (GraphQL over HTTP and SSE at `/graphql`, WebSocket at
 //! `/graphql/ws`) are the hand-written example's [`routes`].
 //!
 //! Run it with `cargo run -p artemis-example-subgraph-codegen`.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use artemis_axum::Shutdown;
-use artemis_server::{Ctx, EntityCtx, Error, EventStream, Server, codes};
+use artemis_server::stream::{Stream, iter};
+use artemis_server::{Ctx, EntityCtx, Error, Server, StreamItem, codes};
 use axum::Router;
 
 pub use artemis_example_subgraph::{
@@ -72,13 +72,11 @@ impl schema::QueryResolvers for InventoryResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: QueryProductsArgs,
-    ) -> Result<EventStream<Product>, Error> {
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
         let products = ctx
             .data::<Inventory>()?
             .list(args.first.unwrap_or(10), args.updated_since);
-        Ok(Box::pin(artemis_server::stream::iter(
-            products.into_iter().map(Ok),
-        )))
+        Ok(iter(products))
     }
 
     fn me(&self, ctx: &Ctx<'_>) -> Result<Option<Viewer>, Error> {
@@ -104,30 +102,22 @@ impl schema::SubscriptionResolvers for InventoryResolvers {
         &self,
         ctx: &Ctx<'_>,
         args: SubscriptionStockChangedArgs,
-    ) -> Result<EventStream<Product>, Error> {
-        let changes = ctx
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
+        Ok(ctx
             .data::<Inventory>()?
-            .stock_changes(args.sku, |record| Ok(record.clone()));
-        Ok(Box::pin(changes))
+            .stock_changes(args.sku, Product::clone))
     }
 }
 
 impl schema::ProductResolvers for InventoryResolvers {
     /// A product's warehouse, batched per level by the warehouse loader;
     /// receives `&Product` via the typed-parent fast path (`Ctx::parent`).
-    fn warehouse<'a>(
-        &'a self,
-        ctx: &Ctx<'_>,
-        parent: &Product,
-    ) -> impl Future<Output = Result<Warehouse, Error>> + Send + use<'a> {
-        let loader = ctx.loader::<WarehouseLoader>();
-        let code = parent.warehouse.clone();
-        async move {
-            loader?
-                .load(code.clone())
-                .await?
-                .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
-        }
+    async fn warehouse(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<Warehouse, Error> {
+        let code = &parent.warehouse;
+        ctx.loader::<WarehouseLoader>()?
+            .load(code.clone())
+            .await?
+            .ok_or_else(|| Error::internal_message(format!("warehouse {code} is missing")))
     }
 }
 
