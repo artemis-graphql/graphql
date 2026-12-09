@@ -63,11 +63,87 @@ Tester::new(server)
     .assert_data(r#"{"product":{"price":"19.99 EUR","taxed":"23.98 EUR"}}"#);
 ```
 
-- `query`, `mutation` and `resolver` each accept a synchronous closure
-  (`|ctx| Ok(value)`), an async closure (`|ctx| async move { ... }`), a
-  fallible-setup async closure (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`),
-  or (on a list field) a `Stream` of items for `@stream` and list collection.
-  For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
+- `query`, `mutation` and `resolver` are the default registration methods.
+  Each accepts a synchronous closure (`|ctx| Ok(value)`), an async closure
+  (`|ctx| async move { ... }`), a fallible-setup async closure
+  (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`), or (on a list
+  field) a `Stream` of items for `@stream` and list collection. Extracting
+  inputs from `ctx` before `async move` keeps async resolvers on the
+  executor's detached fast path (`resolve_detached_borrowed`) with minimal
+  boxed future state and zero parent cloning.
+- When readability matters more than minimizing per-field allocation overhead,
+  you can write a named `async fn(&Ctx<'_>) -> Result<T, Error>` that borrows
+  `&Ctx<'_>` (including `ctx.parent::<T>()`, `ctx.arg_ref`, `ctx.data`, and
+  `ctx.local`) directly across `.await` and register it with `query_async_fn`,
+  `mutation_async_fn`, or `resolver_async_fn` (and `subscription_async_fn`,
+  `subscription_event_async_fn`, `entity_async_fn`, `entity_batch_async_fn`
+  for subscriptions and entities):
+
+  ```rust
+  use artemis_schema_first::SimpleObject;
+  use artemis_server::{Ctx, Error, Server};
+  use artemis_test::Tester;
+
+  #[derive(SimpleObject)]
+  struct Product {
+      sku: String,
+      #[graphql(skip)]
+      warehouse: String,
+  }
+
+  async fn product(ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
+      let sku = ctx.arg_ref::<&str>("sku")?;
+      std::future::ready(()).await;
+      Ok((sku == "a").then(|| Product {
+          sku: sku.to_owned(),
+          warehouse: "east-1".into(),
+      }))
+  }
+
+  async fn warehouse_label(ctx: &Ctx<'_>) -> Result<String, Error> {
+      let code = &ctx.parent::<Product>()?.warehouse;
+      std::future::ready(()).await;
+      Ok(format!("Warehouse {code}"))
+  }
+
+  let server = Server::builder()
+      .sdl(r#"
+          type Query { product(sku: ID!): Product }
+          type Product { sku: ID! warehouseLabel: String! }
+      "#)
+      .query_async_fn("product", product)
+      .resolver_async_fn("Product", "warehouseLabel", warehouse_label)
+      .build()
+      .unwrap();
+
+  Tester::new(server)
+      .execute_blocking(r#"{ product(sku: "a") { warehouseLabel } }"#)
+      .assert_data(r#"{"product":{"warehouseLabel":"Warehouse east-1"}}"#);
+  ```
+
+  Named `async fn` resolvers adapt directly to `AsyncResolver` /
+  `AsyncStreamResolver` / `AsyncEntityResolver` with zero extra boxing or
+  dynamic dispatch beyond that borrowing path, and route field resolvers
+  through `FieldResolver::resolve_owned` (`OwnedResolveContext`). Compared to
+  the detached closure form on the 2-level dataloader N+1 benchmark (100
+  posts, 200 non-root async field calls; see [Performance](performance.md#detached-closures-vs-borrowing-async-fn-resolvers)):
+
+  - with `#[derive(SimpleObject)]` typed parents: `+100` allocations
+    (`2,380` vs `2,280`, `+4.4%`), `+47 KB` (`250 KB` vs `203 KB`), and
+    `~14%` higher median latency (`94.0 µs` vs `82.5 µs`; retaining the parent
+    `Arc` across `.await` prevents moving non-`Copy` sibling fields like
+    `Author.name`, and the boxed future carries `OwnedResolveContext`);
+  - with dynamic `Value::Object` parents: `+600` allocations (`2,649` vs
+    `2,049`, `+29.3%`), `+65 KB` (`271 KB` vs `206 KB`), and `~20%` higher
+    median latency (`107.0 µs` vs `89.0 µs`; each non-root call clones the
+    parent `Value::Object` map into `OwnedResolveContext`).
+
+  Keep the default detached closure form (or `DetachedAsyncResolver`) for hot
+  non-root fields. In Rust 2024, a stream-returning `async fn` using
+  `impl Stream<Item = …> + Send` must add `+ use<>` (or return a concrete
+  stream type such as `stream::Iter` or `EventStream`) so the returned stream
+  does not capture `&Ctx<'_>`'s lifetimes.
+- For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
   `.await`, use `resolver_impl` (`AsyncResolver`, `DetachedAsyncResolver`, or
   `artemis_core::FieldResolver`).
 - Output structs deriving `SimpleObject` implement `TypedObject` and

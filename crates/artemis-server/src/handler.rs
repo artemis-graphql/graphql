@@ -24,18 +24,19 @@ use artemis_federation::{EntityResolver, Representation};
 use crate::builder::{EntityMake, FieldKind, Make, PlainEntity, SubscriberMake};
 use crate::context::{Ctx, EntityCtx};
 use crate::entity::{
-    AsyncEntityResolver, BorrowingEntityAsyncFn, EntityAsyncFn, EntityFn, EntityTryAsyncFn,
+    AsyncEntityFnAdapter, AsyncEntityResolver, BorrowingEntityAsyncFn, EntityAsyncFn, EntityFn,
+    EntityTryAsyncFn,
 };
 use crate::error::Error;
 use crate::local::IntoResolveOutput;
 use crate::resolver::{
-    AsyncFn, AsyncResolver, BorrowingAsyncFn, DetachedAsyncFn, DetachedAsyncResolver, SyncFn,
-    TryAsyncFn,
+    AsyncFn, AsyncFnAdapter, AsyncResolver, BorrowingAsyncFn, DetachedAsyncFn,
+    DetachedAsyncResolver, SyncFn, TryAsyncFn,
 };
 use crate::subscription::{
-    AsyncStreamResolver, BorrowingListStreamAsyncFn, BorrowingSubscribeAsyncFn, IntoEvent,
-    ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn, SubscribeFn, TryListStreamAsyncFn,
-    TrySubscribeAsyncFn,
+    AsyncStreamFnAdapter, AsyncStreamResolver, BorrowingListStreamAsyncFn,
+    BorrowingSubscribeAsyncFn, IntoEvent, ListStreamAsyncFn, ListStreamFn, SubscribeAsyncFn,
+    SubscribeFn, TryListStreamAsyncFn, TrySubscribeAsyncFn,
 };
 
 /// Internal marker types and opaque builder tokens used by the unified
@@ -100,6 +101,63 @@ pub mod marker {
 }
 
 // ---------------------------------------------------------------------------
+// Higher-ranked helper traits for named `async fn` resolvers
+// ---------------------------------------------------------------------------
+
+/// A named `async fn(&Ctx<'_>) -> Result<T, Error>` (or any `Fn(&'a Ctx<'a>)`
+/// returning a future tied to `'a`) accepted by the `*_async_fn` methods on
+/// [`crate::ServerBuilder`].
+///
+/// Implemented automatically for every `async fn(&Ctx<'_>) -> …`,
+/// `async fn<'a>(&'a Ctx<'a>) -> …`, and `async fn<'a, 'b>(&'a Ctx<'b>) -> …`.
+pub trait AsyncCtxFn<'a>: Fn(&'a Ctx<'a>) -> Self::Fut + Send + Sync + 'static {
+    /// The future returned when invoked with a context borrowed for `'a`.
+    type Fut: Future + 'a;
+}
+
+impl<'a, F, Fut> AsyncCtxFn<'a> for F
+where
+    F: Fn(&'a Ctx<'a>) -> Fut + Send + Sync + 'static,
+    Fut: Future + 'a,
+{
+    type Fut = Fut;
+}
+
+/// A named `async fn(&EntityCtx<'_>, Representation) -> Result<T, Error>`
+/// accepted by [`crate::ServerBuilder::entity_async_fn`].
+pub trait AsyncEntityCtxFn<'a>:
+    Fn(&'a EntityCtx<'a>, Representation) -> Self::Fut + Send + Sync + 'static
+{
+    /// The future returned when invoked with an entity context borrowed for `'a`.
+    type Fut: Future + 'a;
+}
+
+impl<'a, F, Fut> AsyncEntityCtxFn<'a> for F
+where
+    F: Fn(&'a EntityCtx<'a>, Representation) -> Fut + Send + Sync + 'static,
+    Fut: Future + 'a,
+{
+    type Fut = Fut;
+}
+
+/// A named `async fn(&EntityCtx<'_>, Vec<Representation>) -> Result<Vec<Result<T, Error>>, Error>`
+/// accepted by [`crate::ServerBuilder::entity_batch_async_fn`].
+pub trait AsyncEntityBatchCtxFn<'a>:
+    Fn(&'a EntityCtx<'a>, Vec<Representation>) -> Self::Fut + Send + Sync + 'static
+{
+    /// The future returned when invoked with an entity context borrowed for `'a`.
+    type Fut: Future + 'a;
+}
+
+impl<'a, F, Fut> AsyncEntityBatchCtxFn<'a> for F
+where
+    F: Fn(&'a EntityCtx<'a>, Vec<Representation>) -> Fut + Send + Sync + 'static,
+    Fut: Future + 'a,
+{
+    type Fut = Fut;
+}
+
+// ---------------------------------------------------------------------------
 // Field closure outputs (`query`, `mutation`, `resolver`)
 // ---------------------------------------------------------------------------
 
@@ -131,6 +189,12 @@ pub trait FieldItem<M: marker::Sealed>: Sized {
     where
         F: Fn(Ctx<'_>) -> Result<Fut, Error> + Send + Sync + 'static,
         Fut: Future<Output = Result<Self, Error>> + Send + 'static;
+
+    #[doc(hidden)]
+    fn build_borrowing_async<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<Self, Error>> + Send;
 }
 
 impl<T: IntoResolveOutput + 'static> FieldItem<marker::Value> for T {
@@ -175,6 +239,25 @@ impl<T: IntoResolveOutput + 'static> FieldItem<marker::Value> for T {
             make: Make::Field(Box::new(move |shared| {
                 Arc::new(TryAsyncFn {
                     f,
+                    shared: Arc::clone(shared),
+                })
+            })),
+        }
+    }
+
+    fn build_borrowing_async<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<Self, Error>> + Send,
+    {
+        marker::BuiltField {
+            kind: FieldKind::Resolver,
+            make: Make::Field(Box::new(move |shared| {
+                Arc::new(BorrowingAsyncFn {
+                    resolver: AsyncFnAdapter {
+                        f,
+                        _out: PhantomData::<fn() -> Self>,
+                    },
                     shared: Arc::clone(shared),
                 })
             })),
@@ -232,6 +315,25 @@ where
                     f,
                     shared: Arc::clone(shared),
                     _stream: PhantomData,
+                })
+            })),
+        }
+    }
+
+    fn build_borrowing_async<F>(f: F, _: marker::Token) -> marker::BuiltField
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<Self, Error>> + Send,
+    {
+        marker::BuiltField {
+            kind: FieldKind::ListStream,
+            make: Make::ListStream(Box::new(move |shared| {
+                Arc::new(BorrowingListStreamAsyncFn {
+                    resolver: AsyncStreamFnAdapter {
+                        f,
+                        _stream: PhantomData::<fn() -> Self>,
+                    },
+                    shared: Arc::clone(shared),
                 })
             })),
         }
@@ -543,6 +645,68 @@ where
                 }) as Arc<dyn EntityResolver>
             }))),
         }
+    }
+}
+
+/// Build a borrowing per-event subscription resolver from a named `async fn`.
+pub(crate) fn build_subscription_event_async_fn<F, T>(f: F) -> marker::BuiltField
+where
+    F: for<'a> AsyncCtxFn<'a>,
+    for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+    T: IntoResolveOutput + 'static,
+{
+    marker::BuiltField {
+        kind: FieldKind::SubscriptionEvent,
+        make: Make::Field(Box::new(move |shared| {
+            Arc::new(BorrowingAsyncFn {
+                resolver: AsyncFnAdapter {
+                    f,
+                    _out: PhantomData::<fn() -> T>,
+                },
+                shared: Arc::clone(shared),
+            })
+        })),
+    }
+}
+
+/// Build a borrowing subscribe resolver from a named `async fn`.
+pub(crate) fn build_subscription_async_fn<F, S>(f: F) -> marker::BuiltSubscriber
+where
+    F: for<'a> AsyncCtxFn<'a>,
+    for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<S, Error>> + Send,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    marker::BuiltSubscriber {
+        make: SubscriberMake::Factory(Box::new(move |shared| {
+            Arc::new(BorrowingSubscribeAsyncFn {
+                resolver: AsyncStreamFnAdapter {
+                    f,
+                    _stream: PhantomData::<fn() -> S>,
+                },
+                shared: Arc::clone(shared),
+            })
+        })),
+    }
+}
+
+/// Build a borrowing per-representation entity resolver from a named `async fn`.
+pub(crate) fn build_entity_async_fn<F, T>(f: F) -> marker::BuiltEntity
+where
+    F: for<'a> AsyncEntityCtxFn<'a>,
+    for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+    T: IntoResolveOutput + Send + 'static,
+{
+    marker::BuiltEntity {
+        make: EntityMake::Factory(Box::new(PlainEntity(move |shared: &Arc<_>| {
+            Arc::new(BorrowingEntityAsyncFn {
+                resolver: AsyncEntityFnAdapter {
+                    f,
+                    _out: PhantomData::<fn() -> T>,
+                },
+                shared: Arc::clone(shared),
+            }) as Arc<dyn EntityResolver>
+        }))),
     }
 }
 

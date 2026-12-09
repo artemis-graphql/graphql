@@ -40,7 +40,9 @@ block_on(async {
   includes values and `Result<T, E>`. An `Err` item ends the stream with
   an error response.
 - `subscription` and `subscription_event` accept synchronous closures, async
-  closures, or fallible-setup async closures (`Result<Fut, Error>`). Async
+  closures, or fallible-setup async closures (`Result<Fut, Error>`). For
+  named `async fn(&Ctx<'_>)` resolvers that borrow `&Ctx<'_>` across `.await`,
+  use `subscription_async_fn` and `subscription_event_async_fn`. Async
   subscribe steps can await connecting to a broker; per-event steps can use
   dataloaders, and each event gets its own loader scope.
 - `Server::subscribe` returns `Err(response)` for a request error, or when

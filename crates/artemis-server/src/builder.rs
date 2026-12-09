@@ -14,9 +14,9 @@ use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
     FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
-    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, SubscriptionResolver,
-    Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
-    is_introspection_type,
+    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
+    SubscriptionResolver, Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value,
+    is_builtin_scalar, is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -29,13 +29,17 @@ use artemis_parser::{self as ast, OperationType};
 use crate::context::{Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
-use crate::entity::{EntityBatchFn, EntityKey, FieldKey, LoaderEntity};
+use crate::entity::{
+    BorrowingEntityBatchAsyncFn, EntityBatchFn, EntityKey, FieldKey, LoaderEntity,
+};
 use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
 };
 use crate::handler::{
-    EntityOutput, FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
-    IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, FieldItem, FieldOutput,
+    IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver,
+    ResolveOutput, StreamOutput, build_entity_async_fn, build_subscription_async_fn,
+    build_subscription_event_async_fn, marker,
 };
 use crate::lifecycle::{
     BuildEvent, Detection, DirectiveKnowledge, Federation, Stage, builtin_directives,
@@ -51,6 +55,7 @@ use crate::resolver::PropertyResolver;
 use crate::scalar::FnScalar;
 use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex, SdlSource, read_path};
 use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
+use crate::subscription::IntoEvent;
 use crate::value::FromValue;
 
 /// Whether the server builds a federation subgraph.
@@ -342,9 +347,17 @@ enum SchemaInput {
 /// Registration methods follow one rule across families:
 ///
 /// - **Bare name** (`resolver`, `query`, `mutation`, `subscription`,
-///   `subscription_event`, `entity`, `type_resolver`, `scalar`): closure form;
-///   for non-closure registrations (`loader`, `app_data`, `instrumentation`,
-///   `document_cache`, `directive`), the primary owned or config form.
+///   `subscription_event`, `entity`, `entity_batch`, `type_resolver`, `scalar`):
+///   closure form; for non-closure registrations (`loader`, `app_data`,
+///   `instrumentation`, `document_cache`, `directive`), the primary owned or
+///   config form.
+/// - **`_async_fn`** (`resolver_async_fn`, `query_async_fn`,
+///   `mutation_async_fn`, `subscription_async_fn`,
+///   `subscription_event_async_fn`, `entity_async_fn`,
+///   `entity_batch_async_fn`): takes a named `async fn` borrowing `&Ctx<'_>`
+///   (or `&EntityCtx<'_>`) across `.await`, adapting it directly to the
+///   borrowing async resolver path (`AsyncResolver`, `AsyncStreamResolver`,
+///   `AsyncEntityResolver`).
 /// - **`_impl`** (`resolver_impl`, `list_stream_impl`, `subscription_impl`,
 ///   `subscription_event_impl`, `entity_impl`, `type_resolver_impl`,
 ///   `scalar_impl`): takes a trait implementation instead of a closure.
@@ -596,6 +609,60 @@ impl ServerBuilder {
         )
     }
 
+    /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` for
+    /// `type_name.field_name`, where `T` is a GraphQL value
+    /// ([`IntoResolveOutput`]) or (for list fields) a
+    /// [`Stream`](crate::stream::Stream) of items ([`IntoEvent`]).
+    ///
+    /// Unlike the closure form ([`resolver`](Self::resolver)), the future may
+    /// borrow `&Ctx<'_>` (including [`Ctx::parent`], [`Ctx::arg_ref`],
+    /// [`Ctx::data`], and [`Ctx::local`]) directly across `.await` without
+    /// hoisting lookups into a synchronous setup phase. It adapts directly to
+    /// [`crate::AsyncResolver`] (or [`crate::AsyncStreamResolver`] for list
+    /// streams) with zero extra boxing or dynamic dispatch beyond that path.
+    ///
+    /// Borrowing `&Ctx<'_>` across `.await` routes through
+    /// [`artemis_core::FieldResolver::resolve_owned`] (moving an
+    /// [`artemis_core::OwnedResolveContext`] into the boxed future) rather than
+    /// the detached fast path (`resolve_detached_borrowed`). For hot non-root
+    /// fields — especially on dynamic `Value::Object` parents (which must be
+    /// cloned) or typed parents with non-`Copy` sibling fields — the detached
+    /// closure form ([`resolver`](Self::resolver)) or
+    /// [`crate::DetachedAsyncResolver`] remains faster and allocates less.
+    ///
+    /// ```
+    /// # use artemis_server::{Ctx, Error, Server};
+    /// async fn greeting(ctx: &Ctx<'_>) -> Result<String, Error> {
+    ///     let name = ctx.arg_ref::<&str>("name")?;
+    ///     std::future::ready(()).await;
+    ///     Ok(format!("Hello, {name}!"))
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { greeting(name: String!): String! }")
+    ///     .resolver_async_fn("Query", "greeting", greeting)
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn resolver_async_fn<F, T, M>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+        M: marker::Sealed,
+        T: FieldItem<M>,
+    {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            T::build_borrowing_async(f, marker::Token(())),
+        )
+    }
+
     /// Register a trait-based field resolver for `type_name.field_name`: any
     /// `artemis-core` [`FieldResolver`], [`crate::AsyncResolver`] (whose
     /// future may borrow `&self` and `&Ctx<'_>` across `.await`), or
@@ -668,6 +735,38 @@ impl ServerBuilder {
         )
     }
 
+    /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` on the query
+    /// root type (value or list stream; see
+    /// [`resolver_async_fn`](Self::resolver_async_fn)).
+    ///
+    /// ```
+    /// # use artemis_server::{Ctx, Error, Server};
+    /// async fn double(ctx: &Ctx<'_>) -> Result<i32, Error> {
+    ///     let n: i32 = ctx.arg("n")?;
+    ///     std::future::ready(()).await;
+    ///     Ok(n * 2)
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { double(n: Int!): Int! }")
+    ///     .query_async_fn("double", double)
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+        M: marker::Sealed,
+        T: FieldItem<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Query),
+            field_name,
+            T::build_borrowing_async(f, marker::Token(())),
+        )
+    }
+
     /// Register a resolver on the mutation root type: synchronous, async,
     /// fallible-setup async, or a stream for a list field (see
     /// [`resolver`](Self::resolver)). Mutation root fields run one after
@@ -682,6 +781,24 @@ impl ServerBuilder {
             Target::Root(OperationType::Mutation),
             field_name,
             Out::into_built(f, marker::Token(())),
+        )
+    }
+
+    /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` on the
+    /// mutation root type (value or list stream; see
+    /// [`resolver_async_fn`](Self::resolver_async_fn)). Mutation root fields
+    /// run one after another, in document order.
+    pub fn mutation_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+        M: marker::Sealed,
+        T: FieldItem<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Mutation),
+            field_name,
+            T::build_borrowing_async(f, marker::Token(())),
         )
     }
 
@@ -762,6 +879,50 @@ impl ServerBuilder {
         )
     }
 
+    /// Register a named `async fn(&Ctx<'_>) -> Result<S, Error>` as the
+    /// subscribe resolver of root subscription field `field_name`, where `S`
+    /// is a [`Stream`](crate::stream::Stream) of [`IntoEvent`] items.
+    ///
+    /// The setup future may borrow `&Ctx<'_>` across `.await` (for example,
+    /// reading arguments or application data after awaiting a broker
+    /// handshake). Because `SubscriptionResolver::subscribe` already runs on a
+    /// borrowing future, this has the same cost as [`subscription`](Self::subscription).
+    ///
+    /// In Rust 2024, an `async fn` returning `impl Stream<Item = …> + Send`
+    /// captures `&Ctx<'_>`'s lifetimes unless you add `+ use<>` (or return a
+    /// concrete stream type such as [`crate::EventStream`] or
+    /// [`crate::stream::Iter`]).
+    ///
+    /// ```
+    /// use artemis_server::{Ctx, Error, Server, stream};
+    ///
+    /// async fn ticks(ctx: &Ctx<'_>) -> Result<stream::Iter<std::ops::Range<i64>>, Error> {
+    ///     let count: i64 = ctx.arg("count")?;
+    ///     std::future::ready(()).await;
+    ///     Ok(stream::iter(0..count))
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { ok: Boolean } type Subscription { ticks(count: Int!): Int! }")
+    ///     .query("ok", |_| Ok(true))
+    ///     .subscription_async_fn("ticks", ticks)
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn subscription_async_fn<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<S, Error>> + Send,
+        S: Stream + Send + 'static,
+        S::Item: IntoEvent,
+    {
+        self.push_built_subscriber(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            build_subscription_async_fn(f),
+        )
+    }
+
     /// Register a trait-based subscribe resolver for `type_name.field_name`,
     /// which must be a root subscription field: any `artemis-core`
     /// [`SubscriptionResolver`] or [`crate::AsyncStreamResolver`].
@@ -814,6 +975,24 @@ impl ServerBuilder {
             Target::Root(OperationType::Subscription),
             field_name,
             Out::into_built(f, marker::Token(())),
+        )
+    }
+
+    /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` as the
+    /// optional per-event step of root subscription field `field_name` (see
+    /// [`subscription_event`](Self::subscription_event)). The future may
+    /// borrow `&Ctx<'_>` (including [`Ctx::parent_value`] and arguments)
+    /// across `.await`.
+    pub fn subscription_event_async_fn<F, T>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> AsyncCtxFn<'a>,
+        for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+        T: IntoResolveOutput + 'static,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            build_subscription_event_async_fn(f),
         )
     }
 
@@ -995,6 +1174,51 @@ impl ServerBuilder {
         self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
     }
 
+    /// Register a named `async fn(&EntityCtx<'_>, Representation) -> Result<T, Error>`
+    /// as a per-representation entity resolver for entity type `type_name`.
+    ///
+    /// All representations of a batch run concurrently inside one wave so
+    /// their dataloader loads share a single dispatch, and each future may
+    /// borrow `&EntityCtx<'_>` across `.await`. Adapts directly to
+    /// [`crate::AsyncEntityResolver`] with the same allocation and dispatch
+    /// profile as [`entity`](Self::entity).
+    ///
+    /// ```
+    /// # use artemis_server::{EntityCtx, Error, Representation, Server, Value};
+    /// async fn resolve_user(
+    ///     ctx: &EntityCtx<'_>,
+    ///     rep: Representation,
+    /// ) -> Result<Option<Value>, Error> {
+    ///     let ty = ctx.type_name();
+    ///     std::future::ready(()).await;
+    ///     Ok(rep.get("id").and_then(Value::as_str).map(|id| {
+    ///         Value::object([
+    ///             ("id", Value::from(id)),
+    ///             ("name", Value::from(format!("{ty} {id}"))),
+    ///         ])
+    ///     }))
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .sdl(r#"
+    ///         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+    ///         type Query { ping: Boolean }
+    ///         type User @key(fields: "id") { id: ID! name: String! }
+    ///     "#)
+    ///     .query("ping", |_ctx| Ok(true))
+    ///     .entity_async_fn("User", resolve_user)
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn entity_async_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> AsyncEntityCtxFn<'a>,
+        for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+        T: IntoResolveOutput + Send + 'static,
+    {
+        self.push_built_entity(type_name, build_entity_async_fn(f))
+    }
+
     /// Register a trait-based entity resolver for entity type `type_name`: any
     /// `artemis-federation` [`EntityResolver`] (receiving every representation
     /// of the type in a request as one batch) or [`crate::AsyncEntityResolver`]
@@ -1020,6 +1244,27 @@ impl ServerBuilder {
             Arc::new(EntityBatchFn {
                 f,
                 shared: Arc::clone(shared),
+            })
+        })
+    }
+
+    /// Register a named
+    /// `async fn(&EntityCtx<'_>, Vec<Representation>) -> Result<Vec<Result<T, Error>>, Error>`
+    /// as an async batch entity resolver: one call per request with every
+    /// representation of `type_name`, whose future may borrow `&EntityCtx<'_>`
+    /// across `.await`.
+    pub fn entity_batch_async_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: for<'a> AsyncEntityBatchCtxFn<'a>,
+        for<'a> <F as AsyncEntityBatchCtxFn<'a>>::Fut:
+            Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
+        T: IntoResolveOutput + 'static,
+    {
+        self.push_plain_entity(type_name, move |shared| {
+            Arc::new(BorrowingEntityBatchAsyncFn {
+                f,
+                shared: Arc::clone(shared),
+                _out: PhantomData::<fn() -> T>,
             })
         })
     }

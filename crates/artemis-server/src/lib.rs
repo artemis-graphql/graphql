@@ -173,8 +173,9 @@ pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
 pub use handler::{
-    EntityOutput, FieldItem, FieldOutput, IntoEntityResolver, IntoFieldResolver,
-    IntoListStreamResolver, IntoSubscriptionResolver, ResolveOutput, StreamOutput, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, FieldItem, FieldOutput,
+    IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver,
+    ResolveOutput, StreamOutput, marker,
 };
 pub use id::Id;
 pub use local::{IntoResolveOutput, WithLocal};

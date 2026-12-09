@@ -386,7 +386,7 @@ where
 }
 
 enum CtxInner<'a> {
-    Borrowed(ResolveContext<'a>),
+    Borrowed(&'a ResolveContext<'a>),
     Owned(&'a OwnedResolveContext<'a>),
 }
 
@@ -501,7 +501,7 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) const fn new(inner: ResolveContext<'a>, shared: &'a Shared) -> Self {
+    pub(crate) const fn new(inner: &'a ResolveContext<'a>, shared: &'a Shared) -> Self {
         Self {
             inner: CtxInner::Borrowed(inner),
             shared,

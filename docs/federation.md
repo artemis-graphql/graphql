@@ -64,8 +64,8 @@ routed by `__typename` and batched per type:
 
 | Builder call | Schema-first macro | Called |
 |---|---|---|
-| `entity` | `#[entity(Type)]` on a function | once per representation (sync or async) |
-| `entity_batch` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
+| `entity` / `entity_async_fn` | `#[entity(Type)]` on a function | once per representation (sync/async closure, or named `async fn(&EntityCtx<'_>, Representation)`) |
+| `entity_batch` / `entity_batch_async_fn` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
 | `entity_loader::<L>(type, "key")` | `#[entity(Type, key = "sku", loader = L)]` on `#[resolvers]` / unit struct | through this request's `DataLoader<L>`, converting the named `@key` field via `FromValue` |
 | `entity_loader_with_key::<L>(type, key_fn)` | `#[entity(Type, key = ["a", "b"], loader = L)]`, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key_fn` projects a representation to `Option<L::Key>` (for compound keys or custom conversions) |
 | `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
