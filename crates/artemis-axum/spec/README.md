@@ -226,10 +226,13 @@ streaming transports. "§" is the
   first `apollo-federation-include-trace` value, trimmed, is `ftv1`; other
   values, or `ftv1` in a later repeated header, attach nothing. SSE
   requests go through the same service (the server sends no inline trace
-  for streamed responses). The `GraphQLRequest` extractor and WebSocket
-  attach nothing; `federated_trace_request(&headers)` is for handlers that
-  want it (documented on both). Checked by reading; `tests/ftv1.rs`
-  covers the service path.
+  for streamed responses). `GraphQLRequest` parses the same header during
+  extraction (exposed via `GraphQLRequest::federated_trace` for `into_parts`
+  callers) and `GraphQLRequest::execute` attaches it when the server has
+  federated tracing on; WebSocket attaches nothing, and
+  `federated_trace_request(&headers)` remains available for handlers that do
+  not use `GraphQLRequest::execute`. Checked by reading; `tests/ftv1.rs`
+  covers both the service and extractor paths.
 - [`Negotiation.tla`](Negotiation.tla) is the decision table for the
   response media type (`lifecycle::negotiate`, also behind
   `ResponseFormat::negotiate`): one scan of every `Accept` header gives each
@@ -690,7 +693,7 @@ probe. The others take seconds.
   panics); a new rejection, method or media type is supported (e.g. the
   incremental-delivery transports); or `params::has_query_key`,
   `decode_get`, `check_content_type`, `read_body` change what they accept;
-  or, for persisted operations, `Outcome::of`, `Reply::cache_control`,
+  or, for persisted operations, `Event::of_response`, `Reply::cache_control`,
   `params::selects_mutation_for`, `params::unsupported_persisted`,
   `has_persisted_identifier`, `GraphQLRequest::execute`, or how
   `artemis-core`'s `PersistedOperations` (`peek_operation`,

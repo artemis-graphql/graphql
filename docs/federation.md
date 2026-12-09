@@ -183,11 +183,15 @@ assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
 
 - **Context-driven, transport-wired.** Instrumentations never read HTTP
   headers directly; `FederatedTracingInstrumentation` checks for the typed
-  `FederatedTraceRequest::Ftv1` value in `RequestData`. `artemis-axum`'s
-  `GraphQL` service automatically parses `apollo-federation-include-trace: ftv1`
-  into `FederatedTraceRequest::Ftv1` whenever `ServerBuilder::federated_tracing`
-  is enabled, so no manual context hook is needed. Custom handlers using
-  `GraphQLRequest` can call `artemis_axum::federated_trace_request(&headers)`.
+  `FederatedTraceRequest::Ftv1` value in `RequestData`. Both `artemis-axum`'s
+  `GraphQL` service and its `GraphQLRequest` extractor (via
+  `GraphQLRequest::execute`) automatically parse
+  `apollo-federation-include-trace: ftv1` into `FederatedTraceRequest::Ftv1`
+  whenever `ServerBuilder::federated_tracing` is enabled, so no manual header
+  handling or context hook is needed. Callers using
+  `GraphQLRequest::into_parts` can read `GraphQLRequest::federated_trace`, and
+  handlers that bypass `GraphQLRequest` can call
+  `artemis_axum::federated_trace_request(&headers)`.
 - **Off by default.** Federated tracing is opt-in (matching `federation-jvm`
   and Artemis's zero-overhead-by-default server builder) so a subgraph reached
   without a trusted router does not expose resolver timings or schema type

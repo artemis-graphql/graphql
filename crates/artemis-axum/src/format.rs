@@ -9,8 +9,11 @@ pub const GRAPHQL_RESPONSE_JSON: &str = "application/graphql-response+json";
 /// `application/json`, the legacy response media type.
 pub const APPLICATION_JSON: &str = "application/json";
 
-/// The media type a GraphQL response is encoded as. It decides the status
-/// code rules (see [`ResponseFormat::status_for`]).
+/// The media type a GraphQL response is encoded as: `2xx` responses carry
+/// the negotiated `Content-Type` (`application/graphql-response+json` or
+/// legacy `application/json`), while request errors and rejections always
+/// use `application/graphql-response+json` (draft §5.1; see
+/// [`ResponseFormat::status_for`] for the status code rules).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ResponseFormat {
     /// `application/graphql-response+json`: request errors (the response has

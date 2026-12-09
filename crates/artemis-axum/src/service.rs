@@ -53,6 +53,22 @@ pub(crate) enum ContextHook {
     Async(Arc<AsyncContextFn>),
 }
 
+#[derive(Clone)]
+struct GraphQLConfig {
+    server: Server,
+    body_limit: usize,
+    timeout: Option<Duration>,
+    context: Option<ContextHook>,
+    #[cfg(feature = "graphiql")]
+    graphiql: bool,
+    multipart: bool,
+    #[cfg(feature = "sse")]
+    sse: bool,
+    #[cfg(feature = "sse")]
+    sse_keep_alive: Option<std::time::Duration>,
+    shutdown: Option<crate::Shutdown>,
+}
+
 /// A GraphQL-over-HTTP endpoint for an [`artemis_server::Server`], as a
 /// [`tower::Service`] you mount at any path:
 ///
@@ -106,7 +122,7 @@ pub(crate) enum ContextHook {
 /// The first step that fails decides the response. Rejections are
 /// labelled `application/graphql-response+json` (a `406`,
 /// `application/json`); a HEAD request gets GET's status and headers
-/// without content.
+/// without content. Cloning is cheap (reference-counted).
 ///
 /// # Server-Sent Events
 ///
@@ -180,24 +196,6 @@ pub(crate) enum ContextHook {
 /// - any other `Accept` (`application/json`, `*/*`, …) gets the complete,
 ///   merged result in one response: a client that cannot read a stream
 ///   still gets everything, without the directives' effect on timing.
-///
-#[derive(Clone)]
-struct GraphQLConfig {
-    server: Server,
-    body_limit: usize,
-    timeout: Option<Duration>,
-    context: Option<ContextHook>,
-    #[cfg(feature = "graphiql")]
-    graphiql: bool,
-    multipart: bool,
-    #[cfg(feature = "sse")]
-    sse: bool,
-    #[cfg(feature = "sse")]
-    sse_keep_alive: Option<std::time::Duration>,
-    shutdown: Option<crate::Shutdown>,
-}
-
-/// Cloning is cheap (reference-counted).
 #[derive(Clone)]
 pub struct GraphQL {
     config: Arc<GraphQLConfig>,
