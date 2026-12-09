@@ -11,8 +11,8 @@ use crate::model::TypeRef;
 use crate::paths::{Paths, Rt};
 use crate::plan::{
     AbstractItem, ArgsItem, DefaultExpr, EnumItem, EventMethod, FieldItem, FieldValueKind, KeyDoc,
-    KeyItem, KeyShape, Method, Plan, ScalarItem, SdlEmbed, StructItem, TraitItem, TraitKind,
-    kind_word,
+    KeyItem, KeyShape, Method, MethodKind, Plan, ScalarItem, SdlEmbed, StructItem, StructKind,
+    TraitItem, TraitKind, kind_word,
 };
 use crate::writer::{Code, Lit, lit_len, raw_hashes};
 
@@ -149,19 +149,23 @@ fn premark_paths(plan: &Plan<'_>) {
         p.mark(Rt::Error);
         p.mark(Rt::InputObject);
         let fields = plan.fields(s.fields);
-        if s.one_of {
-            any_one_of = true;
-            if !fields.is_empty() {
-                p.mark(Rt::InputField);
-            }
-        } else {
-            for f in fields {
-                match f.default {
-                    Some(DefaultExpr::Typed(_)) => p.mark(Rt::InputFieldOrElse),
-                    Some(DefaultExpr::Value(_)) => any_value_default = true,
-                    None => p.mark(Rt::InputField),
+        match s.kind {
+            StructKind::OneOfInput => {
+                any_one_of = true;
+                if !fields.is_empty() {
+                    p.mark(Rt::InputField);
                 }
             }
+            StructKind::Input => {
+                for f in fields {
+                    match f.default {
+                        Some(DefaultExpr::Typed(_)) => p.mark(Rt::InputFieldOrElse),
+                        Some(DefaultExpr::Value(_)) => any_value_default = true,
+                        None => p.mark(Rt::InputField),
+                    }
+                }
+            }
+            StructKind::Object { .. } => unreachable!("plan.inputs holds only input structs"),
         }
         if s.boxed {
             p.mark(Rt::Box);
@@ -254,20 +258,20 @@ fn premark_paths(plan: &Plan<'_>) {
                         p.mark(Rt::Ctx);
                         p.mark(Rt::Result);
                         p.mark(Rt::Error);
-                        if m.subscription || m.stream {
+                        if m.kind.is_stream() {
                             p.mark(Rt::Stream);
                             p.mark(Rt::StreamItem);
                         }
                         if m.is_async {
                             p.mark(Rt::Future);
-                            if m.subscription || m.stream {
+                            if m.kind.is_stream() {
                                 p.mark(Rt::AsyncStreamResolver);
                                 p.mark(Rt::IntoEvent);
                             } else {
                                 p.mark(Rt::AsyncResolver);
                             }
                         }
-                        if let Some(e) = m.event {
+                        if let Some(e) = m.kind.event() {
                             p.mark(Rt::FromValue);
                             if e.is_async {
                                 p.mark(Rt::Future);
@@ -502,12 +506,12 @@ impl Emitter<'_> {
                 }
                 2 => {
                     for s in &self.plan.inputs {
-                        self.structure(c, s, true);
+                        self.structure(c, s);
                     }
                 }
                 3 => {
                     for s in &self.plan.objects {
-                        self.structure(c, s, false);
+                        self.structure(c, s);
                     }
                 }
                 4 => {
@@ -854,27 +858,27 @@ impl Emitter<'_> {
 
     /// An input object or object type's struct (or `@oneOf` enum), with
     /// its conversions.
-    fn structure(&self, c: &mut Code, s: &StructItem<'_>, input: bool) {
+    fn structure(&self, c: &mut Code, s: &StructItem<'_>) {
         let fields = self.plan.fields(s.fields);
         let s_rust = self.s(s.rust);
         let deprecated = Self::any_deprecated(fields);
         c.blank();
-        Self::doc_with_note(c, s.description, |c| {
-            if input {
-                if s.one_of {
-                    c.push("The GraphQL `@oneOf` input object `");
-                    c.push(s.name);
-                    c.push("`: exactly one field is set.");
-                } else {
-                    c.push("The GraphQL input object `");
-                    c.push(s.name);
-                    c.push("`.");
-                }
-            } else {
+        Self::doc_with_note(c, s.description, |c| match s.kind {
+            StructKind::OneOfInput => {
+                c.push("The GraphQL `@oneOf` input object `");
+                c.push(s.name);
+                c.push("`: exactly one field is set.");
+            }
+            StructKind::Input => {
+                c.push("The GraphQL input object `");
+                c.push(s.name);
+                c.push("`.");
+            }
+            StructKind::Object { resolved_by } => {
                 c.push("The GraphQL object type `");
                 c.push(s.name);
                 c.push("`.");
-                if let Some((trait_sym, resolved_range)) = s.resolved_by {
+                if let Some((trait_sym, resolved_range)) = resolved_by {
                     c.push(" Resolved by [`");
                     c.push(self.s(trait_sym));
                     c.push("`]: ");
@@ -894,54 +898,58 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        if s.one_of {
-            c.begin_line();
-            c.push("pub enum ");
-            c.push(s_rust);
-            c.push(" {");
-            c.end_open();
-            for f in fields {
-                Self::field_docs(c, f, "The field", "field");
-                Self::deprecated(c, f.deprecated);
+        match s.kind {
+            StructKind::OneOfInput => {
                 c.begin_line();
-                c.push(self.s(f.rust));
-                c.push_char('(');
-                c.push(self.s(f.ty));
-                c.push("),");
-                c.end_line();
+                c.push("pub enum ");
+                c.push(s_rust);
+                c.push(" {");
+                c.end_open();
+                for f in fields {
+                    Self::field_docs(c, f, "The field", "field");
+                    Self::deprecated(c, f.deprecated);
+                    c.begin_line();
+                    c.push(self.s(f.rust));
+                    c.push_char('(');
+                    c.push(self.s(f.ty));
+                    c.push("),");
+                    c.end_line();
+                }
+                c.close("}");
+                self.one_of_conversions(c, s, fields);
             }
-            c.close("}");
-        } else if fields.is_empty() {
-            c.begin_line();
-            c.push("pub struct ");
-            c.push(s_rust);
-            c.push(" {}");
-            c.end_line();
-        } else {
-            c.begin_line();
-            c.push("pub struct ");
-            c.push(s_rust);
-            c.push(" {");
-            c.end_open();
-            for f in fields {
-                Self::field_docs(c, f, "The field", "field");
-                Self::deprecated(c, f.deprecated);
-                c.begin_line();
-                c.push("pub ");
-                c.push(self.s(f.rust));
-                c.push(": ");
-                c.push(self.s(f.ty));
-                c.push_char(',');
-                c.end_line();
+            StructKind::Input | StructKind::Object { .. } => {
+                if fields.is_empty() {
+                    c.begin_line();
+                    c.push("pub struct ");
+                    c.push(s_rust);
+                    c.push(" {}");
+                    c.end_line();
+                } else {
+                    c.begin_line();
+                    c.push("pub struct ");
+                    c.push(s_rust);
+                    c.push(" {");
+                    c.end_open();
+                    for f in fields {
+                        Self::field_docs(c, f, "The field", "field");
+                        Self::deprecated(c, f.deprecated);
+                        c.begin_line();
+                        c.push("pub ");
+                        c.push(self.s(f.rust));
+                        c.push(": ");
+                        c.push(self.s(f.ty));
+                        c.push_char(',');
+                        c.end_line();
+                    }
+                    c.close("}");
+                }
+                match s.kind {
+                    StructKind::Input => self.input_struct_conversions(c, s, fields),
+                    StructKind::Object { .. } => self.object_struct_conversions(c, s, fields),
+                    StructKind::OneOfInput => unreachable!(),
+                }
             }
-            c.close("}");
-        }
-        if s.one_of {
-            self.one_of_conversions(c, s, fields);
-        } else if input {
-            self.input_struct_conversions(c, s, fields);
-        } else {
-            self.object_struct_conversions(c, s, fields);
         }
         if s.boxed {
             self.box_conversions(c, s_rust);
@@ -2158,27 +2166,31 @@ impl Emitter<'_> {
             AsyncMode::Sync
         };
         self.scratch.clear();
-        if m.subscription {
-            let item = m.event.map_or(m_ret, |e| e.ty);
-            let mut stream_buf = std::mem::take(&mut self.scratch2);
-            stream_buf.clear();
-            self.write_stream_ty(item, &mut stream_buf);
-            let mut ret = std::mem::take(&mut self.scratch);
-            self.write_return_ty(&stream_buf, mode, &mut ret);
-            self.scratch = ret;
-            self.scratch2 = stream_buf;
-        } else if m.stream {
-            let mut stream_buf = std::mem::take(&mut self.scratch2);
-            stream_buf.clear();
-            self.write_stream_ty(m_ret, &mut stream_buf);
-            let mut ret = std::mem::take(&mut self.scratch);
-            self.write_return_ty(&stream_buf, mode, &mut ret);
-            self.scratch = ret;
-            self.scratch2 = stream_buf;
-        } else {
-            let mut ret = std::mem::take(&mut self.scratch);
-            self.write_return_ty(m_ret, mode, &mut ret);
-            self.scratch = ret;
+        match &m.kind {
+            MethodKind::Subscription { event } => {
+                let item = event.map_or(m_ret, |e| e.ty);
+                let mut stream_buf = std::mem::take(&mut self.scratch2);
+                stream_buf.clear();
+                self.write_stream_ty(item, &mut stream_buf);
+                let mut ret = std::mem::take(&mut self.scratch);
+                self.write_return_ty(&stream_buf, mode, &mut ret);
+                self.scratch = ret;
+                self.scratch2 = stream_buf;
+            }
+            MethodKind::ListStream { .. } => {
+                let mut stream_buf = std::mem::take(&mut self.scratch2);
+                stream_buf.clear();
+                self.write_stream_ty(m_ret, &mut stream_buf);
+                let mut ret = std::mem::take(&mut self.scratch);
+                self.write_return_ty(&stream_buf, mode, &mut ret);
+                self.scratch = ret;
+                self.scratch2 = stream_buf;
+            }
+            MethodKind::Plain => {
+                let mut ret = std::mem::take(&mut self.scratch);
+                self.write_return_ty(m_ret, mode, &mut ret);
+                self.scratch = ret;
+            }
         }
 
         let mut len =
@@ -2334,8 +2346,8 @@ impl Emitter<'_> {
 
     fn emit_method_doc(&self, c: &mut Code, type_name: &str, m: &Method<'_>) {
         let model_arena = self.plan.model_arena;
-        Self::doc_with_note(c, m.description, |c| {
-            if let Some(item) = &m.item_ty {
+        Self::doc_with_note(c, m.description, |c| match &m.kind {
+            MethodKind::ListStream { item_ty } => {
                 c.push("Resolves `");
                 c.push(type_name);
                 c.push_char('.');
@@ -2343,9 +2355,10 @@ impl Emitter<'_> {
                 c.push(": ");
                 push_type_ref(c, m.graphql_ty, model_arena);
                 c.push("` as an async list: returns the stream of its items (`");
-                push_type_ref(c, item, model_arena);
+                push_type_ref(c, item_ty, model_arena);
                 c.push("`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.");
-            } else if let Some(e) = m.event {
+            }
+            MethodKind::Subscription { event: Some(e) } => {
                 let e_rust = self.s(e.rust);
                 c.push("Subscribes to `");
                 c.push(type_name);
@@ -2360,7 +2373,8 @@ impl Emitter<'_> {
                 c.push("`](Self::");
                 c.push(e_rust);
                 c.push(") and executed against the subscription's selection set (an `Err` item ends the subscription with that error).");
-            } else if m.subscription {
+            }
+            MethodKind::Subscription { event: None } => {
                 c.push("Subscribes to `");
                 c.push(type_name);
                 c.push_char('.');
@@ -2368,7 +2382,8 @@ impl Emitter<'_> {
                 c.push(": ");
                 push_type_ref(c, m.graphql_ty, model_arena);
                 c.push("`: returns the stream of its events, each executed against the subscription's selection set (an `Err` item ends the subscription with that error).");
-            } else {
+            }
+            MethodKind::Plain => {
                 c.push("Resolves `");
                 c.push(type_name);
                 c.push_char('.');
@@ -2426,7 +2441,7 @@ impl Emitter<'_> {
                     self.emit_method_doc(c, t.type_name, m);
                     Self::deprecated(c, m.deprecated);
                     self.method_signature(c, m, *parent);
-                    if let Some(e) = m.event {
+                    if let Some(e) = m.kind.event() {
                         let m_rust = self.s(m.rust);
                         c.line("");
                         c.begin_line();
@@ -2841,7 +2856,7 @@ impl Emitter<'_> {
                 parent, methods, ..
             } => {
                 let methods = self.plan.methods(*methods);
-                if methods.len() == 1 && methods[0].event.is_none() {
+                if methods.len() == 1 && methods[0].kind.event().is_none() {
                     self.register_method(c, t.type_name, t_rust, *parent, &methods[0], true, true);
                 } else {
                     c.line("builder");
@@ -2948,7 +2963,7 @@ impl Emitter<'_> {
         sole: bool,
         last: bool,
     ) {
-        if let Some(e) = m.event {
+        if let Some(e) = m.kind.event() {
             self.register_call(c, type_name, trait_rust, parent, m, false, false);
             self.register_event(c, trait_rust, m, e, last);
         } else {
@@ -3073,7 +3088,8 @@ impl Emitter<'_> {
             return;
         }
 
-        let call = if m.subscription {
+        let is_subscription = matches!(m.kind, MethodKind::Subscription { .. });
+        let call = if is_subscription {
             "subscription"
         } else {
             "resolver"
@@ -3084,7 +3100,7 @@ impl Emitter<'_> {
         self.scratch.push_str(receiver);
         self.scratch.push_str(call);
         self.scratch.push('(');
-        if m.subscription {
+        if is_subscription {
             let _ = write!(self.scratch, "{}, ", Lit(m.field));
         } else {
             let _ = write!(self.scratch, "{}, {}, ", Lit(type_name), Lit(m.field));
@@ -3204,13 +3220,13 @@ impl Emitter<'_> {
         let send = self.rt(Rt::Send);
         let sync = self.rt(Rt::Sync);
 
-        let is_stream = m.subscription || m.stream;
-        let (call, handler_trait) = if m.subscription {
-            ("subscription_impl", self.rt(Rt::AsyncStreamResolver))
-        } else if m.stream {
-            ("list_stream_impl", self.rt(Rt::AsyncStreamResolver))
-        } else {
-            ("resolver_impl", self.rt(Rt::AsyncResolver))
+        let is_stream = m.kind.is_stream();
+        let (call, handler_trait) = match &m.kind {
+            MethodKind::Subscription { .. } => {
+                ("subscription_impl", self.rt(Rt::AsyncStreamResolver))
+            }
+            MethodKind::ListStream { .. } => ("list_stream_impl", self.rt(Rt::AsyncStreamResolver)),
+            MethodKind::Plain => ("resolver_impl", self.rt(Rt::AsyncResolver)),
         };
 
         c.begin_line();
@@ -3348,7 +3364,7 @@ impl Emitter<'_> {
             )
         };
         let any_value_default = self.plan.inputs.iter().any(|s| {
-            !s.one_of
+            matches!(s.kind, StructKind::Input)
                 && self
                     .plan
                     .fields(s.fields)
@@ -3416,7 +3432,12 @@ impl Emitter<'_> {
         if !self.plan.keys.is_empty() {
             self.key_helpers(c, &object());
         }
-        if self.plan.inputs.iter().any(|s| s.one_of) {
+        if self
+            .plan
+            .inputs
+            .iter()
+            .any(|s| matches!(s.kind, StructKind::OneOfInput))
+        {
             let error = self.rt(Rt::Error);
             c.blank();
             c.line("/// The error for a `@oneOf` input object without exactly one field set.");

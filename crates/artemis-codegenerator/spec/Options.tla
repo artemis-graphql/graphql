@@ -1,36 +1,45 @@
 ---------------------------- MODULE Options ------------------------------
 \* What the generator does with each `Config` option, per kind of type it
-\* names (src/plan.rs `validate_config`, `build`; src/config.rs). The
-\* as-is model is asis/OptionsAsIs.tla. Pinned by tests/options.rs
-\* `outcomes_agree_with_the_model`, which renders every row with and
-\* without the option and compares.
+\* names (src/plan.rs `validate_config`, `check_attribute_targets`,
+\* `check_field_type_targets`, `build`; src/config.rs). The as-is model is
+\* asis/OptionsAsIs.tla. Pinned by `tests/implicit_states.rs`
+\* `options_agree_with_the_model`, which renders every row with and without
+\* the option and compares.
 \* Field modes (`resolve`, `resolve_async`, `property`) per field are the
 \* Classification model; here `resolve` stands for "an option on a field
 \* of this type".
 \*
 \* One row per option and target:
-\*   missing     a name the schema does not have
-\*   builtin     a built-in scalar (`Int`)
-\*   scalar      a custom scalar (mapped with Config::scalar)
+\*   missing         a name the schema does not have
+\*   builtin         a built-in scalar (`Int`)
+\*   scalar          a custom scalar (mapped with Config::scalar)
 \*   enum, input, interface, union, object
-\*   mapped      an object type mapped with Config::map_type
-\*   rootBare    the query root, all of whose fields are methods (it has
-\*               no struct)
-\*   rootStruct  the query root with an extra field (it has a struct)
-\*   subscription  the subscription root
-\* and, for `extra_field`, whether the same (type, key) is given twice.
+\*   mappedInput     an input object mapped with Config::map_type
+\*   mapped          an object type mapped with Config::map_type (property field)
+\*   mappedResolved  an object type mapped with Config::map_type (resolved field)
+\*   rootBare        the query root, all of whose fields are methods (no struct)
+\*   rootStruct      a root type with a generated struct (e.g. referenced as a field type)
+\*   subscription    the subscription root
+\* plus:
+\*   twice           whether the same option/key is given twice (for
+\*                   `extra_field`, `field_type`, `arg_type`)
+\*   propertyArg     for `arg_type`, whether the target field with arguments is
+\*                   served by the default property resolver (`Config::property`)
+\*
 \* The outcome: "error" (reported), "effect" (the output changes as the
 \* option says), "ignored" (accepted, output unchanged) or "both" (the
 \* option given twice is emitted twice).
 
 Options == {"scalar", "map_type", "rename_type", "resolve", "extra_field", "type_attribute",
-            "subscription_event", "list_stream"}
-Targets == {"missing", "builtin", "scalar", "enum", "input", "interface", "union",
-            "object", "mapped", "rootBare", "rootStruct", "subscription"}
-Objects == {"object", "mapped", "rootBare", "rootStruct", "subscription"}
+            "subscription_event", "list_stream", "field_type", "arg_type"}
+Targets == {"missing", "builtin", "scalar", "enum", "input", "mappedInput", "interface",
+            "union", "object", "mapped", "mappedResolved", "rootBare", "rootStruct",
+            "subscription"}
+Objects == {"object", "mapped", "mappedResolved", "rootBare", "rootStruct", "subscription"}
+MappedObjects == {"mapped", "mappedResolved"}
 
-VARIABLES option, target, twice, outcome
-vars == <<option, target, twice, outcome>>
+VARIABLES option, target, twice, propertyArg, outcome
+vars == <<option, target, twice, propertyArg, outcome>>
 
 Outcome ==
     CASE target = "missing" -> "error"
@@ -40,8 +49,8 @@ Outcome ==
       [] option = "resolve" -> IF target \in Objects THEN "effect" ELSE "error"
       \* config.rs `extra_field`: the same (type, key) replaces the earlier
       [] option = "extra_field" ->
-            IF target \in Objects \ {"mapped"} THEN "effect" ELSE "error"
-      \* `validate_config`: a type attribute needs a generated item to go on
+            IF target \in Objects \ MappedObjects THEN "effect" ELSE "error"
+      \* `check_attribute_targets`: a type attribute needs a generated item to go on
       [] option = "type_attribute" ->
             IF target \in {"enum", "input", "interface", "union", "object", "rootStruct"}
             THEN "effect" ELSE "error"
@@ -51,10 +60,24 @@ Outcome ==
       \* other than the subscription root (the field's shape is the
       \* Classification model; here the field is a list)
       [] option = "list_stream" -> IF target \in Objects \ {"subscription"} THEN "effect" ELSE "error"
+      \* `validate_config` + `check_field_type_targets`: applies to unmapped
+      \* input-object fields, non-mapped object fields, roots, and mapped-object
+      \* resolver/entity-key fields; rejected on mapped input objects and mapped
+      \* object property fields.
+      [] option = "field_type" ->
+            IF target \in {"input", "object", "mappedResolved", "rootBare", "rootStruct", "subscription"}
+            THEN "effect" ELSE "error"
+      \* `validate_config`: applies to arguments of object resolver methods;
+      \* rejected on non-objects and on fields served by the default property
+      \* resolver (`Config::property` or `@external`).
+      [] option = "arg_type" ->
+            IF target \in Objects /\ ~propertyArg THEN "effect" ELSE "error"
 
 Init ==
-    /\ option \in Options /\ target \in Targets /\ twice \in BOOLEAN
-    /\ twice => option = "extra_field"
+    /\ option \in Options /\ target \in Targets
+    /\ twice \in BOOLEAN /\ propertyArg \in BOOLEAN
+    /\ twice => option \in {"extra_field", "field_type", "arg_type"}
+    /\ propertyArg => (option = "arg_type" /\ target \in {"object", "mapped", "mappedResolved"})
     /\ outcome = Outcome
 
 Next == UNCHANGED vars
@@ -67,10 +90,16 @@ NoOptionIgnored == outcome # "ignored"
 \* other option (config.rs `later_settings_replace_earlier_ones`).
 LaterReplacesEarlier == outcome # "both"
 
-ProbeError == outcome # "error"
-ProbeEffect == ~(outcome = "effect" /\ option = "type_attribute")
-ProbeSubscription == ~(outcome = "effect" /\ target = "subscription")
-ProbeEventStep == ~(outcome = "effect" /\ option = "subscription_event")
-ProbeListStream == ~(outcome = "effect" /\ option = "list_stream" /\ target = "mapped")
+ProbeFieldTypeMappedError == ~(outcome = "error" /\ option = "field_type" /\ target = "mapped")
+ProbeFieldTypeMappedInputError == ~(outcome = "error" /\ option = "field_type" /\ target = "mappedInput")
+ProbeFieldTypeMappedResolved == ~(outcome = "effect" /\ option = "field_type" /\ target = "mappedResolved")
+ProbeFieldTypeInput == ~(outcome = "effect" /\ option = "field_type" /\ target = "input")
+ProbeArgTypePropertyError == ~(outcome = "error" /\ option = "arg_type" /\ propertyArg)
+ProbeArgTypeMapped == ~(outcome = "effect" /\ option = "arg_type" /\ target = "mapped" /\ ~propertyArg)
 ProbeListStreamSubscription == ~(outcome = "error" /\ option = "list_stream" /\ target = "subscription")
+ProbeListStream == ~(outcome = "effect" /\ option = "list_stream" /\ target = "mapped")
+ProbeEventStep == ~(outcome = "effect" /\ option = "subscription_event")
+ProbeSubscription == ~(outcome = "effect" /\ target = "subscription")
+ProbeEffect == ~(outcome = "effect" /\ option = "type_attribute")
+ProbeError == outcome # "error"
 =============================================================================
