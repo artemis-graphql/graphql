@@ -110,7 +110,7 @@ struct BookLookup {
 struct Book {
     id: Id,
     title: String,
-    #[graphql(internal)]
+    #[graphql(skip)]
     author_id: i64,
     #[graphql(skip)]
     #[allow(dead_code)]
@@ -125,7 +125,7 @@ struct Author {
 
 #[object(complex)]
 impl Book {
-    /// Reads the `#[graphql(internal)]` field directly from `&self` without deserializing.
+    /// Reads the `#[graphql(skip)]` field directly from `&self` without deserializing.
     fn author_name(&self) -> String {
         format!("Author #{}", self.author_id)
     }

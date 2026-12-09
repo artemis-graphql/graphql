@@ -3,11 +3,11 @@
 //! [`artemis_server::Registration`].
 
 use artemis_parser::{self as ast, print_document};
+use artemis_server::schema::{
+    BuilderStep, FederationVersion, GraphQLType, ObjectExtension, ObjectType, SubscriptionType,
+    TypeRegistry,
+};
 use artemis_server::{Registration, Server, ServerBuilder};
-
-use crate::ast_util::FederationVersion;
-use crate::registry::{BuilderStep, TypeRegistry};
-use crate::types::{GraphQLType, ObjectExtension, ObjectType, SubscriptionType};
 
 /// Builds a [`CodeFirstSchema`] from root objects, additional types, and
 /// object extensions.
@@ -85,9 +85,28 @@ impl CodeFirstSchemaBuilder {
     }
 
     /// Register an `extend type` extension ([`ObjectExtension`]), typically in
-    /// a hybrid subgraph where the base type is defined in an SDL file.
+    /// a hybrid subgraph where the base type is defined in an SDL file or to
+    /// attach computed fields and entity resolvers to a `SimpleObject` defined
+    /// in another crate.
     pub fn extend_object<E: ObjectExtension>(mut self, extension: E) -> Self {
         extension.register_extension(&mut self.registry);
+        self
+    }
+
+    /// Mark `T` as externally defined (for example in a `.graphql` SDL file in
+    /// a hybrid subgraph) so referencing `T` from code-first fields or
+    /// arguments uses its GraphQL type name without emitting a duplicate type
+    /// definition.
+    pub fn external_type<T: GraphQLType>(mut self) -> Self {
+        let name = T::type_name();
+        let _ = self.registry.begin_type(&name);
+        self
+    }
+
+    /// Mark GraphQL type `name` as externally defined so code-first traversal
+    /// does not emit a duplicate definition for it.
+    pub fn external_type_name(mut self, name: &str) -> Self {
+        let _ = self.registry.begin_type(name);
         self
     }
 

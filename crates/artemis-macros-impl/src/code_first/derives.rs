@@ -1,794 +1,20 @@
-//! Code-first derives: `SimpleObject`, `InputObject`, `Enum`, `Union`,
-//! `Interface`, and `Scalar`.
+//! Code-first-only derives: `Union` and `Interface`.
+//!
+//! `SimpleObject`, `InputObject`, `Enum`, and `Scalar` are unified in
+//! [`crate::derive`].
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 use quote::{ToTokens, quote};
-use syn::{Expr, Fields, ItemEnum, ItemStruct, LitStr, Type};
+use syn::{Expr, Fields, ItemEnum, LitStr, Type};
 
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
-use crate::names::{RenameRule, strip_raw_owned};
-
-use super::{
-    CfCrate, Directives, emit_default_expr_to_ast, emit_opt_desc, extract_doc_comment, ident_name,
-    parse_crate_type, parse_rename_rule, push_syn_err,
+use crate::meta::{
+    Directives, emit_default_expr_to_ast, emit_implements_calls, emit_opt_desc, emit_type_fn,
+    extract_doc_comment, ident_name, push_syn_err,
 };
 
-fn emit_cf_type_fn(
-    cf: &CfCrate,
-    fn_name: &str,
-    ty: &Type,
-    arg: Option<&str>,
-    semi: bool,
-    out: &mut TokenStream,
-) {
-    let cs = Span::call_site();
-    cf.emit(out, cs);
-    emit::colon2(out, cs);
-    emit::ident(out, fn_name, cs);
-    emit::colon2(out, cs);
-    emit::punct(out, '<', Spacing::Alone, cs);
-    ty.to_tokens(out);
-    emit::punct(out, '>', Spacing::Alone, cs);
-    emit::group(out, Delimiter::Parenthesis, cs, |a| {
-        if let Some(arg_name) = arg {
-            emit::ident(a, arg_name, cs);
-        }
-    });
-    if semi {
-        emit::punct(out, ';', Spacing::Alone, cs);
-    }
-}
-
-fn emit_implements_calls(implements: &[LitStr], out: &mut TokenStream) {
-    let cs = Span::call_site();
-    for i in implements {
-        emit::punct(out, '.', Spacing::Alone, cs);
-        emit::ident(out, "implements", cs);
-        emit::group(out, Delimiter::Parenthesis, cs, |a| i.to_tokens(a));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SimpleObject
-// ---------------------------------------------------------------------------
-
-struct SimpleField<'a> {
-    ident: &'a syn::Ident,
-    ty: &'a Type,
-    gql_name: String,
-    desc: Option<String>,
-    skip: bool,
-    internal: bool,
-    directives: Directives,
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn simple_object(input: TokenStream) -> TokenStream {
-    let item: ItemStruct = match syn::parse2(input) {
-        Ok(s) => s,
-        Err(e) => return e.to_compile_error(),
-    };
-    let mut errors = Errors::default();
-
-    let Fields::Named(named) = &item.fields else {
-        errors.spanned(
-            &item.ident,
-            "`SimpleObject` requires a struct with named fields",
-        );
-        return errors.to_compile_errors();
-    };
-
-    let mut name_override: Option<String> = None;
-    let mut rename_fields = RenameRule::CamelCase;
-    let mut complex = false;
-    let mut cf = CfCrate::default_path();
-    let mut server_override: Option<Type> = None;
-    let mut directives = Directives::default();
-    let mut implements: Vec<LitStr> = Vec::new();
-
-    for attr in item.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-        if let Err(e) = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let s: LitStr = meta.value()?.parse()?;
-                name_override = Some(s.value());
-                Ok(())
-            } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_all") {
-                let s: LitStr = meta.value()?.parse()?;
-                if let Some(r) = parse_rename_rule(&s, &mut errors) {
-                    rename_fields = r;
-                }
-                Ok(())
-            } else if meta.path.is_ident("complex") {
-                complex = true;
-                Ok(())
-            } else if meta.path.is_ident("implements") {
-                let s: LitStr = meta.value()?.parse()?;
-                implements.push(s);
-                Ok(())
-            } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
-                Ok(())
-            } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
-                Ok(())
-            } else if directives.try_parse_meta(&meta)? {
-                Ok(())
-            } else {
-                Err(meta.error("unknown attribute on `SimpleObject`"))
-            }
-        }) {
-            push_syn_err(&mut errors, e);
-        }
-    }
-
-    let gql_name = name_override.unwrap_or_else(|| ident_name(&item.ident));
-    let container_desc = extract_doc_comment(&item.attrs);
-
-    let mut fields = Vec::with_capacity(named.named.len());
-    for f in &named.named {
-        let Some(f_ident) = f.ident.as_ref() else {
-            continue;
-        };
-        let mut f_name_override: Option<String> = None;
-        let mut skip = false;
-        let mut internal = false;
-        let mut f_dirs = Directives::default();
-        let mut has_explicit_deprecation = false;
-
-        for attr in f.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-            if let Err(e) = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("name") {
-                    let s: LitStr = meta.value()?.parse()?;
-                    f_name_override = Some(s.value());
-                    Ok(())
-                } else if meta.path.is_ident("skip") {
-                    skip = true;
-                    Ok(())
-                } else if meta.path.is_ident("internal") {
-                    internal = true;
-                    Ok(())
-                } else {
-                    if meta.path.is_ident("deprecation") {
-                        has_explicit_deprecation = true;
-                    }
-                    if f_dirs.try_parse_meta(&meta)? {
-                        Ok(())
-                    } else {
-                        Err(meta.error("unknown attribute on `SimpleObject` field"))
-                    }
-                }
-            }) {
-                push_syn_err(&mut errors, e);
-            }
-        }
-        if !has_explicit_deprecation {
-            f_dirs.add_rust_deprecated(&f.attrs);
-        }
-        let f_gql_name = f_name_override
-            .unwrap_or_else(|| rename_fields.apply_owned(strip_raw_owned(f_ident.to_string())));
-
-        fields.push(SimpleField {
-            ident: f_ident,
-            ty: &f.ty,
-            gql_name: f_gql_name,
-            desc: extract_doc_comment(&f.attrs),
-            skip,
-            internal,
-            directives: f_dirs,
-        });
-    }
-
-    if !errors.is_empty() {
-        return errors.to_compile_errors();
-    }
-
-    let ident = &item.ident;
-    let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
-    let server = cf.server(server_override.as_ref());
-
-    // TypedObject + IntoValue + AsFieldValue: visible fields only (`internal` and
-    // `skip` stay on the Rust struct inside `Arc<Self>` and never reach responses).
-    let visible_fields: Vec<crate::derive::OutputFieldRef<'_>> = fields
-        .iter()
-        .filter(|f| !f.skip && !f.internal)
-        .map(|f| crate::derive::OutputFieldRef {
-            ident: f.ident,
-            gql_name: f.gql_name.as_str(),
-        })
-        .collect();
-    let typed_impls = crate::derive::emit_typed_object_impls(
-        ident,
-        &item.generics,
-        &gql_name,
-        server,
-        &visible_fields,
-    );
-
-    // GraphQLType: register visible fields only (not `skip` or `internal`).
-    let register_field_types = lazy(|out| {
-        for f in fields.iter().filter(|f| !f.skip && !f.internal) {
-            emit_cf_type_fn(&cf, "register_output", f.ty, Some("__registry"), true, out);
-        }
-    });
-
-    let field_meta_exprs = lazy(|out| {
-        let cs = Span::call_site();
-        for f in fields.iter().filter(|f| !f.skip && !f.internal) {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "field", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                cf.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "FieldMeta", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |n| {
-                    emit::str_lit(n, &f.gql_name, cs);
-                    emit::punct(n, ',', Spacing::Alone, cs);
-                    emit_cf_type_fn(&cf, "output_type_ref", f.ty, None, false, n);
-                });
-                emit_opt_desc(f.desc.as_deref(), a);
-                f.directives.emit_calls(&cf, a);
-            });
-        }
-    });
-
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
-    let implements_calls = lazy(|out| emit_implements_calls(&implements, out));
-
-    let complex_call = lazy(|out| {
-        if complex {
-            let cs = Span::call_site();
-            emit::punct(out, '<', Spacing::Alone, cs);
-            emit::ident(out, "Self", cs);
-            emit::ident(out, "as", cs);
-            cf.emit(out, cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "ComplexObject", cs);
-            emit::punct(out, '>', Spacing::Alone, cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "register_complex", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::ident(a, "__registry", cs);
-            });
-            emit::punct(out, ';', Spacing::Alone, cs);
-        }
-    });
-
-    quote! {
-        #typed_impls
-
-        impl #impl_generics #cf::GraphQLType for #ident #ty_generics #where_clause {
-            fn type_name() -> ::std::borrow::Cow<'static, str> {
-                ::std::borrow::Cow::Borrowed(#gql_name)
-            }
-
-            fn register(__registry: &mut #cf::TypeRegistry) {
-                if !__registry.begin_type(#gql_name) {
-                    return;
-                }
-                #register_field_types
-                __registry.register_object(
-                    #cf::ObjectMeta::new(#gql_name)
-                        #container_desc_call
-                        #implements_calls
-                        #container_dir_calls
-                        #field_meta_exprs
-                );
-                #complex_call
-            }
-        }
-
-        impl #impl_generics #cf::OutputType for #ident #ty_generics #where_clause {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// InputObject
-// ---------------------------------------------------------------------------
-
-enum DefaultMode {
-    None,
-    TraitDefault,
-    Expr(Expr),
-}
-
-struct InputField<'a> {
-    ident: &'a syn::Ident,
-    ty: &'a Type,
-    gql_name: String,
-    desc: Option<String>,
-    default: DefaultMode,
-    default_sdl: Option<LitStr>,
-    directives: Directives,
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn input_object(input: TokenStream) -> TokenStream {
-    let item: ItemStruct = match syn::parse2(input) {
-        Ok(s) => s,
-        Err(e) => return e.to_compile_error(),
-    };
-    let mut errors = Errors::default();
-
-    let Fields::Named(named) = &item.fields else {
-        errors.spanned(
-            &item.ident,
-            "`InputObject` requires a struct with named fields",
-        );
-        return errors.to_compile_errors();
-    };
-
-    let mut name_override: Option<String> = None;
-    let mut rename_fields = RenameRule::CamelCase;
-    let mut cf = CfCrate::default_path();
-    let mut server_override: Option<Type> = None;
-    let mut directives = Directives::default();
-
-    for attr in item.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-        if let Err(e) = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let s: LitStr = meta.value()?.parse()?;
-                name_override = Some(s.value());
-                Ok(())
-            } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_all") {
-                let s: LitStr = meta.value()?.parse()?;
-                if let Some(r) = parse_rename_rule(&s, &mut errors) {
-                    rename_fields = r;
-                }
-                Ok(())
-            } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
-                Ok(())
-            } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
-                Ok(())
-            } else if directives.try_parse_meta(&meta)? {
-                Ok(())
-            } else {
-                Err(meta.error("unknown attribute on `InputObject`"))
-            }
-        }) {
-            push_syn_err(&mut errors, e);
-        }
-    }
-
-    let gql_name = name_override.unwrap_or_else(|| ident_name(&item.ident));
-    let container_desc = extract_doc_comment(&item.attrs);
-
-    let mut fields = Vec::with_capacity(named.named.len());
-    for f in &named.named {
-        let Some(f_ident) = f.ident.as_ref() else {
-            continue;
-        };
-        let mut f_name_override: Option<String> = None;
-        let mut default = DefaultMode::None;
-        let mut default_sdl = None;
-        let mut f_dirs = Directives::default();
-        let mut has_explicit_deprecation = false;
-
-        for attr in f.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-            if let Err(e) = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("name") {
-                    let s: LitStr = meta.value()?.parse()?;
-                    f_name_override = Some(s.value());
-                    Ok(())
-                } else if meta.path.is_ident("default") {
-                    if meta.input.peek(syn::Token![=]) {
-                        let expr: Expr = meta.value()?.parse()?;
-                        default = DefaultMode::Expr(expr);
-                    } else {
-                        default = DefaultMode::TraitDefault;
-                    }
-                    Ok(())
-                } else if meta.path.is_ident("default_sdl") {
-                    let s: LitStr = meta.value()?.parse()?;
-                    default_sdl = Some(s);
-                    Ok(())
-                } else {
-                    if meta.path.is_ident("deprecation") {
-                        has_explicit_deprecation = true;
-                    }
-                    if f_dirs.try_parse_meta(&meta)? {
-                        Ok(())
-                    } else {
-                        Err(meta.error("unknown attribute on `InputObject` field"))
-                    }
-                }
-            }) {
-                push_syn_err(&mut errors, e);
-            }
-        }
-        if !has_explicit_deprecation {
-            f_dirs.add_rust_deprecated(&f.attrs);
-        }
-        let f_gql_name = f_name_override
-            .unwrap_or_else(|| rename_fields.apply_owned(strip_raw_owned(f_ident.to_string())));
-
-        fields.push(InputField {
-            ident: f_ident,
-            ty: &f.ty,
-            gql_name: f_gql_name,
-            desc: extract_doc_comment(&f.attrs),
-            default,
-            default_sdl,
-            directives: f_dirs,
-        });
-    }
-
-    if !errors.is_empty() {
-        return errors.to_compile_errors();
-    }
-
-    let ident = &item.ident;
-    let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
-    let server = cf.server(server_override.as_ref());
-
-    let read_fields = lazy(|out| {
-        let cs = Span::call_site();
-        for f in &fields {
-            f.ident.to_tokens(out);
-            emit::punct(out, ':', Spacing::Alone, cs);
-            server.emit(out, cs);
-            emit::colon2(out, cs);
-            match &f.default {
-                DefaultMode::None => {
-                    emit::ident(out, "input_field", cs);
-                    emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                        emit::ident(a, "__object", cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::str_lit(a, &gql_name, cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::str_lit(a, &f.gql_name, cs);
-                    });
-                }
-                DefaultMode::TraitDefault => {
-                    emit::ident(out, "input_field_or_else", cs);
-                    emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                        emit::ident(a, "__object", cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::str_lit(a, &gql_name, cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::str_lit(a, &f.gql_name, cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::path(a, &["core", "default", "Default", "default"], cs);
-                    });
-                }
-                DefaultMode::Expr(expr) => {
-                    emit::ident(out, "input_field_or_else", cs);
-                    emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                        emit::ident(a, "__object", cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::str_lit(a, &gql_name, cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::str_lit(a, &f.gql_name, cs);
-                        emit::punct(a, ',', Spacing::Alone, cs);
-                        emit::punct(a, '|', Spacing::Joint, cs);
-                        emit::punct(a, '|', Spacing::Alone, cs);
-                        expr.to_tokens(a);
-                    });
-                }
-            }
-            emit::punct(out, '?', Spacing::Alone, cs);
-            emit::punct(out, ',', Spacing::Alone, cs);
-        }
-    });
-
-    let register_field_types = lazy(|out| {
-        for f in &fields {
-            emit_cf_type_fn(&cf, "register_input", f.ty, Some("__registry"), true, out);
-        }
-    });
-
-    let field_meta_exprs = lazy(|out| {
-        let cs = Span::call_site();
-        for f in &fields {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "field", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                cf.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "InputValueMeta", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |n| {
-                    emit::str_lit(n, &f.gql_name, cs);
-                    emit::punct(n, ',', Spacing::Alone, cs);
-                    emit_cf_type_fn(&cf, "input_type_ref", f.ty, None, false, n);
-                });
-                emit_opt_desc(f.desc.as_deref(), a);
-                if let Some(sdl) = &f.default_sdl {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "default_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        cf.emit(d, cs);
-                        emit::colon2(d, cs);
-                        emit::ident(d, "parse_const_value", cs);
-                        emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
-                    });
-                } else if let DefaultMode::Expr(expr) = &f.default {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "default_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        emit_default_expr_to_ast(expr, &cf, server, d);
-                    });
-                }
-                f.directives.emit_calls(&cf, a);
-            });
-        }
-    });
-
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
-
-    quote! {
-        #[automatically_derived]
-        #[allow(deprecated)]
-        impl #impl_generics #server::FromValue for #ident #ty_generics #where_clause {
-            fn from_value(__value: &#server::Value) -> #server::Result<Self> {
-                let __object = #server::input_object(__value, #gql_name)?;
-                ::core::result::Result::Ok(Self {
-                    #read_fields
-                })
-            }
-        }
-
-        #[automatically_derived]
-        impl #impl_generics #server::FromValue for ::std::boxed::Box<#ident #ty_generics> #where_clause {
-            #[inline]
-            fn from_value(__value: &#server::Value) -> #server::Result<Self> {
-                <#ident #ty_generics as #server::FromValue>::from_value(__value)
-                    .map(::std::boxed::Box::new)
-            }
-        }
-
-        impl #impl_generics #cf::GraphQLType for #ident #ty_generics #where_clause {
-            fn type_name() -> ::std::borrow::Cow<'static, str> {
-                ::std::borrow::Cow::Borrowed(#gql_name)
-            }
-
-            fn register(__registry: &mut #cf::TypeRegistry) {
-                if !__registry.begin_type(#gql_name) {
-                    return;
-                }
-                #register_field_types
-                __registry.register_input_object(
-                    #cf::InputObjectMeta::new(#gql_name)
-                        #container_desc_call
-                        #container_dir_calls
-                        #field_meta_exprs
-                );
-            }
-        }
-
-        impl #impl_generics #cf::InputType for #ident #ty_generics #where_clause {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Enum
-// ---------------------------------------------------------------------------
-
-struct EnumVariant<'a> {
-    ident: &'a syn::Ident,
-    gql_name: String,
-    desc: Option<String>,
-    directives: Directives,
-}
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn enumeration(input: TokenStream) -> TokenStream {
-    let item: ItemEnum = match syn::parse2(input) {
-        Ok(e) => e,
-        Err(e) => return e.to_compile_error(),
-    };
-    let mut errors = Errors::default();
-
-    let mut name_override: Option<String> = None;
-    let mut rename_items = RenameRule::ScreamingSnakeCase;
-    let mut cf = CfCrate::default_path();
-    let mut server_override: Option<Type> = None;
-    let mut directives = Directives::default();
-
-    for attr in item.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-        if let Err(e) = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let s: LitStr = meta.value()?.parse()?;
-                name_override = Some(s.value());
-                Ok(())
-            } else if meta.path.is_ident("rename_items") || meta.path.is_ident("rename_all") {
-                let s: LitStr = meta.value()?.parse()?;
-                if let Some(r) = parse_rename_rule(&s, &mut errors) {
-                    rename_items = r;
-                }
-                Ok(())
-            } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
-                Ok(())
-            } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
-                Ok(())
-            } else if directives.try_parse_meta(&meta)? {
-                Ok(())
-            } else {
-                Err(meta.error("unknown attribute on `Enum`"))
-            }
-        }) {
-            push_syn_err(&mut errors, e);
-        }
-    }
-
-    let gql_name = name_override.unwrap_or_else(|| ident_name(&item.ident));
-    let container_desc = extract_doc_comment(&item.attrs);
-
-    let mut variants = Vec::with_capacity(item.variants.len());
-    for v in &item.variants {
-        if !matches!(v.fields, Fields::Unit) {
-            errors.spanned(
-                v,
-                "`Enum` variants must be unit variants (use `Union` or `Interface` for data variants)",
-            );
-            continue;
-        }
-        let mut v_name_override: Option<String> = None;
-        let mut v_dirs = Directives::default();
-        let mut has_explicit_deprecation = false;
-
-        for attr in v.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-            if let Err(e) = attr.parse_nested_meta(|meta| {
-                if meta.path.is_ident("name") {
-                    let s: LitStr = meta.value()?.parse()?;
-                    v_name_override = Some(s.value());
-                    Ok(())
-                } else {
-                    if meta.path.is_ident("deprecation") {
-                        has_explicit_deprecation = true;
-                    }
-                    if v_dirs.try_parse_meta(&meta)? {
-                        Ok(())
-                    } else {
-                        Err(meta.error("unknown attribute on `Enum` variant"))
-                    }
-                }
-            }) {
-                push_syn_err(&mut errors, e);
-            }
-        }
-        if !has_explicit_deprecation {
-            v_dirs.add_rust_deprecated(&v.attrs);
-        }
-        let v_gql_name = v_name_override
-            .unwrap_or_else(|| rename_items.apply_owned(strip_raw_owned(v.ident.to_string())));
-
-        variants.push(EnumVariant {
-            ident: &v.ident,
-            gql_name: v_gql_name,
-            desc: extract_doc_comment(&v.attrs),
-            directives: v_dirs,
-        });
-    }
-
-    if !errors.is_empty() {
-        return errors.to_compile_errors();
-    }
-
-    let ident = &item.ident;
-    let server = cf.server(server_override.as_ref());
-
-    let from_arms = lazy(|out| {
-        let cs = Span::call_site();
-        for v in &variants {
-            emit::str_lit(out, &v.gql_name, cs);
-            emit::punct(out, '=', Spacing::Joint, cs);
-            emit::punct(out, '>', Spacing::Alone, cs);
-            emit::path(out, &["core", "result", "Result", "Ok"], cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::ident(a, "Self", cs);
-                emit::colon2(a, cs);
-                v.ident.to_tokens(a);
-            });
-            emit::punct(out, ',', Spacing::Alone, cs);
-        }
-    });
-    let into_arms = lazy(|out| {
-        let cs = Span::call_site();
-        for v in &variants {
-            emit::ident(out, "Self", cs);
-            emit::colon2(out, cs);
-            v.ident.to_tokens(out);
-            emit::punct(out, '=', Spacing::Joint, cs);
-            emit::punct(out, '>', Spacing::Alone, cs);
-            emit::str_lit(out, &v.gql_name, cs);
-            emit::punct(out, ',', Spacing::Alone, cs);
-        }
-    });
-    let value_meta_exprs = lazy(|out| {
-        let cs = Span::call_site();
-        for v in &variants {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "value", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                cf.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "EnumValueMeta", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |n| {
-                    emit::str_lit(n, &v.gql_name, cs);
-                });
-                emit_opt_desc(v.desc.as_deref(), a);
-                v.directives.emit_calls(&cf, a);
-            });
-        }
-    });
-
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
-
-    quote! {
-        #[automatically_derived]
-        #[allow(deprecated)]
-        impl #server::FromValue for #ident {
-            fn from_value(__value: &#server::Value) -> #server::Result<Self> {
-                match #server::enum_value(__value, #gql_name)? {
-                    #from_arms
-                    __other => ::core::result::Result::Err(
-                        #server::unknown_enum_value(#gql_name, __other),
-                    ),
-                }
-            }
-        }
-
-        #[automatically_derived]
-        #[allow(deprecated)]
-        impl #server::IntoValue for #ident {
-            #[inline]
-            fn into_value(self) -> #server::Value {
-                #server::Value::Enum(::std::string::String::from(match self {
-                    #into_arms
-                }))
-            }
-        }
-
-        #[automatically_derived]
-        #[allow(deprecated)]
-        impl #server::AsFieldValue for #ident {
-            #[inline]
-            fn as_field_value(&self) -> #server::ObjectField<'_> {
-                #server::ObjectField::Enum(match self {
-                    #into_arms
-                })
-            }
-        }
-
-        impl #cf::GraphQLType for #ident {
-            fn type_name() -> ::std::borrow::Cow<'static, str> {
-                ::std::borrow::Cow::Borrowed(#gql_name)
-            }
-
-            fn register(__registry: &mut #cf::TypeRegistry) {
-                if !__registry.begin_type(#gql_name) {
-                    return;
-                }
-                __registry.register_enum(
-                    #cf::EnumMeta::new(#gql_name)
-                        #container_desc_call
-                        #container_dir_calls
-                        #value_meta_exprs
-                );
-            }
-        }
-
-        impl #cf::InputType for #ident {}
-        impl #cf::OutputType for #ident {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Union
-// ---------------------------------------------------------------------------
+use super::{CfCrate, parse_crate_type};
 
 struct MemberVariant<'a> {
     ident: &'a syn::Ident,
@@ -861,6 +87,10 @@ fn emit_member_into_arms(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Union
+// ---------------------------------------------------------------------------
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn union(input: TokenStream) -> TokenStream {
     let item: ItemEnum = match syn::parse2(input) {
@@ -907,6 +137,7 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
     let ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let server = cf.server(server_override.as_ref());
+    let meta = cf.meta_path();
 
     let into_value_body = if members.is_empty() {
         quote!(match self {})
@@ -928,8 +159,8 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
 
     let register_members = lazy(|out| {
         for m in &members {
-            emit_cf_type_fn(
-                &cf,
+            emit_type_fn(
+                meta,
                 "register_output",
                 m.inner_ty,
                 Some("__registry"),
@@ -960,7 +191,7 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
     });
 
     let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
 
     quote! {
         #[automatically_derived]
@@ -1151,6 +382,7 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
     let ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
     let server = cf.server(server_override.as_ref());
+    let meta = cf.meta_path();
 
     let into_value_body = if members.is_empty() {
         quote!(match self {})
@@ -1173,8 +405,8 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
     let register_members = lazy(|out| {
         let cs = Span::call_site();
         for m in &members {
-            emit_cf_type_fn(
-                &cf,
+            emit_type_fn(
+                meta,
                 "register_output",
                 m.inner_ty,
                 Some("__registry"),
@@ -1204,9 +436,16 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
 
     let register_field_types = lazy(|out| {
         for f in &iface_fields {
-            emit_cf_type_fn(&cf, "register_output", &f.ty, Some("__registry"), true, out);
+            emit_type_fn(
+                meta,
+                "register_output",
+                &f.ty,
+                Some("__registry"),
+                true,
+                out,
+            );
             for a in &f.args {
-                emit_cf_type_fn(&cf, "register_input", &a.ty, Some("__registry"), true, out);
+                emit_type_fn(meta, "register_input", &a.ty, Some("__registry"), true, out);
             }
         }
     });
@@ -1225,7 +464,7 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                 emit::group(a, Delimiter::Parenthesis, cs, |n| {
                     emit::str_lit(n, &f.name, cs);
                     emit::punct(n, ',', Spacing::Alone, cs);
-                    emit_cf_type_fn(&cf, "output_type_ref", &f.ty, None, false, n);
+                    emit_type_fn(meta, "output_type_ref", &f.ty, None, false, n);
                 });
                 emit_opt_desc(f.desc.as_deref(), a);
                 for arg in &f.args {
@@ -1240,7 +479,7 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                         emit::group(aa, Delimiter::Parenthesis, cs, |an| {
                             emit::str_lit(an, &arg.name, cs);
                             emit::punct(an, ',', Spacing::Alone, cs);
-                            emit_cf_type_fn(&cf, "input_type_ref", &arg.ty, None, false, an);
+                            emit_type_fn(meta, "input_type_ref", &arg.ty, None, false, an);
                         });
                         emit_opt_desc(arg.desc.as_deref(), aa);
                         if let Some(sdl) = &arg.default_sdl {
@@ -1256,19 +495,19 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                             emit::punct(aa, '.', Spacing::Alone, cs);
                             emit::ident(aa, "default_value", cs);
                             emit::group(aa, Delimiter::Parenthesis, cs, |d| {
-                                emit_default_expr_to_ast(expr, &cf, server, d);
+                                emit_default_expr_to_ast(expr, meta, server, d);
                             });
                         }
-                        arg.directives.emit_calls(&cf, aa);
+                        arg.directives.emit_calls(meta, aa);
                     });
                 }
-                f.directives.emit_calls(&cf, a);
+                f.directives.emit_calls(meta, a);
             });
         }
     });
 
     let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
     let implements_calls = lazy(|out| emit_implements_calls(&implements, out));
 
     quote! {
@@ -1302,153 +541,5 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
         }
 
         impl #impl_generics #cf::OutputType for #ident #ty_generics #where_clause {}
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Scalar
-// ---------------------------------------------------------------------------
-
-#[allow(clippy::too_many_lines)]
-pub(super) fn scalar(input: TokenStream) -> TokenStream {
-    let item: ItemStruct = match syn::parse2(input) {
-        Ok(s) => s,
-        Err(e) => return e.to_compile_error(),
-    };
-    let mut errors = Errors::default();
-
-    let is_newtype = matches!(&item.fields, Fields::Unnamed(u) if u.unnamed.len() == 1);
-    if !is_newtype {
-        errors.spanned(
-            &item.ident,
-            "`Scalar` requires a newtype tuple struct like `struct DateTime(pub i64);`",
-        );
-        return errors.to_compile_errors();
-    }
-
-    let mut name_override: Option<String> = None;
-    let mut serialize: Option<Expr> = None;
-    let mut parse: Option<Expr> = None;
-    let mut cf = CfCrate::default_path();
-    let mut server_override: Option<Type> = None;
-    let mut directives = Directives::default();
-
-    for attr in item.attrs.iter().filter(|a| a.path().is_ident("graphql")) {
-        if let Err(e) = attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("name") {
-                let s: LitStr = meta.value()?.parse()?;
-                name_override = Some(s.value());
-                Ok(())
-            } else if meta.path.is_ident("serialize") {
-                serialize = Some(meta.value()?.parse()?);
-                Ok(())
-            } else if meta.path.is_ident("parse") {
-                parse = Some(meta.value()?.parse()?);
-                Ok(())
-            } else if meta.path.is_ident("crate") {
-                cf.set(parse_crate_type(&meta)?);
-                Ok(())
-            } else if meta.path.is_ident("server_crate") {
-                server_override = Some(parse_crate_type(&meta)?);
-                Ok(())
-            } else if directives.try_parse_meta(&meta)? {
-                Ok(())
-            } else {
-                Err(meta.error("unknown attribute on `Scalar`"))
-            }
-        }) {
-            push_syn_err(&mut errors, e);
-        }
-    }
-
-    let gql_name = name_override.unwrap_or_else(|| ident_name(&item.ident));
-    let container_desc = extract_doc_comment(&item.attrs);
-
-    if serialize.is_some() != parse.is_some() {
-        errors.spanned(
-            &item.ident,
-            "`Scalar` requires both `serialize = ...` and `parse = ...` when either is given",
-        );
-    }
-
-    if !errors.is_empty() {
-        return errors.to_compile_errors();
-    }
-
-    let ident = &item.ident;
-    let server = cf.server(server_override.as_ref());
-
-    let register_coercer = if let (Some(ser), Some(par)) = (&serialize, &parse) {
-        quote! {
-            __registry.add_registration(|__builder: #server::ServerBuilder| {
-                __builder.scalar(#gql_name, #ser, #par)
-            });
-        }
-    } else {
-        quote! {
-            __registry.add_registration(|__builder: #server::ServerBuilder| {
-                __builder.scalar(
-                    #gql_name,
-                    |__v: &#server::Value| ::core::result::Result::<_, #server::Error>::Ok(__v.clone()),
-                    |__v: &#server::Value| ::core::result::Result::<_, #server::Error>::Ok(__v.clone()),
-                )
-            });
-        }
-    };
-
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(&cf, out));
-
-    quote! {
-        impl #server::FromValue for #ident {
-            #[inline]
-            fn from_value(__value: &#server::Value) -> #server::Result<Self> {
-                #server::FromValue::from_value(__value).map(Self)
-            }
-        }
-
-        impl #server::IntoValue for #ident {
-            #[inline]
-            fn into_value(self) -> #server::Value {
-                #server::IntoValue::into_value(self.0)
-            }
-        }
-
-        impl #server::AsFieldValue for #ident {
-            #[inline]
-            fn as_field_value(&self) -> #server::ObjectField<'_> {
-                use #server::__private::{FieldTier1 as _, FieldTier2 as _};
-                #server::__private::Field1::new(&self.0).__artemis_field()
-            }
-        }
-
-        impl #server::TakeFieldValue for #ident {
-            #[inline]
-            fn take_field_value(&mut self) -> #server::Value {
-                use #server::__private::{TakeTier1 as _, TakeTier2 as _, TakeTier3 as _};
-                #server::__private::Take1::new(&mut self.0).__artemis_take()
-            }
-        }
-
-        impl #cf::GraphQLType for #ident {
-            fn type_name() -> ::std::borrow::Cow<'static, str> {
-                ::std::borrow::Cow::Borrowed(#gql_name)
-            }
-
-            fn register(__registry: &mut #cf::TypeRegistry) {
-                if !__registry.begin_type(#gql_name) {
-                    return;
-                }
-                __registry.register_scalar(
-                    #cf::ScalarMeta::new(#gql_name)
-                        #container_desc_call
-                        #container_dir_calls
-                );
-                #register_coercer
-            }
-        }
-
-        impl #cf::InputType for #ident {}
-        impl #cf::OutputType for #ident {}
     }
 }

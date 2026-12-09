@@ -135,6 +135,7 @@ mod pipeline;
 mod registration;
 mod resolver;
 mod scalar;
+pub mod schema;
 mod sdl;
 mod server;
 mod subscription;

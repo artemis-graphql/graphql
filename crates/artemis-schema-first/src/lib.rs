@@ -220,31 +220,53 @@
 //!
 //! # Derives
 //!
+//! The four derives here (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) are
+//! the single unified derives shared across all Artemis tiers —
+//! `artemis-code-first` re-exports these exact macros. Each derive emits both
+//! the `artemis-server` value conversions and `artemis_server::schema`
+//! metadata (`GraphQLType`, `OutputType`, `InputType`), so a type derived once
+//! works in runtime closures, `#[resolvers]`, `artemis-codegenerator`
+//! (`Config::map_type`), and `CodeFirstSchema` without needing a dependency on
+//! `artemis-code-first`.
+//!
 //! - [`SimpleObject`] (structs with named fields): `TypedObject`, `IntoValue`,
-//!   and `AsFieldValue` so the struct can be returned directly from resolvers,
-//!   streams, `WithLocal<T>`, and dataloaders, and read back in child resolvers
-//!   via `#[parent] p: &T` or `ctx.parent::<T>()`. Fields are camelCased
-//!   by default; `#[graphql(internal)]` and `#[graphql(skip)]` hide Rust-only
-//!   fields from GraphQL responses while keeping them accessible on the typed
-//!   parent; `#[graphql(resolvers = "a")]` (or `resolvers = ["a", "b"]`)
-//!   declares SDL fields served by field resolvers when compile-time SDL
-//!   checking is enabled.
-//! - [`InputObject`] (structs with named fields): `FromValue` reading each
-//!   field (camelCased) with `input_field`; `Option` fields are optional,
-//!   `#[graphql(default)]` / `#[graphql(default = expr)]` fill absent
-//!   fields, `#[graphql(skip)]` always uses `Default::default()` (and
-//!   takes neither `default` nor `name`).
-//! - [`Enum`] (unit-only enums): `FromValue` and `IntoValue`; values are
+//!   `AsFieldValue`, `GraphQLType`, and `OutputType` so the struct can be
+//!   returned directly from resolvers, streams, `WithLocal<T>`, and
+//!   dataloaders, read back in child resolvers via `#[parent] p: &T` or
+//!   `ctx.parent::<T>()`, and registered in a code-first schema. Fields are
+//!   camelCased by default; `#[graphql(skip)]` hides Rust-only fields from
+//!   GraphQL responses and schema metadata while keeping them accessible on
+//!   the typed parent; `#[graphql(resolvers = "a")]` (or
+//!   `resolvers = ["a", "b"]`) declares SDL fields served by field resolvers
+//!   when compile-time SDL checking is enabled; `#[graphql(complex)]` invokes
+//!   a same-crate `#[object(complex)] impl Self`; federation directives such as
+//!   `#[graphql(key = "sku")]`, `shareable`, `tag = "..."`, `inaccessible`
+//!   populate schema metadata.
+//! - [`InputObject`] (structs with named fields): `FromValue` (for `Self` and
+//!   `Box<Self>`), `GraphQLType`, and `InputType` reading each field
+//!   (camelCased) with `input_field`; `Option` fields are optional,
+//!   `#[graphql(default)]` / `#[graphql(default = expr)]` fill absent fields,
+//!   `#[graphql(default_sdl = "...")]` sets an explicit SDL constant default,
+//!   `#[graphql(one_of)]` attaches `@oneOf`, and `#[graphql(skip)]` always
+//!   uses `Default::default()` (omitted from GraphQL input and schema
+//!   metadata; takes neither `default`, `default_sdl`, `name`, nor
+//!   directives).
+//! - [`Enum`] (unit-only enums): `FromValue`, `IntoValue`, `AsFieldValue`,
+//!   `GraphQLType`, `InputType`, and `OutputType`; values are
 //!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`), one per variant.
-//! - [`Scalar`] (newtypes): `FromValue` and `IntoValue` through the
-//!   wrapped type, and with `#[graphql(serialize = f, parse = g)]` a
-//!   `register_scalar` function registering the coercion
-//!   (`ServerBuilder::scalar`).
+//! - [`Scalar`] (newtypes with one tuple or named field): `FromValue`,
+//!   `IntoValue`, `AsFieldValue`, `TakeFieldValue`, `GraphQLType`, `InputType`,
+//!   and `OutputType` through the wrapped type; with
+//!   `#[graphql(serialize = f, parse = g)]`, emits `register_scalar` (for
+//!   schema-first `ServerBuilder::register`) and registers the coercer
+//!   automatically when used in a code-first schema.
 //!
 //! Names are overridable with `#[graphql(name = "...")]` (type, field,
 //! variant) and `#[graphql(rename_all = "...")]` (`camelCase`,
 //! `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, `lowercase`,
-//! `UPPERCASE`, `verbatim`).
+//! `UPPERCASE`, `verbatim`). Rust `///` doc comments and `#[deprecated]`
+//! populate GraphQL descriptions and `@deprecated` in schema metadata (in
+//! schema-first mode, the SDL remains the source of truth).
 //!
 //! # Compile-time SDL checks
 //!
@@ -323,7 +345,7 @@
 //! struct Book {
 //!     title: String,
 //!     shelf: Shelf,
-//!     #[graphql(internal)]
+//!     #[graphql(skip)]
 //!     author: String,
 //! }
 //!
@@ -699,19 +721,23 @@ pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
     artemis_macros_impl::entity_key(attr.into(), item.into()).into()
 }
 
-/// Derive `TypedObject`, `IntoValue`, and `AsFieldValue` for a struct with
-/// named fields representing a GraphQL output object.
+/// Derive `TypedObject`, `IntoValue`, `AsFieldValue`, `GraphQLType`, and
+/// `OutputType` for a struct with named fields representing a GraphQL output
+/// object.
 ///
-/// When a schema path is configured (`#[graphql(schema = "...")]` or
+/// Re-exported identically by `artemis-code-first`. When a schema path is
+/// configured (`#[graphql(schema = "...")]` or
 /// `[package.metadata.artemis] schema`), every visible field is checked against
 /// the SDL object type at compile time (unknown fields, missing fields without
 /// resolvers, fields with arguments, wrong types, wrong nullability).
 ///
-/// Use `#[graphql(internal)]` (or `#[graphql(skip)]`) for Rust-only fields
-/// carried on the parent struct for child resolvers that must never reach a
-/// response, and `#[graphql(resolvers = "field")]` (or
-/// `#[graphql(resolvers = ["a", "b"])]`) for SDL fields served by registered
-/// field resolvers.
+/// Use `#[graphql(skip)]` for Rust-only fields carried on the parent struct
+/// for child resolvers that must never reach a response or schema,
+/// `#[graphql(resolvers = "field")]` (or `#[graphql(resolvers = ["a", "b"])]`)
+/// for SDL fields served by registered field resolvers, `#[graphql(complex)]`
+/// when a same-crate `#[object(complex)] impl Self` provides computed fields or
+/// entities, and federation directives like `#[graphql(key = "sku")]` for
+/// code-first schema metadata.
 ///
 /// ```
 /// use artemis_schema_first::SimpleObject;
@@ -722,7 +748,7 @@ pub fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// struct Book {
 ///     id: String,
 ///     title: String,
-///     #[graphql(internal)]
+///     #[graphql(skip)]
 ///     author_name: String,
 /// }
 ///
@@ -749,8 +775,9 @@ pub fn derive_simple_object(item: TokenStream) -> TokenStream {
     artemis_macros_impl::derive_simple_object(item.into()).into()
 }
 
-/// Derive `FromValue` for a struct with named fields read from a GraphQL
-/// input object.
+/// Derive `FromValue`, `GraphQLType`, and `InputType` for a struct with named
+/// fields read from a GraphQL input object (re-exported identically by
+/// `artemis-code-first`).
 ///
 /// ```
 /// use artemis_schema_first::InputObject;
@@ -773,8 +800,9 @@ pub fn derive_input_object(item: TokenStream) -> TokenStream {
     artemis_macros_impl::derive_input_object(item.into()).into()
 }
 
-/// Derive `FromValue` and `IntoValue` for a unit-only enum mapped to a
-/// GraphQL enum.
+/// Derive `FromValue`, `IntoValue`, `AsFieldValue`, `GraphQLType`, `InputType`,
+/// and `OutputType` for a unit-only enum mapped to a GraphQL enum (re-exported
+/// identically by `artemis-code-first`).
 ///
 /// ```
 /// use artemis_schema_first::Enum;
@@ -795,9 +823,11 @@ pub fn derive_enum(item: TokenStream) -> TokenStream {
     artemis_macros_impl::derive_enum(item.into()).into()
 }
 
-/// Derive `FromValue` and `IntoValue` for a newtype through the value it
-/// wraps, and — with `#[graphql(serialize = f, parse = g)]` — a
-/// `register_scalar` function that registers the scalar's coercion.
+/// Derive `FromValue`, `IntoValue`, `AsFieldValue`, `TakeFieldValue`,
+/// `GraphQLType`, `InputType`, and `OutputType` for a single-field struct
+/// through the value it wraps (re-exported identically by `artemis-code-first`),
+/// and — with `#[graphql(serialize = f, parse = g)]` — a `register_scalar`
+/// function plus automatic code-first coercer registration.
 ///
 /// ```
 /// use artemis_schema_first::Scalar;

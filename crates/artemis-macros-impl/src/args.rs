@@ -6,15 +6,14 @@
 //!   (`Product.warehouse`) or a string literal (`"warehouseCode"`);
 //! - `key = value` pairs, where the value is a string literal, a boolean,
 //!   an array of string literals, or — for keys that take code — a type
-//!   (`loader = ProductLoader`, `crate = my::server`) or an expression
-//!   (`default = 10`, `serialize = my::serialize`).
+//!   (`loader = ProductLoader`, `crate = my::server`).
 
 use proc_macro2::{Spacing, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Expr, Ident, Lit, LitBool, LitStr, Token, Type, bracketed};
+use syn::{Ident, Lit, LitBool, LitStr, Token, Type, bracketed};
 
 /// A positional attribute argument.
 #[derive(Clone)]
@@ -51,7 +50,6 @@ pub(crate) enum Value {
     Bool(LitBool),
     StrList(Vec<LitStr>, Span),
     Type(Box<Type>),
-    Expr(Box<Expr>),
 }
 
 impl Value {
@@ -61,7 +59,6 @@ impl Value {
             Self::Bool(b) => b.span,
             Self::StrList(_, span) => *span,
             Self::Type(t) => t.span(),
-            Self::Expr(e) => e.span(),
         }
     }
 }
@@ -98,13 +95,6 @@ fn ident_eq_key(ident: &Ident, key: &str) -> bool {
     ident.unraw() == key
 }
 
-/// Keys whose value is an expression.
-fn is_expr_key(ident: &Ident) -> bool {
-    ident_eq_key(ident, "default")
-        || ident_eq_key(ident, "serialize")
-        || ident_eq_key(ident, "parse")
-}
-
 /// Keys whose value is a type or path.
 fn is_type_key(ident: &Ident) -> bool {
     ident_eq_key(ident, "loader") || ident_eq_key(ident, "crate")
@@ -125,9 +115,7 @@ impl Parse for Args {
                 })?;
                 if input.peek(Token![=]) {
                     input.parse::<Token![=]>()?;
-                    let value = if is_expr_key(&ident) {
-                        Value::Expr(Box::new(input.parse()?))
-                    } else if is_type_key(&ident) {
+                    let value = if is_type_key(&ident) {
                         Value::Type(Box::new(input.parse()?))
                     } else if input.peek(LitStr) {
                         Value::Str(input.parse()?)
@@ -181,7 +169,7 @@ fn try_parse_fast(tokens: &TokenStream) -> Option<Args> {
                 Some(TokenTree::Punct(p))
                     if p.as_char() == '=' && p.spacing() == Spacing::Alone =>
                 {
-                    if is_expr_key(&ident) || is_type_key(&ident) {
+                    if is_type_key(&ident) {
                         return None;
                     }
                     iter.next();
@@ -404,17 +392,6 @@ impl Args {
                 value: Value::Type(t),
                 ..
             }) => Some(t),
-            _ => None,
-        }
-    }
-
-    /// An expression-valued `key`.
-    pub(crate) fn expr(&self, key: &str) -> Option<&Expr> {
-        match self.get(key) {
-            Some(Named {
-                value: Value::Expr(e),
-                ..
-            }) => Some(e),
             _ => None,
         }
     }

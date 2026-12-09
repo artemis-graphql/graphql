@@ -22,9 +22,9 @@ use crate::datetime::DateTime;
 /// some (see [`StockChanges`]).
 pub const CHANGES_CAPACITY: usize = 64;
 
-/// A product record.
+/// A product stocked by this subgraph; other subgraphs extend it by SKU.
 #[derive(SimpleObject, Debug, Clone, PartialEq, Eq)]
-#[graphql(resolvers = "warehouse")]
+#[graphql(key = "sku", resolvers = "warehouse")]
 pub struct Product {
     /// Stock keeping unit (the entity key).
     pub sku: Id,
@@ -36,7 +36,7 @@ pub struct Product {
     pub updated_at: DateTime,
     /// Code of the warehouse holding the stock (resolved to a [`Warehouse`]
     /// by `Product.warehouse`; never serialized directly).
-    #[graphql(internal)]
+    #[graphql(skip)]
     pub warehouse: String,
 }
 

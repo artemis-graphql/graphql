@@ -1,0 +1,61 @@
+error: `#[object]` accepts at most one of `complex`, `extends`, or `subscription`
+  --> tests/ui/object.rs:34:1
+   |
+34 | #[object(complex, extends)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this error originates in the attribute macro `object` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: use `rename_all` instead of `rename_fields`
+  --> tests/ui/object.rs:43:10
+   |
+43 | #[object(rename_fields = "snake_case")]
+   |          ^^^^^^^^^^^^^
+
+error: use `#[arg("...")]` instead of `#[graphql(name = "...")]` to rename a parameter
+  --> tests/ui/object.rs:54:38
+   |
+54 |     fn renamed_via_graphql(#[graphql(name = "x")] y: String) -> String {
+   |                                      ^^^^
+
+error: use `#[object(subscription)]` on the impl block instead of `#[subscription]` on a method
+  --> tests/ui/object.rs:63:5
+   |
+63 |     #[subscription]
+   |     ^^^^^^^^^^^^^^^
+
+error: `#[graphql(...)]` on a parameter only applies to GraphQL arguments
+  --> tests/ui/object.rs:58:32
+   |
+58 |     fn graphql_on_data(#[data] #[graphql(default = 1)] db: &Db) -> i64 {
+   |                                ^
+
+error: a field resolver returns one value, not a stream: add `#[graphql(stream)]` for an async list, or use `#[object(subscription)]` for a subscription root
+  --> tests/ui/object.rs:68:30
+   |
+68 |     fn misplaced_stream() -> impl Stream<Item = i64> + Send + 'static {
+   |                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `#[entity]` on `#[object]` for `Product` cannot target `Other`
+  --> tests/ui/object.rs:76:10
+   |
+76 | #[entity(Other, key = "sku", loader = ProductLoader)]
+   |          ^^^^^
+
+error: a batch #[entity] function returns one value per key, in order: `Vec<T>` or `Result<Vec<T>, E>`
+  --> tests/ui/object.rs:84:49
+   |
+84 |     fn bad_return(reps: Vec<Representation>) -> Option<Product> {
+   |                                                 ^^^^^^
+
+error: an #[entity_key] function projects key fields to a loader key synchronously; remove `async`
+  --> tests/ui/object.rs:95:14
+   |
+95 |     async fn async_key(sku: String) -> Result<String, Error> {
+   |              ^^^^^^^^^
+
+error: an #[entity_key] function returns the loader key `K` (or `Option<K>` to reject a representation with `BAD_USER_INPUT`)
+  --> tests/ui/object.rs:95:40
+   |
+95 |     async fn async_key(sku: String) -> Result<String, Error> {
+   |                                        ^^^^^^
