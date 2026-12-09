@@ -2234,12 +2234,8 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         &self.states
     }
 
-    pub(crate) fn finish(&mut self, response: Option<&mut ExecutionResponse>) {
+    pub(crate) fn finish(mut self, response: Option<&mut ExecutionResponse>) {
         self.close(CloseEvent::Finish, response);
-    }
-
-    pub(crate) fn cancel(&mut self) {
-        self.close(CloseEvent::Cancel, None);
     }
 
     fn close(&mut self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
@@ -2272,7 +2268,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
 
 impl<S: Deref<Target = Schema>> Drop for OwnedRequestHooks<S> {
     fn drop(&mut self) {
-        self.cancel();
+        self.close(CloseEvent::Cancel, None);
     }
 }
 

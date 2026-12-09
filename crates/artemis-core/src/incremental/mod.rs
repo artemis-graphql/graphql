@@ -464,7 +464,7 @@ where
     // Construct the owned request-lifecycle guard *before* `async move` so
     // even dropping the `ResponseStream` before its first poll runs
     // `on_request_cancelled`.
-    let mut owned_hooks = OwnedRequestHooks::new(
+    let owned_hooks = OwnedRequestHooks::new(
         schema,
         data,
         extensions,
@@ -474,7 +474,7 @@ where
         started,
     );
     let publisher = Box::pin(async move {
-        {
+        let final_payload = {
             let ast::Definition::Operation(operation) = &document.definitions[index] else {
                 unreachable!("prepare_operation selected an operation definition");
             };
@@ -519,9 +519,16 @@ where
                 general: probe.is_some_and(|p| p.force_general),
                 probe,
             };
-            publish(&op, &root_value, dispatcher, &out).await;
-        }
+            publish(&op, &root_value, dispatcher, &out).await
+        };
+        // Close request hooks before transitioning to `Completed` and handing
+        // over the terminal payload synchronously (no `YieldOnce`): if an
+        // `on_request_end` hook panics, `IncrementalStream::drop` observes the
+        // non-terminal phase and transitions it cleanly to `Failed`; otherwise
+        // `IncrementalStream::poll_next` completes the publisher future and
+        // yields the terminal payload in the same poll.
         owned_hooks.finish(None);
+        out.finish_with(final_payload);
     });
     ResponseStream::new(IncrementalStream::new(publisher, emitter))
 }
