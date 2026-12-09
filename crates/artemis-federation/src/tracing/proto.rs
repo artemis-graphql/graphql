@@ -595,7 +595,7 @@ pub(crate) struct TraceNode {
     /// Lower 30 bits: child count; bit 30: `sequential_indices`; bit 31: `indexed`.
     child_count_and_flags: u32,
     pub(crate) first_error: u32,
-    pub(crate) encoded_len: u32,
+    encoded_len: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<TraceNode>() == 64);
@@ -781,7 +781,8 @@ pub(crate) fn encode_trace(
             .expect("ftv1 trace exceeds 4 GiB");
     }
     let root_len = nodes[0].encoded_len as usize + nodes[0].own_fields_len(spans, errors);
-    nodes[0].encoded_len = u32::try_from(root_len).expect("ftv1 trace exceeds 4 GiB");
+    let _ = u32::try_from(root_len).expect("ftv1 trace exceeds 4 GiB");
+    nodes[0].encoded_len = 0;
 
     let start_len = start_time.encoded_len();
     let end_len = end_time.encoded_len();
@@ -813,11 +814,12 @@ pub(crate) fn encode_trace(
 
         let mut next = nodes[0].first_child;
         while next != NONE {
-            let node = &nodes[next as usize];
+            let node = &mut nodes[next as usize];
             let sibling = node.next_sibling;
             let first_child = node.first_child;
+            let child_len = std::mem::take(&mut node.encoded_len) as usize;
 
-            w.write_len_prefix(TAG_NODE_CHILD, node.encoded_len as usize);
+            w.write_len_prefix(TAG_NODE_CHILD, child_len);
             node.encode_own_fields(&mut w, spans, text, errors);
 
             if first_child != NONE {
@@ -842,6 +844,10 @@ pub(crate) fn encode_trace(
             }
         }
         debug_assert_eq!(w.rest, []);
+        debug_assert!(
+            nodes.iter().all(|n| n.encoded_len == 0),
+            "Pass 2 must reset every node's encoded_len back to 0"
+        );
     }
 
     (buf, total_len)
@@ -1049,5 +1055,35 @@ mod tests {
             assert_eq!(table.intern(s), *id);
             assert_eq!(table.get(*id), s);
         }
+    }
+
+    #[test]
+    fn encode_trace_is_reentrant_on_same_nodes() {
+        let mut strings = StringTable::new();
+        let a_id = strings.intern("a");
+        let b_id = strings.intern("b");
+        let ty_id = strings.intern("Int");
+        let mut root = TraceNode::new(NodeId::Root, NONE);
+        root.first_child = 1;
+        root.last_child = 1;
+        let mut child1 = TraceNode::new(NodeId::ResponseName(a_id), 0);
+        child1.return_type = ty_id;
+        child1.start_time = 10;
+        child1.end_time = 20;
+        child1.first_child = 2;
+        child1.last_child = 2;
+        let mut child2 = TraceNode::new(NodeId::ResponseName(b_id), 1);
+        child2.return_type = ty_id;
+        child2.start_time = 12;
+        child2.end_time = 18;
+        let mut nodes = vec![root, child1, child2];
+        let ts = Timestamp {
+            seconds: 100,
+            nanos: 5,
+        };
+        let (buf1, len1) = encode_trace(ts, ts, 20, &mut nodes, &strings, &[]);
+        let (buf2, len2) = encode_trace(ts, ts, 20, &mut nodes, &strings, &[]);
+        assert_eq!(len1, len2);
+        assert_eq!(&buf1[..len1], &buf2[..len2]);
     }
 }

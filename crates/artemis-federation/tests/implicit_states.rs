@@ -3,9 +3,13 @@
 
 mod common;
 
-use artemis_core::{PathSegment, Value};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use artemis_core::{BoxFuture, FieldError, PathSegment, ResolvedValue, Value};
 use artemis_federation::{
-    ErrorCode, FederationError, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+    EntityBatchResult, EntityContext, EntityResolver, ErrorCode, FederationError, Representation,
+    RepresentationEntityResolver, Subgraph, SubgraphBuilder,
 };
 use common::{reps, run};
 
@@ -187,4 +191,390 @@ fn object_entity_cannot_resolve_to_another_entity_type() {
 #[test]
 fn interface_entity_resolves_only_to_its_implementations() {
     assert_slot_failed(r#"[{ __typename: "Node", id: "1" }]"#, "\"U\"");
+}
+
+// ---------------------------------------------------------------------------
+// D-1 (EntitiesDispatchAsIs.tla, NoDispatchPanic): a custom EntityResolver
+// returning `is_sync_per_item() == true` while `resolve_entity_sync` returns
+// `Err(rep)` panicked at `.expect("is_sync_per_item resolver must return Ok")`
+// instead of falling back to `resolve_entities_sync` / `resolve_entities`.
+// ---------------------------------------------------------------------------
+
+struct ClaimedSyncButFallsBack {
+    async_calls: AtomicUsize,
+}
+
+impl EntityResolver for ClaimedSyncButFallsBack {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    // Intentionally leaves `resolve_entity_sync` at its default `Err(rep)`
+    // and `resolve_entities_sync` at its default `Err(reps)`.
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+struct PartialSyncFallback {
+    sync_hits: AtomicUsize,
+    async_items: AtomicUsize,
+}
+
+impl EntityResolver for PartialSyncFallback {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        // Resolve id "1" synchronously; hand other ids back to the batch path.
+        if representation.get("id").and_then(Value::as_str) == Some("1") {
+            self.sync_hits.fetch_add(1, Ordering::Relaxed);
+            Ok(Ok(ResolvedValue::new(representation.into_value())))
+        } else {
+            Err(representation)
+        }
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_items
+            .fetch_add(representations.len(), Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[test]
+fn is_sync_per_item_with_err_resolve_entity_sync_falls_back_without_panicking() {
+    let p_resolver = Arc::new(ClaimedSyncButFallsBack {
+        async_calls: AtomicUsize::new(0),
+    });
+    let u_resolver = Arc::new(ClaimedSyncButFallsBack {
+        async_calls: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver("P", Arc::clone(&p_resolver))
+        .entity_resolver("U", Arc::clone(&u_resolver))
+        .entity_resolver("Node", RepresentationEntityResolver)
+        .entity_resolver("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+
+    // Single-type contiguous batch (`resolve_one_batch`, Contiguous(n)).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "P", id: "2" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"P","id":"2"}]}"#
+    );
+
+    // Single-type with trailing routing failure (`resolve_one_batch`, Contiguous(len < n)).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "Unknown", id: "2" }]"#,
+        )),
+    );
+    assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},null]}"#
+    );
+
+    // Single-type sparse batch (`resolve_one_batch`, Sparse).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "Unknown", id: "0" }, { __typename: "P", id: "1" }]"#,
+        )),
+    );
+    assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,{"__typename":"P","id":"1"}]}"#
+    );
+
+    // Multi-type where all resolvers claim `is_sync_per_item = true` (`resolve_many_batches`).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "U", id: "2" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"U","id":"2"}]}"#
+    );
+    assert_eq!(p_resolver.async_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(u_resolver.async_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn partial_sync_per_item_fallback_resolves_each_item_once() {
+    let p_resolver = Arc::new(PartialSyncFallback {
+        sync_hits: AtomicUsize::new(0),
+        async_items: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver("P", Arc::clone(&p_resolver))
+        .entity_resolver("U", RepresentationEntityResolver)
+        .entity_resolver("Node", RepresentationEntityResolver)
+        .entity_resolver("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } } }";
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "P", id: "2" }, { __typename: "P", id: "3" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"P","id":"2"},{"__typename":"P","id":"3"}]}"#
+    );
+    assert_eq!(p_resolver.sync_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(p_resolver.async_items.load(Ordering::Relaxed), 2);
+}
+
+// ---------------------------------------------------------------------------
+// D-2 (EntitiesDispatchAsIs.tla, SyncPerItemConsistent): a resolver with
+// `is_sync_per_item() == true` and `resolve_entity_sync -> Ok` (leaving
+// `resolve_entities_sync` default) was silently bypassed in mixed sync+async
+// `resolve_many_batches` and routed through async `resolve_entities`.
+// ---------------------------------------------------------------------------
+
+struct SyncPerItemOnly {
+    sync_item_calls: AtomicUsize,
+    async_batch_calls: AtomicUsize,
+}
+
+impl EntityResolver for SyncPerItemOnly {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        self.sync_item_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Ok(ResolvedValue::new(representation.into_value())))
+    }
+
+    // Intentionally leaves `resolve_entities_sync` at its default `Err`.
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_batch_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+struct AsyncOnly;
+
+impl EntityResolver for AsyncOnly {
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[test]
+fn sync_per_item_resolver_is_not_bypassed_in_mixed_batches() {
+    let p_resolver = Arc::new(SyncPerItemOnly {
+        sync_item_calls: AtomicUsize::new(0),
+        async_batch_calls: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver("P", Arc::clone(&p_resolver))
+        .entity_resolver("U", AsyncOnly)
+        .entity_resolver("Node", RepresentationEntityResolver)
+        .entity_resolver("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "U", id: "2" }, { __typename: "P", id: "3" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"U","id":"2"},{"__typename":"P","id":"3"}]}"#
+    );
+    assert_eq!(
+        p_resolver.sync_item_calls.load(Ordering::Relaxed),
+        2,
+        "mixed batch must still dispatch `is_sync_per_item` resolver via `resolve_entity_sync`"
+    );
+    assert_eq!(
+        p_resolver.async_batch_calls.load(Ordering::Relaxed),
+        0,
+        "mixed batch must not fall back to async `resolve_entities` when `resolve_entity_sync` succeeds"
+    );
+}
+
+struct SyncPerItemFallsBackToSyncBatch {
+    sync_batch_calls: AtomicUsize,
+    async_batch_calls: AtomicUsize,
+}
+
+impl EntityResolver for SyncPerItemFallsBackToSyncBatch {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entities_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        self.sync_batch_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Ok(Ok(out))
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_batch_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[test]
+fn mixed_and_all_sync_partial_fallbacks_preserve_order_and_never_double_resolve() {
+    let p_partial = Arc::new(PartialSyncFallback {
+        sync_hits: AtomicUsize::new(0),
+        async_items: AtomicUsize::new(0),
+    });
+    let u_sync_batch = Arc::new(SyncPerItemFallsBackToSyncBatch {
+        sync_batch_calls: AtomicUsize::new(0),
+        async_batch_calls: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver("P", Arc::clone(&p_partial))
+        .entity_resolver("U", Arc::clone(&u_sync_batch))
+        .entity_resolver("Node", AsyncOnly)
+        .entity_resolver("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } ... on N1 { id } } }";
+
+    // All-`is_sync_per_item` multi-type request where P partially falls back to async
+    // and U falls back to `resolve_entities_sync`.
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "P", id: "1" },
+              { __typename: "U", id: "10" },
+              { __typename: "P", id: "2" },
+              { __typename: "U", id: "11" }
+            ]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"U","id":"10"},{"__typename":"P","id":"2"},{"__typename":"U","id":"11"}]}"#
+    );
+    assert_eq!(p_partial.sync_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(p_partial.async_items.load(Ordering::Relaxed), 1);
+    assert_eq!(u_sync_batch.sync_batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(u_sync_batch.async_batch_calls.load(Ordering::Relaxed), 0);
+
+    // Mixed sync+async request where P partially falls back alongside an async Node batch.
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "N1", id: "0" },
+              { __typename: "P", id: "1" },
+              { __typename: "U", id: "20" },
+              { __typename: "P", id: "3" }
+            ]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"N1","id":"0"},{"__typename":"P","id":"1"},{"__typename":"U","id":"20"},{"__typename":"P","id":"3"}]}"#
+    );
+    assert_eq!(p_partial.sync_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(p_partial.async_items.load(Ordering::Relaxed), 2);
+    assert_eq!(u_sync_batch.sync_batch_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(u_sync_batch.async_batch_calls.load(Ordering::Relaxed), 0);
 }

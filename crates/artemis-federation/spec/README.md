@@ -20,22 +20,37 @@ TLA+ specifications for the state machines in `artemis-federation`.
   6 rows) and `link::tests::bootstrap_and_url_kind_agree_with_the_model`
   (the abstraction of a real application to the model's triple).
 - [`Entities.tla`](Entities.tla) models one `Query._entities` call
-  (`EntitiesResolver::resolve` in `src/entity.rs`) over 3 representations of
-  an object entity `A`, an entity interface `I` (implemented by `C`), or a
+  (`EntitiesResolver::resolve_reps` in `src/entity.rs`) over 3 representations
+  of an object entity `A`, an entity interface `I` (implemented by `C`), or a
   representation that fails routing, with hostile entity resolvers: a batch
   may fail, return the wrong number of results, or return per item `null`,
   an error, a non-object, an object without `__typename`, an object of a
-  possible type, or an object of another entity type (`X`). Batches complete
-  in any order through `JoinAll` (`Polling { slots: [Pending | Ready],
-  remaining }`, then `Done`). `Slots`, the only writer of the response list,
-  settles each batched slot exactly once through the table
+  possible type, or an object of another entity type (`X`). Routing builds
+  `Batches::Empty | One | Many` with `BatchIndices::Contiguous | Sparse`.
+  Each batch steps through one explicit dispatch table
+  `entity::dispatch_step(DispatchState, DispatchEvent)` (`DispatchTable`:
+  `Init -> SyncPerItem -> Ready | TryBatchSync -> Ready | Pending -> Ready`),
+  so `is_sync_per_item` resolvers always attempt `resolve_entity_sync` first
+  (including in mixed sync+async requests) and fall back safely on `Err(rep)`.
+  Pending batches are joined by `JoinOne` (for `Batches::One`) or
+  `JoinBatches::start` (for `Batches::Many`, deriving `remaining` directly
+  from the `Pending` slots and returning `JoinStart::AllReady` when zero).
+  `AppendSlots` (for single full-contiguous sync-per-item batches, converting
+  to `IndexedSlots` on fallback) and `IndexedSlots` share `BatchEntity::settle_value`
+  and settle each batched slot exactly once through
   `entity::settle(EntityKind, SlotEvent) -> SlotOutcome` (`SlotTable`).
   It checks that every slot ends as exactly one of entity / `null` /
   `null` with one error, that an entity always has a possible type of its
   representation's type (`ResultTypeMatches`), that slots settle only after
-  every batch is in, that `remaining` counts pending batches, and that the
-  call finishes. Pinned by `entity::tests::settle_agrees_with_the_model`
-  (all 16 `(EntityKind, SlotEvent)` pairs) and `entity::tests::classify_items`.
+  every batch is `Ready`, that `remaining` counts `Pending` batches, that
+  `AppendSlots` is used only for full-contiguous single batches
+  (`AppendOnlyWhenFullContiguousOne`), that `JoinOne` is used only for single
+  batches (`JoinOneOnlyForOne`), that `BatchIndices::Contiguous` matches
+  prefix routing (`IndicesKindAccurate`), and that the call finishes. 20,325
+  distinct states. Pinned by `entity::tests::dispatch_agrees_with_the_model`
+  (all 35 `(DispatchState, DispatchEvent)` pairs) and
+  `entity::tests::settle_agrees_with_the_model` (all 16
+  `(EntityKind, SlotEvent)` pairs).
 - [`TraceLifecycle.tla`](TraceLifecycle.tla) models one request's Apollo
   federated trace (`ftv1`, `src/tracing/mod.rs`) from `on_request_start` to
   `on_request_end` / `on_request_cancelled`, for a query, an incremental
@@ -71,22 +86,33 @@ TLA+ specifications for the state machines in `artemis-federation`.
   32-slot direct-mapped metadata cache).
 - [`TraceEncoder.tla`](TraceEncoder.tla) models `encode_trace`
   (`src/tracing/proto.rs`) over every tree of 8 arena nodes: pass 1's
-  reverse scan of the arena, and pass 2's pre-order emission with its
+  reverse scan accumulating each node's encoded length bottom-up into its
+  parent (`nodes[parent].encoded_len += contrib`, then computing `root_len`
+  and resetting `nodes[0].encoded_len = 0`), and pass 2's pre-order emission
+  taking and clearing `node.encoded_len` (`std::mem::take`) with its
   pending-sibling stack split into an inline array (64 slots in the code, 1
-  in the model) and an overflow `Vec`. It checks that pass 1 never reads a
-  child's length before computing it and ends with every length right, that
-  pass 2 emits exactly the pre-order, and that the overflow holds entries
-  only while the inline array is full. 86,554 distinct states.
-  [`TraceEncoderUnordered.cfg`](TraceEncoderUnordered.cfg) drops the
-  assumption that a child's index exceeds its parent's and the checker
-  shows pass 1 reading stale lengths (`NoStaleRead`, `LengthsRight`): the
-  assumption holds because `TraceTree::push_child` only appends, which
-  `TraceTree.tla` checks (`ChildAfterParent`); the types do not enforce it.
+  in the model) and an overflow `Vec`. It checks that pass 1 never accumulates
+  into a parent that was already finalized (`NoStaleRead`), enters pass 2
+  with every not-yet-emitted node's length right (`LengthsRight`), resets
+  every node's `encoded_len` back to 0 so `encode_trace` is re-entrant
+  (`CleanAfterEncode`), emits exactly the pre-order (`EmitsPreOrder`), and
+  holds overflow entries only while the inline array is full. 86,554 distinct
+  states. [`TraceEncoderUnordered.cfg`](TraceEncoderUnordered.cfg) drops the
+  assumption that a child's index exceeds its parent's and the checker shows
+  pass 1 accumulating into already-finalized parents (`NoStaleRead`,
+  `LengthsRight`): the assumption holds because `TraceTree::push_child` only
+  appends, which `TraceTree.tla` checks (`ChildAfterParent`); the types do
+  not enforce it.
   `tests/ftv1.rs::traces_deeper_than_the_inline_encoder_stack_round_trip`
-  crosses the 64-slot boundary with real traces.
+  crosses the 64-slot boundary with real traces, and
+  `tracing::proto::tests::encode_trace_is_reentrant_on_same_nodes` verifies
+  re-entrant encoding.
 - [`asis/LinkResolutionAsIs.tla`](asis/LinkResolutionAsIs.tla),
-  [`asis/EntitiesAsIs.tla`](asis/EntitiesAsIs.tla) and
-  [`asis/TraceLifecycleAsIs.tla`](asis/TraceLifecycleAsIs.tla) model the
+  [`asis/EntitiesAsIs.tla`](asis/EntitiesAsIs.tla),
+  [`asis/EntitiesDispatchAsIs.tla`](asis/EntitiesDispatchAsIs.tla),
+  [`asis/SlotsJoinAsIs.tla`](asis/SlotsJoinAsIs.tla),
+  [`asis/TraceLifecycleAsIs.tla`](asis/TraceLifecycleAsIs.tla) and
+  [`asis/TraceEncoderAsIs.tla`](asis/TraceEncoderAsIs.tla) model the
   code before these machines were made explicit, kept as evidence. They
   report:
   - `NoIgnoredSpecLink` (L-1): an application of the federation spec under a
@@ -104,6 +130,31 @@ TLA+ specifications for the state machines in `artemis-federation`.
     checking its `__typename`, so a representation of `P` could resolve to a
     `U` (or a representation of an entity interface to a non-implementation)
     with no error.
+  - `NoDispatchPanic` (D-1, `asis/EntitiesDispatchAsIs.tla`): a custom
+    `EntityResolver` returning `is_sync_per_item() == true` while
+    `resolve_entity_sync` returned `Err(rep)` panicked at
+    `.expect("is_sync_per_item resolver must return Ok")` instead of falling
+    back to `resolve_entities_sync` / `resolve_entities`.
+  - `SyncPerItemConsistent` (D-2, `asis/EntitiesDispatchAsIs.tla`): a custom
+    `EntityResolver` implementing `is_sync_per_item() == true` and
+    `resolve_entity_sync -> Ok` (with default `resolve_entities_sync -> Err`)
+    was silently bypassed in mixed sync+async `resolve_many_batches` and
+    dispatched asynchronously via `resolve_entities`.
+  - `NoSlotOobPanic` and `NoSlotCorrupt` (S-1/S-2, `asis/SlotsJoinAsIs.tla`):
+    `Slots` exposed both pre-sized indexed writes (`Slots::new` +
+    `settle_item`) and append writes (`Slots::with_capacity` + `push_item`) on
+    one type with no mode or index guard, allowing OOB panics, response
+    length corruption, or error-index misalignment.
+  - `NoJoinUnderflow`, `NoUnfinishedReady`, and `JoinNoStall` (J-1/J-2,
+    `asis/SlotsJoinAsIs.tla`): `JoinBatches::new` accepted an
+    externally-computed `remaining` counter; under-counting caused underflow
+    or `Poll::Ready` with a still-`Pending` slot (`unreachable!`), while
+    over-counting stalled in `Poll::Pending` forever.
+  - `LengthsRight` (TE-1, `asis/TraceEncoderAsIs.tla`): `encode_trace`
+    mutated `TraceNode.encoded_len` bottom-up assuming a hidden
+    `encoded_len == 0` one-shot precondition (`debug_assert!` only), so a
+    second encode on the same `nodes` slice panicked in debug builds and
+    silently corrupted lengths in release builds.
 
   - `EmitOnlyOnSingleResponses` and `NoEventRecording` (T-1, with
     `Hostile = FALSE`): ftv1 learned that a subscription stream started
@@ -119,7 +170,9 @@ TLA+ specifications for the state machines in `artemis-federation`.
     `RequestHooks` / `OwnedRequestHooks` close a request exactly once, so
     this is unreachable today; the types do not rule it out.
 
-  The first three are reproduced by `tests/implicit_states.rs`, T-1 by
+  L-1, L-2, E-1, D-1, and D-2 are reproduced by `tests/implicit_states.rs`,
+  TE-1 by `tracing::proto::tests::encode_trace_is_reentrant_on_same_nodes`,
+  T-1 by
   `tests/ftv1.rs::subscription_answered_by_an_outer_instrumentation_gets_no_trace`,
   and TL-2 / TL-3 by `tracing::tests::step_emits_once_and_records_nothing_after_the_end`.
 
@@ -128,35 +181,38 @@ TLA+ specifications for the state machines in `artemis-federation`.
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-npx --yes tla@0.0.11 -continue crates/artemis-federation/spec/LinkResolution.tla \
+npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/LinkResolution.tla \
   | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue crates/artemis-federation/spec/Entities.tla \
+npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/Entities.tla \
   | grep "is violated" | sort | uniq -c
 
 for m in TraceLifecycle TraceTree TraceEncoder; do
-  npx --yes tla@0.0.11 -continue crates/artemis-federation/spec/$m.tla \
+  npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/$m.tla \
     | grep "is violated" | sort | uniq -c
 done
 
 # Expected to report NoStaleRead and LengthsRight (see above).
-npx --yes tla@0.0.11 -continue \
+npx --yes tla@0.0.15 -continue \
   -config crates/artemis-federation/spec/TraceEncoderUnordered.cfg \
   crates/artemis-federation/spec/TraceEncoder.tla | grep "is violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 6 probes in
-`LinkResolution.cfg`, all 8 in `Entities.cfg`, all 8 in
+`LinkResolution.cfg`, all 13 in `Entities.cfg`, all 8 in
 `TraceLifecycle.cfg`, all 6 in `TraceTree.cfg` and all 4 in
 `TraceEncoder.cfg` must appear).
 Any other name in the list is a bug in the code or in the model; drop the
 `grep` to see its shortest counterexample trace. The `asis/` models are
-expected to list `NoIgnoredSpecLink` and `LinkNameMatchesNamespace`, and
-`ResultTypeMatches`, respectively; `asis/TraceLifecycleAsIs.tla` lists
-`EmitOnlyOnSingleResponses`, `EmitAtMostOnce`, `NoEventRecording` and
-`NoRecordingAfterEnd` (set `Hostile = FALSE` in its `.cfg` to see the two
-that need no contract breach).
+expected to list `NoIgnoredSpecLink` and `LinkNameMatchesNamespace`
+(`LinkResolutionAsIs.tla`), `ResultTypeMatches` (`EntitiesAsIs.tla`),
+`NoDispatchPanic` and `SyncPerItemConsistent` (`EntitiesDispatchAsIs.tla`),
+`NoSlotOobPanic`, `NoSlotCorrupt`, `NoJoinUnderflow`, `NoUnfinishedReady`,
+and `JoinNoStall` (`SlotsJoinAsIs.tla`), `LengthsRight`
+(`TraceEncoderAsIs.tla`), and `EmitOnlyOnSingleResponses`, `EmitAtMostOnce`,
+`NoEventRecording`, and `NoRecordingAfterEnd` (`TraceLifecycleAsIs.tla`; set
+`Hostile = FALSE` in its `.cfg` to see the two that need no contract breach).
 
 ## Rerun when
 
@@ -164,10 +220,12 @@ that need no contract breach).
   `split_link_url` or `Link::from_directive` in `src/link.rs` change, or
   `FederationSpec::from_links` / `Linkage` in `src/spec.rs` change, or the
   transform starts using links before checking for diagnostics;
-- `EntitiesResolver::resolve`, `route`, `settle`, `BatchEntity::classify`,
-  `Slots`, or `JoinAll` in `src/entity.rs` change, a new `SlotEvent` or
-  `SlotOutcome` is added, or `_Entity` gains members that are not object
-  entities;
+- `EntitiesResolver::resolve_reps`, `group_batches`, `resolve_one_batch`,
+  `resolve_many_batches`, `dispatch_step`, `dispatch_batch_into_pending`,
+  `settle`, `BatchEntity::classify`, `AppendSlots`, `IndexedSlots`, `JoinOne`,
+  or `JoinBatches` in `src/entity.rs` change, a new `DispatchState`,
+  `DispatchEvent`, `SlotEvent`, or `SlotOutcome` is added, or `_Entity` gains
+  members that are not object entities;
 - `lifecycle::transition`, `TraceState::step` or any
   `FederatedTracingInstrumentation` hook in `src/tracing/` changes, the
   instrumentation starts using another phase, or core changes when it calls
@@ -187,11 +245,13 @@ that need no contract breach).
   `Link::from_directive` argument errors, import validation and version
   ranges are covered by unit tests, not by the model; the model treats a
   collected link as well-formed.
-- `Entities.tla` checks 3 representations and 2 entity types (6,348 distinct
-  states, counting every representation mix and resolver answer). It does
-  not model the executor's own completion of `_Entity` values (sub-selection
-  errors, null bubbling inside an entity), resolver panics, or cancellation
-  of the `_entities` future.
+- `Entities.tla` checks 3 representations and 2 entity types (20,325 distinct
+  states, counting every representation mix, routing shape, dispatch path,
+  fallback, join mode, and resolver answer). It does not model partial
+  per-item fallback mid-batch splitting one batch into two `PendingBatch`
+  entries (covered by `tests/implicit_states.rs`), the executor's own
+  completion of `_Entity` values (sub-selection errors, null bubbling inside
+  an entity), resolver panics, or cancellation of the `_entities` future.
 - `TraceLifecycle.tla` abstracts field events to "a field hook from the
   operation or from a subscription event"; their order and timing are
   `TraceTree.tla`'s. It takes core's word that field hooks do not run during
