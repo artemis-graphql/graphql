@@ -8,7 +8,7 @@ not depend on it.
 
 ```toml
 [dev-dependencies]
-artemis-test = { version = "0.1.0", features = ["ws"] } # or "axum", or none
+artemis-test = { version = "0.1.0", features = ["ws"] } # or "http", or none
 ```
 
 ## Requests and assertions
@@ -33,8 +33,8 @@ let r = tester.query("{ me items }").data(Viewer("ada")).execute_blocking();
 r.assert_ok();
 assert_eq!(r.get::<String>("me"), "ada");          // typed, by dotted path
 assert_eq!(r.get::<i64>("items.2"), 3);            // digits index lists
-assert_eq!(r.list_at("items").len(), 3);
-r.assert_at("items", "[1,2,3]");                  // JSON comparison
+assert_eq!(r.get_ref::<&[Value]>("items").len(), 3);
+r.assert_data_at("items", "[1,2,3]");             // JSON comparison
 
 tester
     .execute_blocking("{ fail items }")
@@ -51,13 +51,13 @@ expected no errors, got 1:
 response: {"errors":[{"message":"nope","locations":[{"line":1,"column":3}],"path":["fail"],"extensions":{"code":"TEAPOT"}}],"data":{"fail":null,"items":[1,2,3]}}
 ```
 
-`ExpectedError::message` matches exactly, and `containing` matches a
+`ExpectedError::message` matches exactly, and `message_containing` matches a
 substring. `.path` and `.code` are optional. `assert_errors` checks the
 whole list in order.
 
 ## Federation, streams and transports
 
-- `tester.entities([Rep::new("Product").field("upc", "1")], "... on
+- `tester.entities([EntityRepresentation::new("Product").field("upc", "1")], "... on
   Product { name }")` sends `_entities`. `tester.assert_subgraph_sdl(&[SDL])`
   checks `_service { sdl }` and the federation additions (see
   [federation](federation.md)).
@@ -73,7 +73,7 @@ whole list in order.
   and nothing holds its waker any more (it can never complete). The core,
   dataloader and server crates need no runtime. Everything also works with
   `.await` under `#[tokio::test]`.
-- With the `axum` feature, `http::HttpTester` wraps any `artemis-axum`
+- With the `http` feature, `http::HttpTester` wraps any `artemis-axum`
   service or axum `Router`. It provides `post`/`get` builders, status and
   header assertions, `graphql()` to decode the body, `sse_responses()`,
   `sse()` for reading events as they arrive, and `multipart()`. The SSE

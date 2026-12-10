@@ -184,8 +184,8 @@ async fn code_first_subgraph_answers_like_the_hand_written_one() {
         let (expected, pb, wb) = hand.run(&c).await;
         let (actual, apb, awb) = code_first.run(&c).await;
         assert_eq!(
-            (actual.json(), apb, awb),
-            (expected.json(), pb, wb),
+            (actual.to_json_string(), apb, awb),
+            (expected.to_json_string(), pb, wb),
             "case {:?}",
             c.name
         );
@@ -211,7 +211,7 @@ async fn spot_checks_and_service_sdl() {
         false,
     )
     .await;
-    r.assert_ok().assert_at(
+    r.assert_ok().assert_data_at(
         "products.0",
         r#"{"sku":"apollo-1","updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#,
     );

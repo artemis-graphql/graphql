@@ -89,7 +89,7 @@ tokio::runtime::Runtime::new().unwrap().block_on(async {
     let mut client = WsClient::connect(&ws);
     assert_eq!(client.init(Some(r#"{"user":"ada"}"#)).await, r#"{"type":"connection_ack"}"#);
     client.subscribe("1", "subscription { hello }");
-    let responses = client.operation("1").await.unwrap();
+    let responses = client.collect_for("1").await.unwrap();
     responses[0].assert_data(r#"{"hello":"hi ada"}"#);
     client.close().await;
 });

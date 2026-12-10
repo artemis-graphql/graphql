@@ -15,7 +15,7 @@ use artemis_core::incremental::{
 };
 use artemis_core::{OrderedMap, PathSegment};
 use artemis_server::{Error, Response, Server, Value, stream};
-use artemis_test::{Rep, block_on};
+use artemis_test::{EntityRepresentation, block_on};
 
 pub const QUERY: &str = "query($n: Int!) { products(n: $n) { sku stock } }";
 pub const ERROR_QUERY: &str = "{ fail count }";
@@ -98,10 +98,10 @@ pub fn federation_server() -> Server {
         .expect("valid federation server")
 }
 
-/// Build `count` representations of `mix` as [`Rep`]s (matching
+/// Build `count` representations of `mix` as [`EntityRepresentation`]s (matching
 /// `artemis_bench::corpora::federation::representations`).
 #[allow(clippy::cast_possible_wrap)]
-pub fn build_reps(count: usize, mix: EntityMix) -> Vec<Rep> {
+pub fn build_reps(count: usize, mix: EntityMix) -> Vec<EntityRepresentation> {
     let mut reps = Vec::with_capacity(count);
     for i in 0..count {
         let kind = match mix {
@@ -110,15 +110,15 @@ pub fn build_reps(count: usize, mix: EntityMix) -> Vec<Rep> {
             EntityMix::Requires => 3,
         };
         let rep = match kind {
-            0 => Rep::new("Product").field("id", format!("p-{i}")),
-            1 => Rep::new("Product")
+            0 => EntityRepresentation::new("Product").field("id", format!("p-{i}")),
+            1 => EntityRepresentation::new("Product")
                 .field("sku", format!("sku-{i}"))
                 .field("package", format!("pkg-{i}")),
-            2 => Rep::new("ProductResearch").field(
+            2 => EntityRepresentation::new("ProductResearch").field(
                 "study",
                 Value::object([("caseNumber", Value::from(format!("c-{i}")))]),
             ),
-            _ => Rep::new("User")
+            _ => EntityRepresentation::new("User")
                 .field("email", format!("u{i}@example.com"))
                 .field("totalProductsCreated", (100 + i) as i64)
                 .field("yearsOfEmployment", (1 + i % 20) as i64),

@@ -79,8 +79,8 @@ fn bench_assertions(c: &mut Criterion) {
         .execute_blocking();
     let small_data_json = small.data().to_json_string();
     let large_data_json = large.data().to_json_string();
-    let small_json = small.json();
-    let large_json = large.json();
+    let small_json = small.to_json_string();
+    let large_json = large.to_json_string();
     let err_resp = tester.execute_blocking(support::ERROR_QUERY);
 
     let mut group = c.benchmark_group("assertions");
@@ -305,7 +305,7 @@ fn bench_decode(c: &mut Criterion) {
         .query(support::QUERY)
         .variable("n", 100)
         .execute_blocking()
-        .json();
+        .to_json_string();
     c.bench_function("decode/response_from_json (100 products)", |b| {
         b.iter(|| black_box(artemis_test::decode::response_from_json(black_box(&json)).unwrap()));
     });

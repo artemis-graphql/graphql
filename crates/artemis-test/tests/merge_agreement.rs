@@ -123,7 +123,7 @@ fn every_clean_shape_merges_into_the_executed_data() {
             sorted(incremental.merged().data()),
             sorted(executed.data()),
             "{query}\n{:#?}",
-            incremental.payloads_json()
+            incremental.payloads_to_json_strings()
         );
     }
 }
@@ -134,7 +134,7 @@ fn every_failing_shape_is_accepted_with_its_errors() {
     for query in FAILING {
         let incremental = collect(&t, query);
         assert!(incremental.payloads().len() > 1, "{query}: not incremental");
-        let json = incremental.payloads_json().join("\n");
+        let json = incremental.payloads_to_json_strings().join("\n");
         assert!(json.contains("\"errors\""), "{query}: no errors\n{json}");
     }
 }

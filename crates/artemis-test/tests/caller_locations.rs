@@ -93,7 +93,7 @@ fn execute_blocking_reports_caller_location() {
     assert_eq!(line, expected_line);
 }
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 mod http_locations {
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -124,13 +124,13 @@ mod http_locations {
     }
 
     #[test]
-    fn http_request_build_reports_caller_location() {
+    fn http_request_into_request_reports_caller_location() {
         let http = HttpTester::new(Router::new()).at("/bad uri");
         let req = http.post("{ ok }");
         let mut expected_line = 0;
         let (msg, file, line) = capture_panic(|| {
             expected_line = line!() + 1;
-            let _ = req.build();
+            let _ = req.into_request();
         });
         assert!(msg.contains("a valid request"), "{msg}");
         assert_eq!(file, file!());
@@ -143,7 +143,7 @@ mod http_locations {
             "/graphql",
             post(|| async { Body::from_stream(FailingBody) }),
         ));
-        let req = http.post("{ ok }").build();
+        let req = http.post("{ ok }").into_request();
         let expected_line = line!() + 2;
         let err = tokio::spawn(async move {
             let _ = http.send(req).await;
@@ -196,12 +196,12 @@ mod http_locations {
             "{msg}"
         );
 
-        // rest on truncated SSE event
+        // collect on truncated SSE event
         let http = sse_tester("event: next\ndata: {\"da");
         let s = http.post("subscription { a }").sse().await;
         let expected_line = line!() + 2;
         let err = tokio::spawn(async move {
-            let _ = s.rest().await;
+            let _ = s.collect().await;
         })
         .await
         .expect_err("expected truncated event panic")
@@ -235,16 +235,16 @@ mod ws_locations {
 
     #[tokio::test]
     async fn ws_client_methods_report_caller_location() {
-        // operation: unsubscribed check reports caller location directly
+        // collect_for: unsubscribed check reports caller location directly
         let mut client = WsClient::connect(&ws());
         assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
         let mut expected_line = 0;
         let (msg, file, line) = capture_panic(|| {
             expected_line = line!() + 1;
-            drop(client.operation("nope"));
+            drop(client.collect_for("nope"));
         });
         assert!(
-            msg.starts_with(r#"operation("nope"): operation "nope" has no active subscription"#),
+            msg.starts_with(r#"collect_for("nope"): operation "nope" has no active subscription"#),
             "{msg}"
         );
         assert_eq!(file, file!());
