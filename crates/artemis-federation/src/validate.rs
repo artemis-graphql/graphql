@@ -64,22 +64,146 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
         }
     }
 
+    let mut unknown_diags = Vec::new();
+    if fed2 {
+        check_applied_directives(
+            schema,
+            metadata,
+            schema.applied_directives(),
+            format_args!("the schema"),
+            &mut unknown_diags,
+        );
+    }
+
     for (type_name, ty) in schema.types() {
         if is_introspection_type(type_name) {
             continue;
         }
-        let Some(fields) = ty.fields() else {
-            continue;
+        validate_type(
+            schema,
+            metadata,
+            type_name,
+            ty,
+            requires,
+            provides,
+            fed2,
+            &is_external,
+            &mut out,
+            &mut unknown_diags,
+        );
+    }
+
+    if fed2 {
+        out.extend(unknown_diags);
+        check_compose_directives(schema, metadata, &mut out);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_type(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    type_name: &str,
+    ty: &TypeDef,
+    requires: &str,
+    provides: &str,
+    fed2: bool,
+    is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+    out: &mut Vec<Diagnostic>,
+    unknown_diags: &mut Vec<Diagnostic>,
+) {
+    if fed2 {
+        let (directives, loc) = match ty {
+            TypeDef::Scalar(t) => (&t.directives, "scalar"),
+            TypeDef::Object(t) => (&t.directives, "type"),
+            TypeDef::Interface(t) => (&t.directives, "interface"),
+            TypeDef::Union(t) => (&t.directives, "union"),
+            TypeDef::Enum(t) => (&t.directives, "enum"),
+            TypeDef::InputObject(t) => (&t.directives, "input"),
         };
-        for (field_name, field) in fields {
-            for dir in &field.directives {
-                let usage = if dir.name == requires {
-                    FieldSetUsage::Requires
-                } else if dir.name == provides {
-                    FieldSetUsage::Provides
-                } else {
-                    continue;
-                };
+        check_applied_directives(
+            schema,
+            metadata,
+            directives,
+            format_args!("{loc} \"{type_name}\""),
+            unknown_diags,
+        );
+    }
+    match ty {
+        TypeDef::Object(obj) => validate_fields(
+            schema,
+            metadata,
+            type_name,
+            &obj.fields,
+            requires,
+            provides,
+            fed2,
+            is_external,
+            out,
+            unknown_diags,
+        ),
+        TypeDef::Interface(iface) => validate_fields(
+            schema,
+            metadata,
+            type_name,
+            &iface.fields,
+            requires,
+            provides,
+            fed2,
+            is_external,
+            out,
+            unknown_diags,
+        ),
+        TypeDef::Enum(e) if fed2 => {
+            for (vname, v) in &e.values {
+                check_applied_directives(
+                    schema,
+                    metadata,
+                    &v.directives,
+                    format_args!("enum value \"{type_name}.{vname}\""),
+                    unknown_diags,
+                );
+            }
+        }
+        TypeDef::InputObject(io) if fed2 => {
+            for (fname, f) in &io.fields {
+                check_applied_directives(
+                    schema,
+                    metadata,
+                    &f.directives,
+                    format_args!("input field \"{type_name}.{fname}\""),
+                    unknown_diags,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_fields(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    type_name: &str,
+    fields: &artemis_core::OrderedMap<String, FieldDef>,
+    requires: &str,
+    provides: &str,
+    fed2: bool,
+    is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+    out: &mut Vec<Diagnostic>,
+    unknown_diags: &mut Vec<Diagnostic>,
+) {
+    for (field_name, field) in fields {
+        for dir in &field.directives {
+            let usage = if dir.name == requires {
+                Some(FieldSetUsage::Requires)
+            } else if dir.name == provides {
+                Some(FieldSetUsage::Provides)
+            } else {
+                None
+            };
+            if let Some(usage) = usage {
                 validate_field_set_directive(
                     schema,
                     type_name,
@@ -88,18 +212,33 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                     dir,
                     usage,
                     fed2,
-                    &is_external,
-                    &mut out,
+                    is_external,
+                    out,
+                );
+            } else if fed2 && !is_known_directive(schema, &dir.name) {
+                push_unknown_directive(
+                    metadata,
+                    unknown_diags,
+                    dir,
+                    format_args!("field \"{type_name}.{field_name}\""),
                 );
             }
         }
+        if fed2 {
+            for (aname, a) in &field.arguments {
+                for d in &a.directives {
+                    if !is_known_directive(schema, &d.name) {
+                        push_unknown_directive(
+                            metadata,
+                            unknown_diags,
+                            d,
+                            format_args!("argument \"{type_name}.{field_name}({aname}:)\""),
+                        );
+                    }
+                }
+            }
+        }
     }
-
-    if fed2 {
-        check_unknown_directives(schema, metadata, &mut out);
-        check_compose_directives(schema, metadata, &mut out);
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -199,6 +338,21 @@ fn is_known_directive(schema: &Schema, name: &str) -> bool {
     schema.directive(name).is_some() || BUILTIN_DIRECTIVES.contains(&name)
 }
 
+#[inline]
+fn check_applied_directives(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    directives: &[AppliedDirective],
+    location: fmt::Arguments<'_>,
+    out: &mut Vec<Diagnostic>,
+) {
+    for dir in directives {
+        if !is_known_directive(schema, &dir.name) {
+            push_unknown_directive(metadata, out, dir, location);
+        }
+    }
+}
+
 #[cold]
 fn push_unknown_directive(
     metadata: &SubgraphMetadata,
@@ -222,90 +376,6 @@ fn push_unknown_directive(
         DiagnosticCode::UnknownDirective,
         format!("Unknown directive \"@{}\" on {location}.{hint}", dir.name),
     ));
-}
-
-fn check_unknown_directives(
-    schema: &Schema,
-    metadata: &SubgraphMetadata,
-    out: &mut Vec<Diagnostic>,
-) {
-    for dir in schema.applied_directives() {
-        if !is_known_directive(schema, &dir.name) {
-            push_unknown_directive(metadata, out, dir, format_args!("the schema"));
-        }
-    }
-    for (type_name, ty) in schema.types() {
-        if is_introspection_type(type_name) {
-            continue;
-        }
-        let (directives, loc) = match ty {
-            TypeDef::Scalar(t) => (&t.directives, "scalar"),
-            TypeDef::Object(t) => (&t.directives, "type"),
-            TypeDef::Interface(t) => (&t.directives, "interface"),
-            TypeDef::Union(t) => (&t.directives, "union"),
-            TypeDef::Enum(t) => (&t.directives, "enum"),
-            TypeDef::InputObject(t) => (&t.directives, "input"),
-        };
-        for d in directives {
-            if !is_known_directive(schema, &d.name) {
-                push_unknown_directive(metadata, out, d, format_args!("{loc} \"{type_name}\""));
-            }
-        }
-        if let Some(fields) = ty.fields() {
-            for (fname, f) in fields {
-                for d in &f.directives {
-                    if !is_known_directive(schema, &d.name) {
-                        push_unknown_directive(
-                            metadata,
-                            out,
-                            d,
-                            format_args!("field \"{type_name}.{fname}\""),
-                        );
-                    }
-                }
-                for (aname, a) in &f.arguments {
-                    for d in &a.directives {
-                        if !is_known_directive(schema, &d.name) {
-                            push_unknown_directive(
-                                metadata,
-                                out,
-                                d,
-                                format_args!("argument \"{type_name}.{fname}({aname}:)\""),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        if let TypeDef::Enum(e) = ty {
-            for (vname, v) in &e.values {
-                for d in &v.directives {
-                    if !is_known_directive(schema, &d.name) {
-                        push_unknown_directive(
-                            metadata,
-                            out,
-                            d,
-                            format_args!("enum value \"{type_name}.{vname}\""),
-                        );
-                    }
-                }
-            }
-        }
-        if let TypeDef::InputObject(io) = ty {
-            for (fname, f) in &io.fields {
-                for d in &f.directives {
-                    if !is_known_directive(schema, &d.name) {
-                        push_unknown_directive(
-                            metadata,
-                            out,
-                            d,
-                            format_args!("input field \"{type_name}.{fname}\""),
-                        );
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn check_compose_directives(
