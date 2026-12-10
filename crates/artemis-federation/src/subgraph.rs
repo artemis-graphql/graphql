@@ -256,7 +256,7 @@ impl SubgraphBuilder {
             }
         };
         let metadata = Arc::new(transformed.metadata);
-        let sdl: Arc<str> = Arc::from(transformed.sdl);
+        let sdl = Arc::new(transformed.sdl);
 
         let mut diagnostics = Vec::new();
         for type_name in self.entity_resolvers.type_names() {
@@ -298,7 +298,7 @@ impl SubgraphBuilder {
             .sync_resolver(query.clone(), "_service", move |_| {
                 Ok(Value::object([(
                     "sdl",
-                    Value::String(service_sdl.to_string()),
+                    Value::String((*service_sdl).clone()),
                 )]))
             });
         if metadata.has_entity_union() {
@@ -337,7 +337,7 @@ impl SubgraphBuilder {
 #[derive(Debug, Clone)]
 pub struct Subgraph {
     schema: Schema,
-    sdl: Arc<str>,
+    sdl: Arc<String>,
     metadata: Arc<SubgraphMetadata>,
 }
 
