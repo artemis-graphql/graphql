@@ -265,6 +265,13 @@ fn data_assertions_show_the_first_difference() {
         })
         .starts_with("expected a request error (errors and no `data`)\n")
     );
+    let empty = artemis_test::TestResponse::new(artemis_server::Response::new(None, Vec::new()));
+    assert!(
+        panic_message(|| {
+            empty.assert_request_error();
+        })
+        .starts_with("expected a request error (errors and no `data`)\n")
+    );
 }
 
 #[tokio::test]
