@@ -7,83 +7,125 @@
 \*     `dispatch()`, `DispatchGuard::drop` and `LoaderInner::drop`;
 \*   - WaiterNext / WaiterFx: `waiter_transition`, one future's entry in the
 \*     batch's waiter list, applied by `Waiter::park` / `Waiter::settle`.
-\* Unit tests in src/lifecycle.rs pin both Rust functions to these tables on
-\* every pair. Everything else is the environment: the dispatch task
-\* publishing outcomes (single or chunked, ok / err), cancellation, the loader
-\* being dropped, futures polled, woken, spuriously polled and dropped.
 \*
-\* The batch has two slots. When dispatched chunked, each slot is its own chunk
-\* (max_batch_size = 1). Two futures wait on it:
-\*   "one"  - LoadFuture on slot 1
-\*   "many" - LoadManyFuture, SingleIndexed, slots 1+2 (LoadManyOrderedFuture's
-\*            SingleIndexed path uses the same Waiter calls)
+\* Models the deduplicated shared-waiter representation in `BatchInner`:
+\*   - `entries`: id -> [live, chunk, count, task], shared by futures parking on
+\*     the same `(chunk_idx, Waker::will_wake)` group;
+\*   - stale waiter ids held by futures after the publisher takes their entry;
+\*   - per-future task (`task[f] \in {"t1", "t2"}`) that may change between polls;
+\*   - `Waiter::park` as join / refresh-in-place (`count = 1`) / split (`count > 1`);
+\*   - `Batch::unregister` as reference-count decrement;
+\*   - environment unwinds (`ParkUnwind`) during `Waker::clone` / `clone_from` /
+\*     id allocation inside `Waiter::park`, followed by `DropUnwound`.
+\* Inline vs heap storage (`Waiters::Empty | NonEmpty { first, extra }`) makes
+\* `first = None, extra != []` unrepresentable by type in Rust and is therefore
+\* modeled as a single entry map here.
 \*
-\* Memory model: sequentially consistent. That is what the paired SeqCst fences
-\* in mark_has_waiters / has_waiters_after_publish buy.
-\* The as-is model is asis/BatchWaitersAsIs.tla.
+\* The batch has 3 slots across 2 chunks (`max_batch_size = 2`, so chunk != slot
+\* for every slot, and slots 1 and 2 share chunk 0):
+\*   slot 1 -> chunk 0
+\*   slot 2 -> chunk 0
+\*   slot 3 -> chunk 1
+\* Chunk indices are computed at park time from `Batch::chunk_layout` before
+\* `init_chunks` runs. Two futures wait on the batch:
+\*   "one"  - LoadFuture on slot 1 (chunk 0)
+\*   "many" - LoadManyFuture, SingleIndexed, slots {2, 3} (chunk 0 then chunk 1;
+\*            LoadManyOrderedFuture's single-batch paths use the same Waiter calls)
 \*
-\* Rerun:  npx --yes tla@0.0.11 -continue crates/artemis-dataloader/spec/BatchWaiters.tla
+\* Memory model: sequentially consistent. That is what the paired `SeqCst`
+\* fences in `lock_and_mark_waiters` / `mark_has_waiters_locked` (executed by
+\* the first waiter under `Batch::state`; later waiters synchronize via the
+\* mutex) and `has_waiters_after_publish` provide.
+\* As-is models:
+\*   - asis/BatchWaitersAsIs.tla (BW-1, BW-2)
+\*   - asis/BatchWaitersSharedParkAsIs.tla (BW-3: shared-waiter park unwind)
+\*
+\* Rerun:  npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/BatchWaiters.tla
 EXTENDS Naturals, FiniteSets
 
-Futures == {"one", "many"}
-Slots   == {1, 2}
-Slot0   == 0                \* "no entry" in `waiters`
-Outcomes == {"ok", "err"}   \* what BatchLoader::load can return per call
+Futures  == {"one", "many"}
+Slots    == {1, 2, 3}
+Slot0    == 0
+Chunks   == {0, 1}
+Tasks    == {"t1", "t2"}
+Ids      == {1, 2, 3}
+NoId     == 0
+Outcomes == {"ok", "err"}
+
+NoEntry == [live |-> FALSE, chunk |-> 0, count |-> 0, task |-> "t1"]
+
+\* ChunkLayout::chunk_of with max_batch_size = 2 (1-based slots -> 0-based chunks):
+\* slots 1, 2 -> chunk 0; slot 3 -> chunk 1.
+ChunkOf(s) == IF s <= 2 THEN 0 ELSE 1
 
 VARIABLES
     owner,     \* "queued" | "inflight" | "settled" | "aborted" | "dropped"
     mode,      \* "none" | "fast" | "chunked": which OnceLock was initialised
     fast,      \* fast_outcome: "none" | "ok" | "err" | "aborted"
-    chunk,     \* per-slot chunk OnceLock: "none" | "ok" | "err" | "aborted"
+    chunk,     \* per-chunk OnceLock: [c \in Chunks -> "none" | "ok" | "err" | "aborted"]
     hw,        \* Batch::has_waiters
-    waiters,   \* per future: slot of its entry in BatchInner::waiters, or 0
+    entries,   \* BatchInner::waiters: [id \in Ids -> [live, chunk, count, task]]
     lock,      \* holder of Batch::state: "none" | a future | "pub"
     dpc,       \* publishing step of the dispatch task: "idle" | "check" | "take"
-    wr,        \* slots whose waiters the current publish wakes
-    pc,        \* per future: "run" | "lockwait" | "locked" | "parked" | "done" | "dropped"
-    wid,       \* per future: waiter_id.is_some()
+    wr,        \* chunks whose waiters the current publish wakes
+    pc,        \* per future: "run" | "lockwait" | "locked" | "parked" | "unwound" | "done" | "dropped"
+    wid,       \* per future: Waiter::Unregistered (0) | Waiter::Registered(id)
+    task,      \* per future: task/waker identity for the active/last poll
     notified,  \* per future: its Waker was woken since its last poll began
     remaining, \* per future: slots it still needs
     result,    \* per future: "none" | "ok" | "err" | "aborted"
     regSlot    \* per future: the slot it last parked on (LoadFuture: its own slot;
-               \* multi-key futures: SlotWaiter::slot). Meaningful when wid.
+               \* multi-key futures: SlotWaiter::slot). Meaningful when wid # 0.
 
-vars == <<owner, mode, fast, chunk, hw, waiters, lock, dpc, wr, pc, wid,
+vars == <<owner, mode, fast, chunk, hw, entries, lock, dpc, wr, pc, wid, task,
           notified, remaining, result, regSlot>>
 
 Init ==
     /\ owner = "queued"
     /\ mode = "none"
     /\ fast = "none"
-    /\ chunk = [s \in Slots |-> "none"]
+    /\ chunk = [c \in Chunks |-> "none"]
     /\ hw = FALSE
-    /\ waiters = [f \in Futures |-> Slot0]
+    /\ entries = [id \in Ids |-> NoEntry]
     /\ lock = "none"
     /\ dpc = "idle"
     /\ wr = {}
     /\ pc = [f \in Futures |-> "run"]
-    /\ wid = [f \in Futures |-> FALSE]
+    /\ wid = [f \in Futures |-> NoId]
+    /\ task = [f \in Futures |-> "t1"]
     /\ notified = [f \in Futures |-> FALSE]
-    /\ remaining = [f \in Futures |-> IF f = "one" THEN {1} ELSE Slots]
+    /\ remaining = [f \in Futures |-> IF f = "one" THEN {1} ELSE {2, 3}]
     /\ result = [f \in Futures |-> "none"]
     /\ regSlot = [f \in Futures |-> Slot0]
 
-\* Batch::try_read_fast (slot.rs:86) for one slot.
-Readable(s) == fast # "none" \/ (mode = "chunked" /\ chunk[s] # "none")
-OutcomeOf(s) == IF fast # "none" THEN fast ELSE chunk[s]
-AllPublished == \A s \in Slots : Readable(s)
-Min(S) == CHOOSE s \in S : \A t \in S : s <= t
+\* Batch::try_read_outcome / is_published for a chunk or slot.
+ReadableChunk(c) == fast # "none" \/ (mode = "chunked" /\ chunk[c] # "none")
+Readable(s)      == ReadableChunk(ChunkOf(s))
+OutcomeOf(s)     == IF fast # "none" THEN fast ELSE chunk[ChunkOf(s)]
+AllPublished     == \A c \in Chunks : ReadableChunk(c)
+Min(S)           == CHOOSE x \in S : \A y \in S : x <= y
+
+ActiveIds        == {id \in Ids : entries[id].live}
+UsedIds          == ActiveIds \cup {wid[f] : f \in Futures}
+FreeIds          == Ids \ UsedIds
+AllocId          == Min(FreeIds)
+MatchIds(c, t)   == {id \in ActiveIds : entries[id].chunk = c /\ entries[id].task = t}
+
+DecEntry(ents, id) ==
+    IF id = NoId \/ ~ents[id].live THEN ents
+    ELSE IF ents[id].count <= 1 THEN [ents EXCEPT ![id] = NoEntry]
+    ELSE [ents EXCEPT ![id].count = ents[id].count - 1]
 
 \* ---- The explicit machines (src/lifecycle.rs) ----
 
 \* batch_transition(phase, event): next phase and effect.
 BatchNext(p, e) ==
-    CASE p = "Queued"   /\ e = "Dispatch"      -> "InFlight"
-      [] p = "Queued"   /\ e = "LoaderDropped" -> "Settled"
-      [] p = "Queued"                          -> "Queued"
+    CASE p = "Queued"   /\ e = "Dispatch"           -> "InFlight"
+      [] p = "Queued"   /\ e = "LoaderDropped"      -> "Settled"
+      [] p = "Queued"                               -> "Queued"
       [] p = "InFlight" /\ e \in {"Settle", "Cancel"} -> "Settled"
-      [] p = "InFlight"                        -> "InFlight"
-      [] p = "Settled"                         -> "Settled"
+      [] p = "InFlight"                             -> "InFlight"
+      [] p = "Settled"                              -> "Settled"
 BatchFx(p, e) ==
     IF (p = "Queued" /\ e = "LoaderDropped") \/ (p = "InFlight" /\ e = "Cancel")
       THEN "Abort" ELSE "Nothing"
@@ -99,7 +141,7 @@ WaiterFx(p, e) ==
 \* Waiter::phase(batch, slot): derived from the registration and whether the
 \* slot it parked on is published (Batch::is_published, lock-free).
 WaiterPhase(f) ==
-    IF ~wid[f] THEN "Unregistered"
+    IF wid[f] = NoId THEN "Unregistered"
     ELSE IF Readable(regSlot[f]) THEN "RegisteredOnPublished"
     ELSE "Registered"
 
@@ -110,71 +152,78 @@ OwnerPhase ==
       [] OTHER              -> "Settled"
 
 ---------------------------------------------------------------------------
-\* ---- The dispatch task (loader.rs:757-841, 1513-1679) ----
+\* ---- The dispatch task (src/loader.rs) ----
 
-\* dispatch(): takes pending_batch, arms the DispatchGuard (loader.rs:761-805).
+\* dispatch(): takes pending_batch, arms the DispatchGuard.
 Dispatch ==
     /\ owner = "queued"
     /\ BatchNext(OwnerPhase, "Dispatch") = "InFlight"
     /\ owner' = "inflight"
-    /\ UNCHANGED <<mode, fast, chunk, hw, waiters, lock, dpc, wr, pc, wid,
+    /\ UNCHANGED <<mode, fast, chunk, hw, entries, lock, dpc, wr, pc, wid, task,
                    notified, remaining, result, regSlot>>
 
-\* resolve_all_ok / resolve_all_err -> set_fast_outcome (slot.rs:137):
+\* resolve_all_ok / resolve_all_err -> set_fast_outcome:
 \* OnceLock::set, then the fence + has_waiters read happen in CheckHw.
 PublishFast(o) ==
     /\ owner = "inflight" /\ mode = "none" /\ dpc = "idle"
     /\ mode' = "fast" /\ fast' = o
-    /\ dpc' = "check" /\ wr' = Slots
-    /\ UNCHANGED <<owner, chunk, hw, waiters, lock, pc, wid, notified, remaining, result, regSlot>>
+    /\ dpc' = "check" /\ wr' = Chunks
+    /\ UNCHANGED <<owner, chunk, hw, entries, lock, pc, wid, task, notified, remaining, result, regSlot>>
 
-\* Batch::init_chunks (slot.rs:157), on the first Pending/Err chunk.
+\* Batch::init_chunks, on the first Pending/Err chunk.
 InitChunks ==
     /\ owner = "inflight" /\ mode = "none" /\ dpc = "idle"
     /\ mode' = "chunked"
-    /\ UNCHANGED <<owner, fast, chunk, hw, waiters, lock, dpc, wr, pc, wid,
+    /\ UNCHANGED <<owner, fast, chunk, hw, entries, lock, dpc, wr, pc, wid, task,
                    notified, remaining, result, regSlot>>
 
-\* resolve_chunk_ok / resolve_chunk_err -> set_chunk_outcome (slot.rs:187).
-PublishChunk(s, o) ==
-    /\ owner = "inflight" /\ mode = "chunked" /\ chunk[s] = "none" /\ dpc = "idle"
-    /\ chunk' = [chunk EXCEPT ![s] = o]
-    /\ dpc' = "check" /\ wr' = {s}
-    /\ UNCHANGED <<owner, mode, fast, hw, waiters, lock, pc, wid, notified, remaining, result, regSlot>>
+\* resolve_chunk_ok / resolve_chunk_err -> set_chunk_outcome.
+PublishChunk(c, o) ==
+    /\ owner = "inflight" /\ mode = "chunked" /\ chunk[c] = "none" /\ dpc = "idle"
+    /\ chunk' = [chunk EXCEPT ![c] = o]
+    /\ dpc' = "check" /\ wr' = {c}
+    /\ UNCHANGED <<owner, mode, fast, hw, entries, lock, pc, wid, task, notified, remaining, result, regSlot>>
 
-\* has_waiters_after_publish (slot.rs:132).
+\* has_waiters_after_publish.
 CheckHw ==
     /\ dpc = "check"
     /\ dpc' = IF hw THEN "take" ELSE "idle"
     /\ wr' = IF hw THEN wr ELSE {}
-    /\ UNCHANGED <<owner, mode, fast, chunk, hw, waiters, lock, pc, wid, notified, remaining, result, regSlot>>
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, entries, lock, pc, wid, task,
+                   notified, remaining, result, regSlot>>
 
-\* Lock, take (fast/abort) or extract_range_waiters (chunk), unlock, wake.
+Finished(f) == pc[f] \in {"done", "dropped"}
+
+\* Lock, take_all (fast/abort) or take_chunk (chunk), unlock, wake each entry's task.
 TakeWaiters ==
     /\ dpc = "take" /\ lock = "none"
-    /\ waiters' = [f \in Futures |-> IF waiters[f] \in wr THEN Slot0 ELSE waiters[f]]
-    /\ notified' = [f \in Futures |-> notified[f] \/ waiters[f] \in wr]
+    /\ LET taken == {id \in ActiveIds : entries[id].chunk \in wr}
+           wokenTasks == {entries[id].task : id \in taken}
+       IN /\ entries' = [id \in Ids |-> IF id \in taken THEN NoEntry ELSE entries[id]]
+          /\ notified' = [f \in Futures |->
+                            IF Finished(f) THEN FALSE
+                            ELSE notified[f] \/ task[f] \in wokenTasks]
     /\ dpc' = "idle" /\ wr' = {}
-    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, pc, wid, remaining, result, regSlot>>
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, pc, wid, task, remaining, result, regSlot>>
 
-\* dispatch() returns: `guard.armed = false` (loader.rs:839).
+\* dispatch() returns: `batch_transition(InFlight, Settle)`.
 Settle ==
     /\ owner = "inflight" /\ dpc = "idle" /\ AllPublished
     /\ BatchNext(OwnerPhase, "Settle") = "Settled"
     /\ BatchFx(OwnerPhase, "Settle") = "Nothing"
     /\ owner' = "settled"
-    /\ UNCHANGED <<mode, fast, chunk, hw, waiters, lock, dpc, wr, pc, wid,
+    /\ UNCHANGED <<mode, fast, chunk, hw, entries, lock, dpc, wr, pc, wid, task,
                    notified, remaining, result, regSlot>>
 
-\* Batch::abort_unresolved (slot.rs): unresolved chunks, or the whole batch,
-\* get the Aborted outcome; then every waiter is woken.
+\* Batch::abort_unresolved: unresolved chunks, or the whole batch, get the
+\* Aborted outcome; then every waiter is woken.
 Abort ==
     /\ IF mode = "chunked"
-         THEN /\ chunk' = [s \in Slots |-> IF chunk[s] = "none" THEN "aborted" ELSE chunk[s]]
+         THEN /\ chunk' = [c \in Chunks |-> IF chunk[c] = "none" THEN "aborted" ELSE chunk[c]]
               /\ UNCHANGED <<mode, fast>>
          ELSE /\ mode' = "fast" /\ fast' = "aborted"
-              /\ UNCHANGED <<chunk, regSlot>>
-    /\ dpc' = "check" /\ wr' = Slots
+              /\ UNCHANGED chunk
+    /\ dpc' = "check" /\ wr' = Chunks
 
 \* The dispatch future is dropped (or BatchLoader::load panics) while in
 \* flight: DispatchGuard::drop applies batch_transition(InFlight, Cancel).
@@ -185,10 +234,9 @@ Cancel ==
     /\ IF BatchFx(OwnerPhase, "Cancel") = "Abort"
          THEN Abort
          ELSE UNCHANGED <<mode, fast, chunk, dpc, wr>>
-    /\ UNCHANGED <<hw, waiters, lock, pc, wid, notified, remaining, result, regSlot>>
+    /\ UNCHANGED <<hw, entries, lock, pc, wid, task, notified, remaining, result, regSlot>>
 
-\* Every DataLoader clone is dropped while the batch is still queued
-\* (request teardown, LoaderRegistry::register replacing a loader):
+\* Every DataLoader clone is dropped while the batch is still queued:
 \* LoaderInner::drop applies batch_transition(Queued, LoaderDropped).
 LoaderDropped ==
     /\ owner = "queued"
@@ -197,98 +245,145 @@ LoaderDropped ==
     /\ IF BatchFx(OwnerPhase, "LoaderDropped") = "Abort"
          THEN Abort
          ELSE UNCHANGED <<mode, fast, chunk, dpc, wr>>
-    /\ UNCHANGED <<hw, waiters, lock, pc, wid, notified, remaining, result, regSlot>>
+    /\ UNCHANGED <<hw, entries, lock, pc, wid, task, notified, remaining, result, regSlot>>
 
 ---------------------------------------------------------------------------
-\* ---- The futures (slot.rs) ----
+\* ---- The futures (src/slot.rs) ----
 
 \* Waiter::settle(ev). Unregister is Batch::unregister: a lock-free no-op
-\* once fast_outcome is set, else one critical section on the batch mutex.
+\* once fast_outcome is set, else one critical section decrementing `count`.
 NeedsLock(f, ev) == WaiterFx(WaiterPhase(f), ev) = "Unregister" /\ fast = "none"
+
 SettleWaiter(f, ev) ==
-    /\ wid' = [wid EXCEPT ![f] = FALSE]
+    /\ wid' = [wid EXCEPT ![f] = NoId]
     /\ IF NeedsLock(f, ev)
-         THEN waiters' = [waiters EXCEPT ![f] = Slot0]
-         ELSE UNCHANGED <<waiters, regSlot>>
+         THEN entries' = DecEntry(entries, wid[f])
+         ELSE UNCHANGED entries
 
 \* Ready: LoadFuture sets inner = Completed, the multi-key futures go to
-\* Empty / Completed; each first calls Waiter::settle(Finish) with no lock held.
+\* Completed; each settles its Waiter with Finish (no lock held).
 Complete(f, r) ==
     /\ pc' = [pc EXCEPT ![f] = "done"]
     /\ result' = [result EXCEPT ![f] = r]
+    /\ task' = [task EXCEPT ![f] = "t1"]
     /\ SettleWaiter(f, "Finish")
 
-\* What a poll sees for f, lock-free part. For "many" this is drain_ready
-\* (slot.rs:721): resolved entries are removed, the first Err returns early.
-Bad(f) == {s \in remaining[f] : Readable(s) /\ OutcomeOf(s) # "ok"}
+\* What a poll sees for f, lock-free part.
+Bad(f)     == {s \in remaining[f] : Readable(s) /\ OutcomeOf(s) # "ok"}
 Drained(f) == remaining[f] \ {s \in remaining[f] : Readable(s)}
 
-\* Evaluate f's slots. Returns via Complete or leaves `pc` to the caller.
-\* "one": try_read_fast (slot.rs:349/362). "many": fast_outcome first
-\* (slot.rs:879/760), then drain_ready when chunked (slot.rs:746/766).
 CanFinish(f) ==
     \/ fast # "none"
     \/ mode = "chunked" /\ (Bad(f) # {} \/ Drained(f) = {})
+
 FinishResult(f) ==
     IF fast # "none" THEN fast
     ELSE IF Bad(f) # {} THEN OutcomeOf(Min(Bad(f)))
     ELSE "ok"
 
-\* Start of poll(): the lock-free fast path.
-PollFast(f) ==
+\* Start of poll(cx) on task t: lock-free fast path.
+\* The executor may poll f on a different task t between any two polls.
+PollFast(f, t) ==
     /\ pc[f] = "run"
     /\ notified' = [notified EXCEPT ![f] = FALSE]
     /\ IF CanFinish(f)
-         THEN /\ ~NeedsLock(f, "Finish") \/ lock = "none"
+         THEN /\ t = "t1"
+              /\ ~NeedsLock(f, "Finish") \/ lock = "none"
               /\ Complete(f, FinishResult(f))
               /\ UNCHANGED <<remaining, regSlot>>
          ELSE /\ pc' = [pc EXCEPT ![f] = "lockwait"]
+              /\ task' = [task EXCEPT ![f] = t]
               /\ remaining' = IF mode = "chunked"
                                 THEN [remaining EXCEPT ![f] = Drained(f)]
                                 ELSE remaining
-              /\ UNCHANGED <<wid, result, waiters>>
-    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, dpc, wr, regSlot>>
+              /\ UNCHANGED <<wid, result, entries, regSlot>>
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, dpc, wr>>
 
-\* `batch.state.lock()` then mark_has_waiters (slot.rs:354-360 / 754-758).
+\* Batch::lock_and_mark_waiters: acquire `state`, and on the first waiter
+\* publish `has_waiters = true` followed by a `SeqCst` fence.
 LockAndMark(f) ==
     /\ pc[f] = "lockwait" /\ lock = "none"
     /\ lock' = f /\ hw' = TRUE
     /\ pc' = [pc EXCEPT ![f] = "locked"]
-    /\ UNCHANGED <<owner, mode, fast, chunk, waiters, dpc, wr, wid, notified, remaining, result, regSlot>>
+    /\ UNCHANGED <<owner, mode, fast, chunk, entries, dpc, wr, wid, task,
+                   notified, remaining, result, regSlot>>
 
-\* Re-check under the lock, then register_waiter (slot.rs:378) on the first
-\* slot still missing, or finish. Releases the lock either way.
+\* Re-check under the lock, then Waiter::park on ChunkOf(Min(left)), or finish.
+\* When splitting from a shared entry (`count > 1`), inserts the new entry FIRST
+\* and decrements the old entry AFTER, so an unwind in insert_waiter leaves the
+\* old entry and its count intact.
 Recheck(f) ==
     /\ pc[f] = "locked"
     /\ lock' = "none"
     /\ IF CanFinish(f)
          THEN /\ Complete(f, FinishResult(f))
               /\ UNCHANGED <<remaining, regSlot>>
-         ELSE LET left == IF mode = "chunked" THEN Drained(f) ELSE remaining[f] IN
-              /\ remaining' = [remaining EXCEPT ![f] = left]
-              \* Waiter::park: refresh the entry if it is still there, else
-              \* push a new one; either way it now points at Min(left).
-              /\ WaiterFx(WaiterPhase(f), "Park") = "Register"
-              /\ WaiterNext(WaiterPhase(f), "Park") = "Registered"
-              /\ waiters' = [waiters EXCEPT ![f] = Min(left)]
-              /\ regSlot' = [regSlot EXCEPT ![f] = Min(left)]
-              /\ wid' = [wid EXCEPT ![f] = TRUE]
-              /\ pc' = [pc EXCEPT ![f] = "parked"]
-              /\ UNCHANGED result
+         ELSE LET left == IF mode = "chunked" THEN Drained(f) ELSE remaining[f]
+                  slot == Min(left)
+                  c    == ChunkOf(slot)
+                  t    == task[f]
+                  cur  == wid[f]
+              IN /\ remaining' = [remaining EXCEPT ![f] = left]
+                 /\ WaiterFx(WaiterPhase(f), "Park") = "Register"
+                 /\ WaiterNext(WaiterPhase(f), "Park") = "Registered"
+                 /\ regSlot' = [regSlot EXCEPT ![f] = slot]
+                 /\ pc' = [pc EXCEPT ![f] = "parked"]
+                 /\ UNCHANGED <<result, task>>
+                 /\ IF cur # NoId /\ entries[cur].live /\ entries[cur].chunk = c /\ entries[cur].task = t
+                      THEN /\ UNCHANGED <<entries, wid>>
+                    ELSE IF cur # NoId /\ entries[cur].live /\ entries[cur].count = 1
+                      THEN /\ entries' = [entries EXCEPT ![cur].chunk = c, ![cur].task = t]
+                           /\ UNCHANGED wid
+                    ELSE LET oldId == IF cur # NoId /\ entries[cur].live THEN cur ELSE NoId
+                             matches == MatchIds(c, t)
+                         IN IF matches # {}
+                              THEN LET mid == Min(matches)
+                                       inserted == [entries EXCEPT ![mid].count = entries[mid].count + 1]
+                                   IN /\ entries' = DecEntry(inserted, oldId)
+                                      /\ wid' = [wid EXCEPT ![f] = mid]
+                              ELSE LET nid == AllocId
+                                       inserted == [entries EXCEPT ![nid] = [live |-> TRUE, chunk |-> c, count |-> 1, task |-> t]]
+                                   IN /\ FreeIds # {}
+                                      /\ entries' = DecEntry(inserted, oldId)
+                                      /\ wid' = [wid EXCEPT ![f] = nid]
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, dpc, wr, notified>>
+
+\* Environment action: Waker::clone / Waker::clone_from / alloc_id / Vec::push
+\* unwinds inside Waiter::park.
+\* Fixed behaviour: `clone_from` runs before mutating `chunk_idx`, and
+\* `insert_waiter` runs before decrementing a shared entry's `count`, so on
+\* every unwind path `entries`, `wid`, and `regSlot` remain unchanged.
+ParkUnwind(f) ==
+    /\ pc[f] = "locked"
+    /\ ~CanFinish(f)
+    /\ LET left == IF mode = "chunked" THEN Drained(f) ELSE remaining[f]
+           slot == Min(left)
+           c    == ChunkOf(slot)
+           t    == task[f]
+           cur  == wid[f]
+       IN /\ lock' = "none"
+          /\ remaining' = [remaining EXCEPT ![f] = left]
+          /\ pc' = [pc EXCEPT ![f] = "unwound"]
+          /\ UNCHANGED <<entries, wid, regSlot, result, task>>
+          /\ IF cur # NoId /\ entries[cur].live /\ entries[cur].chunk = c /\ entries[cur].task = t
+               THEN FALSE
+             ELSE IF cur # NoId /\ entries[cur].live /\ entries[cur].count = 1
+               THEN entries[cur].task # t
+             ELSE MatchIds(c, t) = {}
     /\ UNCHANGED <<owner, mode, fast, chunk, hw, dpc, wr, notified>>
 
 \* The executor polls a woken task again.
 Unpark(f) ==
     /\ pc[f] = "parked" /\ notified[f]
     /\ pc' = [pc EXCEPT ![f] = "run"]
-    /\ UNCHANGED <<owner, mode, fast, chunk, hw, waiters, lock, dpc, wr, wid,
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, entries, lock, dpc, wr, wid, task,
                    notified, remaining, result, regSlot>>
 
 \* A poll nobody asked for (join combinators poll every child).
 SpuriousPoll(f) ==
     /\ pc[f] = "parked" /\ ~notified[f]
     /\ pc' = [pc EXCEPT ![f] = "run"]
-    /\ UNCHANGED <<owner, mode, fast, chunk, hw, waiters, lock, dpc, wr, wid,
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, entries, lock, dpc, wr, wid, task,
                    notified, remaining, result, regSlot>>
 
 \* The caller drops a future it no longer wants, between polls:
@@ -296,10 +391,20 @@ SpuriousPoll(f) ==
 DropFuture(f) ==
     /\ pc[f] \in {"run", "parked"} /\ lock = "none"
     /\ pc' = [pc EXCEPT ![f] = "dropped"]
+    /\ task' = [task EXCEPT ![f] = "t1"]
+    /\ notified' = [notified EXCEPT ![f] = FALSE]
     /\ SettleWaiter(f, "Drop")
-    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, dpc, wr, notified, remaining, result, regSlot>>
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, dpc, wr, remaining, result, regSlot>>
 
-Finished(f) == pc[f] \in {"done", "dropped"}
+\* Stack unwinding after ParkUnwind drops the future and runs Waiter::settle(Drop).
+DropUnwound(f) ==
+    /\ pc[f] = "unwound" /\ lock = "none"
+    /\ pc' = [pc EXCEPT ![f] = "dropped"]
+    /\ task' = [task EXCEPT ![f] = "t1"]
+    /\ notified' = [notified EXCEPT ![f] = FALSE]
+    /\ SettleWaiter(f, "Drop")
+    /\ UNCHANGED <<owner, mode, fast, chunk, hw, lock, dpc, wr, remaining, result, regSlot>>
+
 Terminal ==
     /\ \A f \in Futures : Finished(f)
     /\ dpc = "idle"
@@ -310,24 +415,25 @@ Done == Terminal /\ UNCHANGED vars
 
 DispatchStep ==
     \/ Dispatch \/ InitChunks \/ Settle \/ CheckHw \/ TakeWaiters
-    \/ \E o \in Outcomes : PublishFast(o) \/ \E s \in Slots : PublishChunk(s, o)
+    \/ \E o \in Outcomes : PublishFast(o) \/ \E c \in Chunks : PublishChunk(c, o)
 
 Next ==
     \/ DispatchStep \/ Cancel \/ LoaderDropped \/ Done
     \/ \E f \in Futures :
-        PollFast(f) \/ LockAndMark(f) \/ Recheck(f) \/ Unpark(f)
-        \/ SpuriousPoll(f) \/ DropFuture(f)
+        (\E t \in Tasks : PollFast(f, t))
+        \/ LockAndMark(f) \/ Recheck(f) \/ ParkUnwind(f)
+        \/ Unpark(f) \/ SpuriousPoll(f) \/ DropFuture(f) \/ DropUnwound(f)
 
 \* The world guarantees: the executor eventually dispatches a queued batch,
-\* a loader call eventually returns, and a woken task is polled again.
-\* It does not guarantee a cancel, a loader drop, a spurious poll or a
-\* future drop.
+\* a loader call eventually returns, a woken task is polled again, and an
+\* unwound future is dropped. It does not guarantee a cancel, a loader drop,
+\* a spurious poll, a park unwind, or a caller-initiated drop.
 Fairness ==
     \* Strong: TakeWaiters needs the mutex, which a future can keep re-taking
     \* (spurious polls); a real mutex is eventually acquired.
     /\ SF_vars(DispatchStep)
     /\ \A f \in Futures :
-         WF_vars(PollFast(f) \/ LockAndMark(f) \/ Recheck(f) \/ Unpark(f))
+         WF_vars((\E t \in Tasks : PollFast(f, t)) \/ LockAndMark(f) \/ Recheck(f) \/ Unpark(f) \/ DropUnwound(f))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -338,32 +444,59 @@ TypeOK ==
     /\ owner \in {"queued", "inflight", "settled", "aborted", "dropped"}
     /\ mode \in {"none", "fast", "chunked"}
     /\ fast \in {"none", "ok", "err", "aborted"}
-    /\ chunk \in [Slots -> {"none", "ok", "err", "aborted"}]
-    /\ waiters \in [Futures -> Slots \cup {Slot0}]
+    /\ chunk \in [Chunks -> {"none", "ok", "err", "aborted"}]
     /\ lock \in Futures \cup {"none", "pub"}
-    /\ pc \in [Futures -> {"run", "lockwait", "locked", "parked", "done", "dropped"}]
+    /\ pc \in [Futures -> {"run", "lockwait", "locked", "parked", "unwound", "done", "dropped"}]
+    /\ wid \in [Futures -> Ids \cup {NoId}]
+    /\ task \in [Futures -> Tasks]
 
-\* A future that has finished holds no entry in `waiters` for a slot that is
-\* still unpublished: such an entry keeps the task's Waker alive (and wakes a
-\* finished task later) until that chunk resolves. An entry on a published
-\* slot is the publisher's to take.
-NoWakerRetainedAfterFinish ==
+LiveHolders(id) == {f \in Futures : ~Finished(f) /\ wid[f] = id}
+
+\* Every live entry on an unpublished chunk has `count` equal to the exact
+\* number of live (non-finished) futures holding that entry's id. On an
+\* already-published chunk, a future that finished via RegisteredOnPublished
+\* skips unregistering and leaves its count for the publisher to take.
+CountMatchesHolders ==
+    \A id \in ActiveIds :
+        /\ entries[id].count >= 1
+        /\ IF ~ReadableChunk(entries[id].chunk)
+             THEN entries[id].count = Cardinality(LiveHolders(id))
+             ELSE entries[id].count >= Cardinality(LiveHolders(id))
+
+\* A live future's active entry always matches the chunk of its recorded `regSlot`.
+EntryChunkMatchesRegSlot ==
     \A f \in Futures :
-        Finished(f) /\ waiters[f] # Slot0 => Readable(waiters[f])
+        (~Finished(f) /\ wid[f] \in ActiveIds) =>
+            entries[wid[f]].chunk = ChunkOf(regSlot[f])
+
+\* No waiter entry on an unpublished chunk is retained without a live future
+\* holding it (shared-entry form of NoWakerRetainedAfterFinish).
+NoWakerRetainedAfterFinish ==
+    \A id \in ActiveIds :
+        ~ReadableChunk(entries[id].chunk) => LiveHolders(id) # {}
+
+\* Every parked future waiting on an unpublished chunk still has a live entry
+\* matching its chunk and task so the publisher will wake it.
+ParkedWaiterPresent ==
+    \A f \in Futures :
+        (pc[f] = "parked" /\ ~Readable(regSlot[f])) =>
+            /\ wid[f] \in ActiveIds
+            /\ entries[wid[f]].chunk = ChunkOf(regSlot[f])
+            /\ entries[wid[f]].task = task[f]
 
 \* A finished future owns no registration (Waiter::Unregistered).
-FinishedIsUnregistered == \A f \in Futures : Finished(f) => ~wid[f]
+FinishedIsUnregistered == \A f \in Futures : Finished(f) => wid[f] = NoId
 
-\* Never two outcomes for one slot.
-OneOutcome == mode = "fast" => \A s \in Slots : chunk[s] = "none"
+\* Never two outcomes for one chunk.
+OneOutcome == mode = "fast" => \A c \in Chunks : chunk[c] = "none"
 
 \* What a future returns is what was published for its slots.
 ResultIsPublished ==
     /\ pc["one"] = "done" => Readable(1) /\ result["one"] = OutcomeOf(1)
     /\ pc["many"] = "done" =>
          IF result["many"] = "ok"
-           THEN \A s \in Slots : Readable(s) /\ OutcomeOf(s) = "ok"
-           ELSE \E s \in Slots : Readable(s) /\ OutcomeOf(s) = result["many"]
+           THEN \A s \in {2, 3} : Readable(s) /\ OutcomeOf(s) = "ok"
+           ELSE \E s \in {2, 3} : Readable(s) /\ OutcomeOf(s) = result["many"]
 
 \* Every future eventually finishes: resolved, failed, aborted (panics on
 \* poll, as for a cancelled dispatch) or dropped by its caller. A future that
@@ -371,17 +504,29 @@ ResultIsPublished ==
 EveryFutureFinishes == \A f \in Futures : <>Finished(f)
 
 \* ---- Probes (each must be reported violated: proves reachability) ----
-ProbeParked          == \A f \in Futures : pc[f] # "parked"
-ProbeManyReRegistered == ~(pc["many"] = "parked" /\ waiters["many"] = 2)
+\* Ordered most-specific first so broad probes do not shadow narrower ones.
+ProbeSplitUnwind ==
+    ~(\E f \in Futures : pc[f] = "unwound" /\ wid[f] \in ActiveIds /\ entries[wid[f]].count = 2)
+ProbeRefreshUnwind ==
+    ~(\E f \in Futures : pc[f] = "unwound" /\ wid[f] \in ActiveIds /\ entries[wid[f]].count = 1 /\ entries[wid[f]].task # task[f])
+ProbeFinishedOffUnpublished ==
+    ~(pc["many"] = "done" /\ regSlot["many"] # Slot0 /\ ~Readable(regSlot["many"]))
+ProbeDroppedLoaderAbortsWaiter ==
+    ~(owner = "dropped" /\ result["one"] = "aborted")
+ProbeSplitEntry ==
+    ~(\E id1, id2 \in ActiveIds :
+        id1 # id2 /\ entries[id1].chunk = 0 /\ entries[id2].chunk = 0 /\ entries[id1].task # entries[id2].task)
+ProbeSharedEntry ==
+    ~(\E id \in ActiveIds : entries[id].count = 2)
+ProbeStaleId ==
+    ~(\E f \in Futures : ~Finished(f) /\ wid[f] # NoId /\ ~entries[wid[f]].live)
+ProbeManyReRegistered ==
+    ~(pc["many"] = "parked" /\ wid["many"] \in ActiveIds /\ entries[wid["many"]].chunk = 1)
+ProbeEarlyErr        == ~(pc["many"] = "done" /\ result["many"] = "err" /\ ~AllPublished)
 ProbeChunkedDone     == ~(mode = "chunked" /\ owner = "settled" /\ pc["many"] = "done")
 ProbeFastDone        == ~(mode = "fast" /\ owner = "settled" /\ pc["one"] = "done")
 ProbeAbortedSeen     == ~(result["one"] = "aborted")
-ProbeEarlyErr        == ~(pc["many"] = "done" /\ result["many"] = "err" /\ ~AllPublished)
 ProbeLoaderDropped   == owner # "dropped"
-\* BW-1 scenario: a parked load sees the abort after its loader is dropped.
-ProbeDroppedLoaderAbortsWaiter == ~(owner = "dropped" /\ result["one"] = "aborted")
-\* BW-2 scenario: "many" finished while registered on an unpublished slot.
-ProbeFinishedOffUnpublished ==
-    ~(pc["many"] = "done" /\ regSlot["many"] # Slot0 /\ ~Readable(regSlot["many"]))
 ProbeDroppedFuture   == \A f \in Futures : pc[f] # "dropped"
+ProbeParked          == \A f \in Futures : pc[f] # "parked"
 =============================================================================
