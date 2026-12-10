@@ -107,7 +107,7 @@ The `artemis_core::incremental` module docs have the full model. In short:
   item that errors ends the stream the same way.
 - Work whose place in the response disappeared is dropped as soon as that
   is known. Dropping the stream drops everything still pending, including
-  async-list item streams.
+  list-stream resolvers.
 - `Server::execute` and subscriptions ignore the directives. On a
   subscription, validation allows them only with an `if` that can be
   `false`, as graphql-js 17 does.

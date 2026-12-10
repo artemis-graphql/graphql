@@ -43,13 +43,13 @@ async fn products(skus: Vec<String>) -> Vec<Value> {
     Vec::new()
 }
 
-// Named twice.
+// `name = "..."` is rejected on naming attributes.
 #[query("a", name = "b")]
 fn named_twice() -> i32 {
     0
 }
 
-// A broken method still has its helper attributes removed.
+// A broken method still has its parameter attributes removed.
 struct R;
 
 #[resolvers]

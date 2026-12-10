@@ -162,7 +162,7 @@ pub(crate) fn allow_needless_pass_by_value(out: &mut TokenStream) {
     emit_allow_needless_pass_by_value(out, &group);
 }
 
-/// Emit `::core::result::Result::Ok`.
+/// Emit a leading-`::` path from `segments` (e.g. `::core::result::Result::Ok`).
 pub(crate) fn path(out: &mut TokenStream, segments: &[&str], span: Span) {
     for seg in segments {
         colon2(out, span);

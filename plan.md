@@ -28,7 +28,10 @@ parser and dataloader crates.
 | `artemis-dataloader` | Batching and caching | java-dataloader |
 | `artemis-federation` | Subgraph spec: `_service`, `_entities`, federation directives | federation-jvm |
 | `artemis-server` | Schema-first framework: SDL plus resolver registration | DGS / Spring GraphQL |
-| `artemis-schema-first` | Schema-first proc macros for resolvers, entities and derives | DGS annotations |
+| `artemis-macros-impl` | Shared `proc_macro2` expansion logic for Artemis proc-macro crates | — |
+| `artemis-schema-first` | Schema-first proc macros for resolvers, entities and unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) | DGS annotations |
+| `artemis-code-first` | Code-first schema construction (`Schema`, `SchemaBuilder`, re-exported macros and unified derives) | async-graphql / GraphQL Kotlin |
+| `artemis-code-first-macros` | Code-first proc macros (`#[object]`, `Union`, `Interface`) | — |
 | `artemis-codegenerator` | `build.rs` codegen from SDL to Rust types and resolver traits | DGS codegen |
 | `artemis-axum` | HTTP transport | Spring MVC / WebFlux layer |
 | `artemis-opentelemetry` | Optional OpenTelemetry tracing instrumentation (API crate only) | Micrometer / OTel GraphQL instrumentation |
@@ -38,12 +41,15 @@ parser and dataloader crates.
 
 ```
 artemis-parser
+    ├── artemis-macros-impl (proc_macro2 expansion logic)
+    │       ├── artemis-schema-first (proc macros targeting artemis-server)
+    │       └── artemis-code-first-macros (proc macros targeting artemis-code-first)
     └── artemis-core ──────────────┐
             ├── artemis-federation │
             │       └── artemis-server ── artemis-axum
-            │               └── artemis-dataloader
+            │               ├── artemis-dataloader
+            │               └── artemis-code-first (uses artemis-schema-first, artemis-code-first-macros)
             ├── artemis-opentelemetry (also uses artemis-parser, opentelemetry API)
-            ├── artemis-schema-first (proc macros targeting artemis-server; uses artemis-macros-impl)
             └── artemis-codegenerator (also uses artemis-parser)
 ```
 
@@ -62,7 +68,10 @@ crates/
   artemis-dataloader/
   artemis-federation/
   artemis-server/
+  artemis-macros-impl/
   artemis-schema-first/
+  artemis-code-first/
+  artemis-code-first-macros/
   artemis-codegenerator/
   artemis-axum/
   artemis-opentelemetry/

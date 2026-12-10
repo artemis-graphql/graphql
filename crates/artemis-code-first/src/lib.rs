@@ -28,7 +28,7 @@ pub use artemis_server::schema::{
     register_resolver_output, resolver_output_type_ref, value_to_ast,
 };
 pub use artemis_server::{Id, LocalContext, LocalContextUpdate, WithLocal};
-pub use schema::{CodeFirstSchema, CodeFirstSchemaBuilder};
+pub use schema::{Schema, SchemaBuilder};
 pub use types::{External, ExternalType};
 
 /// Code-first proc macros (`#[object]`, `Union`, `Interface`) and the unified

@@ -22,13 +22,13 @@ error: name the entity type: #[entity(Product, batch)] (`batch` is a keyword, no
 42 | async fn products(skus: Vec<String>) -> Vec<Value> {
    |          ^^^^^^^^
 
-error: the field is named twice: keep either the string or `name = "..."`
+error: unknown argument `name` for #[query]; expected one of: `schema`, `crate`
   --> tests/ui/implicit_states.rs:47:14
    |
 47 | #[query("a", name = "b")]
    |              ^^^^
 
-error: unknown argument `nmae` for #[query] (did you mean `name`?); expected one of: `name`
+error: unknown argument `nmae` for #[query]; it takes no `key = value` arguments
   --> tests/ui/implicit_states.rs:57:13
    |
 57 |     #[query(nmae = "x")]

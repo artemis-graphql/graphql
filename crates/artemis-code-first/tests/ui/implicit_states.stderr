@@ -28,7 +28,7 @@ error: this federation directive is not supported on `#[object(subscription)]`
 55 | #[object(subscription, implements = "Node", key = "id")]
    |                                             ^^^
 
-error: `#[graphql(stream)]` is for async-list fields on `#[object]`, not `#[object(subscription)]` methods
+error: `#[graphql(stream)]` is for list-stream fields on `#[object]`, not `#[object(subscription)]` methods
   --> tests/ui/implicit_states.rs:58:15
    |
 58 |     #[graphql(stream)]

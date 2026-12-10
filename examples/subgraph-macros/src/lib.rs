@@ -60,7 +60,7 @@ impl InventoryResolvers {
         Ok(products.load(sku.into_inner()).await?)
     }
 
-    /// Products in SKU order, as an async list: with `@stream` each is
+    /// Products in SKU order, as a list stream: with `@stream` each is
     /// sent as the stream yields it.
     #[query(stream)]
     fn products(

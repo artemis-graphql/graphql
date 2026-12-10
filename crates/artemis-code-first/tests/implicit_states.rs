@@ -4,8 +4,8 @@
 //! in `spec/asis/TypeRegistrationAsIs.tla` and `spec/asis/SchemaEmissionAsIs.tla`.
 
 use artemis_code_first::{
-    CodeFirstSchema, DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta,
-    ObjectMeta, TypeRef, TypeRegistry,
+    DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta, ObjectMeta, Schema,
+    TypeRef, TypeRegistry,
 };
 use artemis_parser::{self as ast, parse_type_system};
 use artemis_server::Server;
@@ -46,7 +46,7 @@ fn r1_direct_registration_marks_type_as_seen() {
 /// must never emit duplicate `TypeDefinition` nodes for the same name.
 #[test]
 fn r2_duplicate_type_registrations_do_not_emit_duplicate_definitions() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.register_enum(EnumMeta::new("Status").value(EnumValueMeta::new("OPEN")));
             // Duplicate enum registration with the same name:
@@ -126,7 +126,7 @@ fn r2_duplicate_type_registrations_do_not_emit_duplicate_definitions() {
 /// fields, directives, and interfaces.
 #[test]
 fn r3a_reregistering_object_preserves_applied_augmentations() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.begin_type("Book");
             reg.register_object(ObjectMeta::new("Book").field(FieldMeta::new(
@@ -176,7 +176,7 @@ fn r3b_pending_augmentations_are_not_dropped_on_finalize() {
     // Case 1: External SDL-defined object augmented via `add_interface_impl` / `augment_object`
     // (for example a hybrid subgraph where a code-first `#[derive(Interface)]` lists
     // an `External<LegacyUser>` variant).
-    let code_first = CodeFirstSchema::builder()
+    let code_first = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.register_interface(artemis_code_first::InterfaceMeta::new("Node").field(
                 FieldMeta::new("id", TypeRef::non_null(TypeRef::named("ID"))),
@@ -216,7 +216,7 @@ fn r3b_pending_augmentations_are_not_dropped_on_finalize() {
         .assert_ok();
 
     // Case 2: Raw AST object added via `add_definition` before/after `augment_object`.
-    let raw_augmented = CodeFirstSchema::builder()
+    let raw_augmented = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.augment_object(
                 "RawBefore",
@@ -264,7 +264,7 @@ fn r3b_pending_augmentations_are_not_dropped_on_finalize() {
 /// an object is re-registered.
 #[test]
 fn r4_no_phantom_federation_import_from_unemitted_augmentation() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             // Augment with a federation directive, then register the same name as an enum
             // (a non-object type that cannot be augmented as an object).
@@ -293,7 +293,7 @@ fn r4_no_phantom_federation_import_from_unemitted_augmentation() {
 /// leaving the stale `suppress_federation_link` flag set.
 #[test]
 fn s1_set_federation_after_disable_re_enables_link() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .disable_federation_link()
         .federation(FederationVersion::V2_7)
         .configure(|reg: &mut TypeRegistry| {
@@ -317,7 +317,7 @@ fn s1_set_federation_after_disable_re_enables_link() {
 /// included so GraphQL does not drop them.
 #[test]
 fn s2_custom_root_schema_def_preserves_registered_default_roots() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.register_object(ObjectMeta::new("Query").field(FieldMeta::new(
                 "ok",
@@ -360,7 +360,7 @@ fn s2_custom_root_schema_def_preserves_registered_default_roots() {
 /// drains the pending augmentation into the object definition.
 #[test]
 fn pending_augmentation_before_begin_type_does_not_block_registration() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.add_interface_impl("Book", "Node");
             assert!(
@@ -395,7 +395,7 @@ fn pending_augmentation_before_begin_type_does_not_block_registration() {
 /// `extend type` on finalization.
 #[test]
 fn empty_augmentation_is_a_noop() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.augment_object("Ghost", vec![], vec![], vec![]);
             reg.register_object(ObjectMeta::new("Query").field(FieldMeta::new(
@@ -414,7 +414,7 @@ fn empty_augmentation_is_a_noop() {
 /// matches the emitted `extend type`.
 #[test]
 fn flushed_pending_augmentation_emits_matching_federation_import() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.augment_object(
                 "ExternalProduct",

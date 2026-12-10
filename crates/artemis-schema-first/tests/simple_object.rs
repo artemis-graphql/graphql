@@ -750,7 +750,7 @@ fn typed_outputs_and_parents_work_identically_in_closures_and_macros() {
             res.errors[0].message
         );
 
-        // Async list (collected + incremental `@stream`).
+        // List stream (collected + incremental `@stream`).
         let res = query_json(server, "{ productStream { sku warehouse { code } } }");
         assert_eq!(
             res,

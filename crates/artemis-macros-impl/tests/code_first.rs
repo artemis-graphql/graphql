@@ -338,7 +338,7 @@ fn object_entity_error_strips_all_helper_attributes() {
             impl Product {
                 #[entity(loader = ProductLoader)]
                 #[graphql(desc = "x")]
-                fn load(#[data] db: &Db, #[key("sku")] sku: String) -> Product {
+                fn load(#[data] db: &Db, #[field("sku")] sku: String) -> Product {
                     let _ = (db, sku);
                     todo!()
                 }
@@ -356,8 +356,8 @@ fn object_entity_error_strips_all_helper_attributes() {
         "#[data] left unstripped on entity error:\n{out}"
     );
     assert!(
-        !out.contains("# [key"),
-        "#[key] left unstripped on entity error:\n{out}"
+        !out.contains("# [field"),
+        "#[field] left unstripped on entity error:\n{out}"
     );
     assert!(
         !out.contains("# [entity"),

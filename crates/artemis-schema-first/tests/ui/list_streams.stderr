@@ -1,4 +1,4 @@
-error: `Query.count` is `Int!`, not a list: `stream` makes an async-list resolver, which returns a list field's items one by one; remove `stream` to return the value
+error: `Query.count` is `Int!`, not a list: `stream` makes a list-stream resolver, which returns a list field's items one by one; remove `stream` to return the value
   --> tests/ui/list_streams.rs:15:13
    |
 15 |     #[query(stream)]
@@ -16,13 +16,13 @@ error: the items of `Shelf.books: [Book!]!` are `Book!`: the field is non-null (
 29 |     fn books() -> std::pin::Pin<Box<dyn Stream<Item = Option<i32>> + Send>> {
    |                                                       ^^^^^^^^^^^
 
-error: an async-list resolver (`stream`) returns a stream of the list's items: `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items are the list's items (`T`, or `Result<T, E>` to end the list with an error)
+error: a list-stream resolver (`stream`) returns a stream of the list's items: `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`), whose items are the list's items (`T`, or `Result<T, E>` to end the list with an error)
   --> tests/ui/list_streams.rs:35:8
    |
 35 |     fn log(n: i32) {}
    |        ^^^
 
-error: `Query.words` is a list field, which may stream its items: add `stream` (#[query("words", stream)]) to register this function as its async-list resolver
+error: `Query.words` is a list field, which may stream its items: add `stream` (#[query("words", stream)]) to register this function as its list-stream resolver
   --> tests/ui/list_streams.rs:39:19
    |
 39 |     fn words() -> impl Stream<Item = Option<String>> + Send + 'static {
@@ -52,7 +52,7 @@ error: unexpected argument for #[query]
 64 | #[query("a", "b")]
    |              ^^^
 
-error: #[subscription] takes the field name as a string: #[subscription]("productBySku") or #[subscription](name = "productBySku")
+error: #[subscription] takes the field name as a string: #[subscription]("productBySku")
   --> tests/ui/list_streams.rs:70:16
    |
 70 | #[subscription(stream)]

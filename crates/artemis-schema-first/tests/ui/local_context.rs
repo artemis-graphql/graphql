@@ -1,6 +1,6 @@
 //! `#[local]` and `LocalContext` parameter diagnostics (async borrows, wrapped
 //! `LocalContext` under `#[local]`, `EntityLoader`, `Subscription`, duplicate
-//! helper attributes, and unexpected `#[local]` arguments).
+//! parameter attributes, and unexpected `#[local]` arguments).
 #![allow(unused)]
 
 use std::collections::HashMap;

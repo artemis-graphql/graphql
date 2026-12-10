@@ -2,13 +2,13 @@
 //! return type — shared by resolvers, subscribe resolvers and entity
 //! resolvers.
 //!
-//! Every parameter has one role, given by a helper attribute or inferred
+//! Every parameter has one role, given by a parameter attribute or inferred
 //! from its type:
 //!
 //! | Parameter | Role | Extracted with |
 //! |---|---|---|
 //! | `name: T` (no attribute), `#[arg("gqlName")]` | GraphQL argument | `ctx.arg::<T>("name")` |
-//! | `name: T` in `#[entity]`, `#[key("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
+//! | `name: T` in `#[entity]`, `#[field("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
 //! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.data` / `data_opt` / `data_arc` / `.cloned()` |
 //! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.local` / `local_opt` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
@@ -36,7 +36,7 @@ pub(crate) enum Site {
     /// A subscribe resolver (`#[subscription]`): like a resolver, but there
     /// is no parent value.
     Subscription,
-    /// An async-list resolver (`stream` on `#[query]`, `#[mutation]`,
+    /// A list-stream resolver (`stream` on `#[query]`, `#[mutation]`,
     /// `#[resolver]`): like a resolver (with a parent value), returning a
     /// stream of the list's items.
     ListStream,
@@ -45,7 +45,7 @@ pub(crate) enum Site {
     /// `#[entity(batch)]`.
     EntityBatch,
     /// `#[entity_key(loader = L)]`: maps key fields to a dataloader key.
-    EntityLoader,
+    EntityKey,
 }
 
 impl Site {
@@ -62,9 +62,9 @@ impl Site {
         match self {
             Self::Resolver => "a resolver",
             Self::Subscription => "a #[subscription] function",
-            Self::ListStream => "an async-list resolver",
+            Self::ListStream => "a list-stream resolver",
             Self::EntitySingle | Self::EntityBatch => "an #[entity] function",
-            Self::EntityLoader => "an #[entity_key] function",
+            Self::EntityKey => "an #[entity_key] function",
         }
     }
 }
@@ -76,7 +76,7 @@ impl Site {
     /// `&Representation`); a subscribe resolver has no parent value.
     pub(crate) const fn admits(self, role: &Role<'_>) -> bool {
         match self {
-            Self::EntityLoader => {
+            Self::EntityKey => {
                 matches!(
                     role,
                     Role::Input { .. } | Role::Representation { by_ref: true }
@@ -208,7 +208,7 @@ pub(crate) enum Role<'a> {
     Input {
         name: String,
         span: Span,
-        /// Named explicitly with `#[arg]` / `#[key]`.
+        /// Named explicitly with `#[arg]` / `#[field]`.
         explicit: bool,
     },
     Ctx {
@@ -299,7 +299,7 @@ pub(crate) enum ReceiverError {
     /// Receiver is not `&self` (`self`, `mut self`, `&mut self`).
     NotSharedRef,
     /// `#[entity_key]` only projects key fields to a loader key and cannot take `self`.
-    EntityLoader,
+    EntityKey,
     /// Free function outside `#[resolvers]` cannot take `self`.
     FreeFn,
     /// `#[object(complex)]` entity resolver constructs `Self` and has no `self` instance.
@@ -319,15 +319,15 @@ pub(crate) const fn decide_receiver(
     if !is_shared_ref {
         return Err(ReceiverError::NotSharedRef);
     }
-    if matches!(site, Site::EntityLoader) {
-        return Err(ReceiverError::EntityLoader);
+    if matches!(site, Site::EntityKey) {
+        return Err(ReceiverError::EntityKey);
     }
     match mode {
         ReceiverMode::FreeFn => Err(ReceiverError::FreeFn),
         ReceiverMode::SelfArc => Ok(Receiver::SelfArc),
         ReceiverMode::Parent => match site {
             Site::Resolver | Site::ListStream => Ok(Receiver::Parent),
-            Site::Subscription | Site::EntitySingle | Site::EntityBatch | Site::EntityLoader => {
+            Site::Subscription | Site::EntitySingle | Site::EntityBatch | Site::EntityKey => {
                 Err(ReceiverError::ComplexNoSelf)
             }
         },
@@ -370,7 +370,7 @@ impl<'a> Func<'a> {
             + self
                 .params
                 .iter()
-                .filter(|p| matches!(param_kind(p), ParamKind::Local { fallible: true }))
+                .filter(|p| matches!(param_kind(p), ParamKind::Bound { fallible: true }))
                 .count()
     }
 
@@ -409,8 +409,8 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
     let ident = &path.segments[0].ident;
     if ident == "arg" {
         Some("arg")
-    } else if ident == "key" {
-        Some("key")
+    } else if ident == "field" {
+        Some("field")
     } else if ident == "data" {
         Some("data")
     } else if ident == "local" {
@@ -419,14 +419,12 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
         Some("loader")
     } else if ident == "parent" {
         Some("parent")
-    } else if ident == "ctx" {
-        Some("ctx")
     } else {
         None
     }
 }
 
-/// A parameter role attribute stripped from `sig.inputs[input_idx]` prior to
+/// A parameter attribute stripped from `sig.inputs[input_idx]` prior to
 /// borrowed analysis (`func::parse`).
 pub(crate) struct StrippedHelper {
     pub(crate) input_idx: usize,
@@ -434,9 +432,10 @@ pub(crate) struct StrippedHelper {
     pub(crate) attr: syn::Attribute,
 }
 
-/// Remove helper role attributes (`#[arg]`, `#[key]`, `#[data]`, `#[local]`,
-/// `#[loader]`, `#[parent]`, `#[ctx]`) from `sig.inputs` in place, returning
-/// the first helper found per parameter (and reporting duplicates in `errors`).
+/// Remove parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[local]`,
+/// `#[loader]`, `#[parent]`) from `sig.inputs` in place, returning the first
+/// parameter attribute found per parameter (and reporting duplicates in
+/// `errors`).
 pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<StrippedHelper> {
     let mut helpers = Vec::new();
     for (input_idx, input) in sig.inputs.iter_mut().enumerate() {
@@ -454,7 +453,7 @@ pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<Str
                 if found {
                     errors.spanned(
                         &attr,
-                        format!("`#[{name}]`: a parameter takes one role attribute"),
+                        format!("`#[{name}]`: a parameter takes one parameter attribute"),
                     );
                 } else {
                     found = true;
@@ -472,7 +471,7 @@ pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<Str
     helpers
 }
 
-/// Analyse `sig` for `site` and `receiver_mode` using helper attributes
+/// Analyse `sig` for `site` and `receiver_mode` using parameter attributes
 /// previously stripped by [`strip_helpers`], borrowing identifiers and types
 /// directly from `sig` without cloning AST nodes.
 pub(crate) fn parse<'a>(
@@ -513,7 +512,7 @@ pub(crate) fn parse<'a>(
                              moves it into an `Arc`)",
                         );
                     }
-                    Err(ReceiverError::EntityLoader) => {
+                    Err(ReceiverError::EntityKey) => {
                         errors.spanned(
                             r,
                             "an #[entity_key] function only maps key fields to a loader key; it \
@@ -581,7 +580,7 @@ pub(crate) fn parse<'a>(
     }
 }
 
-/// An `impl Trait` return: only a subscription or an async-list resolver
+/// An `impl Trait` return: only a subscription or a list-stream resolver
 /// returns one (`impl Stream`); elsewhere an `async fn` replaces `impl
 /// Future`, and a stream belongs to `#[subscription]` or `stream`.
 fn check_impl_return(output: Output<'_>, site: Site, errors: &mut Errors) {
@@ -735,9 +734,9 @@ fn role<'a>(
         errors.spanned(ty, "parameters cannot be `impl Trait`: name the type");
         return None;
     }
-    if site == Site::EntityLoader {
+    if site == Site::EntityKey {
         match helper {
-            None | Some(("key", _)) => {}
+            None | Some(("field", _)) => {}
             Some((name, attr)) => {
                 errors.spanned(
                     attr,
@@ -788,21 +787,21 @@ fn role<'a>(
         Some((kind, attr)) => {
             let args = errors.take(Args::from_attr(attr))?;
             match kind {
-                "arg" | "key" => {
+                "arg" | "field" => {
                     let wrong = match (kind, site.is_entity()) {
                         ("arg", true) => {
-                            Some("#[entity] functions take representation fields: use `#[key]`")
+                            Some("#[entity] functions take representation fields: use `#[field]`")
                         }
-                        ("key", false) => {
-                            Some("`#[key]` is for #[entity] functions; use `#[arg]` for arguments")
-                        }
+                        ("field", false) => Some(
+                            "`#[field]` is for #[entity] functions; use `#[arg]` for arguments",
+                        ),
                         _ => None,
                     };
                     if let Some(msg) = wrong {
                         errors.spanned(attr, msg);
                         return None;
                     }
-                    let what = if kind == "arg" { "#[arg]" } else { "#[key]" };
+                    let what = if kind == "arg" { "#[arg]" } else { "#[field]" };
                     let name = errors.take(args.name(what))?;
                     if site == Site::EntityBatch {
                         return batch_input(ident, ty, name, true, errors);
@@ -884,7 +883,7 @@ fn role<'a>(
                 }
                 "parent" => {
                     if site.is_entity() {
-                        errors.spanned(attr, "#[entity] functions have no parent value; use `#[key]` for representation fields");
+                        errors.spanned(attr, "#[entity] functions have no parent value; use `#[field]` for representation fields");
                         return None;
                     }
                     let field = errors.take(args.name("#[parent]"))?;
@@ -897,20 +896,7 @@ fn role<'a>(
                     }
                     Some(Role::Parent { field })
                 }
-                _ => {
-                    errors.take(args.check("#[ctx]", &[], 0))?;
-                    context(ty, site, is_async, errors).or_else(|| {
-                        errors.spanned(
-                            ty,
-                            if site.is_entity() {
-                                "`#[ctx]` parameters must be `EntityCtx<'_>`"
-                            } else {
-                                "`#[ctx]` parameters must be `&Ctx<'_>` or `Ctx<'_>`"
-                            },
-                        );
-                        None
-                    })
-                }
+                _ => unreachable!("unknown parameter attribute `{kind}`"),
             }
         }
         None => {
@@ -958,19 +944,19 @@ fn batch_input<'a>(
     ident: Option<&Ident>,
     ty: &'a Type,
     name: Option<LitStr>,
-    has_key_attr: bool,
+    has_field_attr: bool,
     errors: &mut Errors,
 ) -> Option<Role<'a>> {
     let Some(elem) = unwrap_named(ty, "Vec") else {
         errors.spanned(
             ty,
-            "a batch #[entity] function takes its keys as `Vec<K>`: `#[key(\"field\")] ids: \
+            "a batch #[entity] function takes its keys as `Vec<K>`: `#[field(\"field\")] ids: \
              Vec<String>` for one field, or `Vec<K>` with `K: FromValue` built from each \
              whole representation",
         );
         return None;
     };
-    if !has_key_attr
+    if !has_field_attr
         && matches!(
             crate::types::Shape::of(elem),
             crate::types::Shape::Scalar(_) | crate::types::Shape::List(_)
@@ -980,7 +966,7 @@ fn batch_input<'a>(
             ty,
             format!(
                 "a representation is an object, so `Vec<{}>` cannot deserialize whole \
-                 representations: add `#[key(\"field\")]` to extract one field, or use \
+                 representations: add `#[field(\"field\")]` to extract one field, or use \
                  `Vec<KeyStruct>` with `#[derive(InputObject)]`",
                 elem.to_token_stream()
             ),
@@ -997,7 +983,7 @@ fn batch_input<'a>(
     Some(Role::Input {
         name,
         span,
-        explicit: has_key_attr,
+        explicit: has_field_attr,
     })
 }
 
@@ -1091,7 +1077,7 @@ pub(crate) struct Gen<'a> {
 #[derive(Clone, Copy)]
 enum ParamKind {
     Direct,
-    Local { fallible: bool },
+    Bound { fallible: bool },
 }
 
 /// Whether `p` is `#[parent] p: &T` where `T` is a typed parent (not `&Value`).
@@ -1116,16 +1102,16 @@ fn param_kind(p: &Param<'_>) -> ParamKind {
         Role::Data(d) | Role::Local(d)
             if matches!(d, Data::OptRef(_) | Data::OptArc(_) | Data::OptOwned(_)) =>
         {
-            ParamKind::Local { fallible: false }
+            ParamKind::Bound { fallible: false }
         }
-        Role::LocalContext { .. } => ParamKind::Local { fallible: false },
+        Role::LocalContext { .. } => ParamKind::Bound { fallible: false },
         Role::Parent { field: None }
             if unwrap_ref(p.ty).is_some_and(|inner| is_named(inner, "Value"))
                 || is_named(p.ty, "Value") =>
         {
-            ParamKind::Local { fallible: false }
+            ParamKind::Bound { fallible: false }
         }
-        _ => ParamKind::Local { fallible: true },
+        _ => ParamKind::Bound { fallible: true },
     }
 }
 
@@ -1250,10 +1236,19 @@ fn emit_extraction_expr(
                 emit::ident(out, "map", span);
                 emit::group(out, Delimiter::Parenthesis, span, |g| {
                     emit::punct(g, '|', Spacing::Alone, span);
-                    emit::ident(g, "__r", span);
+                    emit::ident(g, "__artemis_rep", span);
                     emit::punct(g, '|', Spacing::Alone, span);
                     if *explicit {
-                        emit_input_field(g, krate, k, "__r", type_name, name, empty, span);
+                        emit_input_field(
+                            g,
+                            krate,
+                            k,
+                            "__artemis_rep",
+                            type_name,
+                            name,
+                            empty,
+                            span,
+                        );
                     } else {
                         emit::punct(g, '<', Spacing::Alone, span);
                         k.to_tokens(g);
@@ -1266,7 +1261,7 @@ fn emit_extraction_expr(
                         emit::ident(g, "from_value", span);
                         emit::group(g, Delimiter::Parenthesis, span, |a| {
                             emit::punct(a, '&', Spacing::Alone, span);
-                            emit::ident(a, "__r", span);
+                            emit::ident(a, "__artemis_rep", span);
                             emit::punct(a, '.', Spacing::Alone, span);
                             emit::ident(a, "into_value", span);
                             emit::empty_parens(a, empty, span);
@@ -1291,7 +1286,7 @@ fn emit_extraction_expr(
                 emit::punct(out, '>', Spacing::Alone, span);
                 emit::empty_parens(out, empty, span);
             }
-            (Site::EntitySingle | Site::EntityLoader, _) => {
+            (Site::EntitySingle | Site::EntityKey, _) => {
                 emit_input_field(out, krate, ty, rep, type_name, name, empty, span);
             }
             _ => {
@@ -1500,7 +1495,7 @@ fn emit_pre(
         emit::punct(out, ';', Spacing::Alone, cs);
     }
     for (i, p) in f.params.iter().enumerate() {
-        let ParamKind::Local { fallible } = param_kind(p) else {
+        let ParamKind::Bound { fallible } = param_kind(p) else {
             continue;
         };
         emit::ident(out, "let", cs);
@@ -1525,7 +1520,7 @@ fn emit_post(f: &Func<'_>, out: &mut TokenStream) {
         emit::punct(out, ';', Spacing::Alone, cs);
     }
     for (i, p) in f.params.iter().enumerate() {
-        if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+        if matches!(param_kind(p), ParamKind::Bound { fallible: true }) {
             emit::ident(out, "let", cs);
             emit_local(out, i, cs);
             emit::punct(out, '=', Spacing::Alone, cs);
@@ -1584,7 +1579,7 @@ fn emit_call(
                 Role::Representations => emit::ident(args, rep, cs),
                 _ if inline_extractions => {
                     emit_extraction_expr(g, f.is_async, p, ctx, rep, args);
-                    if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+                    if matches!(param_kind(p), ParamKind::Bound { fallible: true }) {
                         emit::punct(args, '?', Spacing::Alone, cs);
                     }
                 }
@@ -1658,7 +1653,7 @@ fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut
     let krate = g.krate;
     // Extract infallible locals directly outside the Result closure.
     for (i, p) in f.params.iter().enumerate() {
-        if matches!(param_kind(p), ParamKind::Local { fallible: false }) {
+        if matches!(param_kind(p), ParamKind::Bound { fallible: false }) {
             emit::ident(out, "let", cs);
             emit_local(out, i, cs);
             emit::punct(out, '=', Spacing::Alone, cs);
@@ -1699,7 +1694,7 @@ fn emit_pre_collapsed(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, out: &mut
                         emit::punct(tup, ',', Spacing::Alone, cs);
                     }
                     for p in &f.params {
-                        if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+                        if matches!(param_kind(p), ParamKind::Bound { fallible: true }) {
                             emit_extraction_expr(g, f.is_async, p, ctx, rep, tup);
                             emit::punct(tup, '?', Spacing::Alone, cs);
                             emit::punct(tup, ',', Spacing::Alone, cs);
@@ -1722,7 +1717,7 @@ fn emit_post_collapsed(f: &Func<'_>, out: &mut TokenStream) {
             emit::punct(tup, ',', Spacing::Alone, cs);
         }
         for (i, p) in f.params.iter().enumerate() {
-            if matches!(param_kind(p), ParamKind::Local { fallible: true }) {
+            if matches!(param_kind(p), ParamKind::Bound { fallible: true }) {
                 emit_local(tup, i, cs);
                 emit::punct(tup, ',', Spacing::Alone, cs);
             }
@@ -1929,9 +1924,9 @@ pub(crate) fn emit_entity_batch_closure(
             emit::group(ok, Delimiter::Parenthesis, cs, |m| {
                 if out_kind.item_result {
                     emit::punct(m, '|', Spacing::Alone, cs);
-                    emit::ident(m, "__r", cs);
+                    emit::ident(m, "__artemis_item", cs);
                     emit::punct(m, '|', Spacing::Alone, cs);
-                    emit::ident(m, "__r", cs);
+                    emit::ident(m, "__artemis_item", cs);
                     emit::punct(m, '.', Spacing::Alone, cs);
                     emit::ident(m, "map_err", cs);
                     emit::group(m, Delimiter::Parenthesis, cs, |a| {
@@ -2058,7 +2053,7 @@ fn emit_inferred_input_field(
 ///
 /// Single-key `#[entity(Type, key = "a", loader = L)]` does not call this; it
 /// emits `ServerBuilder::entity_loader` / `entity_loader_named` directly.
-pub(crate) fn emit_entity_loader_key_closure(
+pub(crate) fn emit_declared_key_closure(
     krate: CratePath<'_>,
     type_name: &str,
     keys: &[LitStr],
@@ -2106,7 +2101,7 @@ pub(crate) fn emit_entity_loader_key_closure(
 
 /// Emit the key closure for `ServerBuilder::entity_loader_with_key`: key fields (and/or
 /// `&Representation`) → the loader key (`None` when a field is missing or malformed).
-pub(crate) fn emit_entity_loader_closure(
+pub(crate) fn emit_entity_key_closure(
     g: &Gen<'_>,
     f: &Func<'_>,
     returns_option: bool,
@@ -2280,7 +2275,7 @@ mod tests {
         );
         assert!(e.contains("unexpected argument for #[local]"), "{e}");
 
-        // Duplicate helper attributes are rejected and both stripped.
+        // Duplicate parameter attributes are rejected and both stripped.
         for mut f in [
             parse_quote! { fn f(#[local] #[data] x: &Tenant) {} },
             parse_quote! { fn f(#[data] #[local] x: &Tenant) {} },
@@ -2298,28 +2293,28 @@ mod tests {
                 &mut errors,
             );
             let msg = errors.finish().unwrap_err().to_string();
-            assert!(msg.contains("one role attribute"), "{msg}");
+            assert!(msg.contains("one parameter attribute"), "{msg}");
             assert!(f.sig.inputs.iter().all(|i| match i {
                 FnArg::Typed(t) => t.attrs.is_empty(),
                 FnArg::Receiver(_) => true,
             }));
         }
 
-        // EntityLoader rejects both #[local] and bare LocalContext / &LocalContext.
+        // EntityKey rejects both #[local] and bare LocalContext / &LocalContext.
         let e = err(
-            Site::EntityLoader,
+            Site::EntityKey,
             parse_quote! { fn f(#[local] t: &Tenant, id: String) -> String { id } },
         );
         assert!(e.contains("`#[local]` is not available here"), "{e}");
 
         let e = err(
-            Site::EntityLoader,
+            Site::EntityKey,
             parse_quote! { fn f(lc: LocalContext, id: String) -> String { id } },
         );
         assert!(e.contains("only takes key fields"), "{e}");
 
         let e = err(
-            Site::EntityLoader,
+            Site::EntityKey,
             parse_quote! { fn f(lc: &LocalContext, id: String) -> String { id } },
         );
         assert!(e.contains("only takes key fields"), "{e}");
@@ -2359,12 +2354,10 @@ mod tests {
         ("stream", Site::ListStream),
         ("single", Site::EntitySingle),
         ("batch", Site::EntityBatch),
-        ("loader", Site::EntityLoader),
+        ("loader", Site::EntityKey),
     ];
 
-    const HELPERS: [&str; 8] = [
-        "none", "arg", "key", "data", "local", "loader", "parent", "ctx",
-    ];
+    const HELPERS: [&str; 7] = ["none", "arg", "field", "data", "local", "loader", "parent"];
 
     const TYPES: [&str; 15] = [
         "CtxV",
@@ -2416,12 +2409,12 @@ mod tests {
                 "err"
             }
         };
-        if s == "loader" && !matches!(h, "none" | "key") {
+        if s == "loader" && !matches!(h, "none" | "field") {
             return "err";
         }
         match h {
-            "arg" | "key" => {
-                if (h == "arg" && is_entity_site(s)) || (h == "key" && !is_entity_site(s)) {
+            "arg" | "field" => {
+                if (h == "arg" && is_entity_site(s)) || (h == "field" && !is_entity_site(s)) {
                     "err"
                 } else if s == "batch" {
                     batch_input(t)
@@ -2457,7 +2450,6 @@ mod tests {
                     "ParentOwned"
                 }
             }
-            "ctx" => context(s, is_async, t),
             "none" => match t {
                 "CtxV" | "CtxR" | "ECtx" => context(s, is_async, t),
                 "LCtxV" => "LCtxV",
@@ -2547,12 +2539,11 @@ mod tests {
         let attr: TokenStream = match helper {
             "none" => quote!(),
             "arg" => quote!(#[arg]),
-            "key" => quote!(#[key]),
+            "field" => quote!(#[field]),
             "data" => quote!(#[data]),
             "local" => quote!(#[local]),
             "loader" => quote!(#[loader]),
             "parent" => quote!(#[parent]),
-            "ctx" => quote!(#[ctx]),
             _ => unreachable!(),
         };
         let ty_tok: TokenStream = match ty {
@@ -2616,7 +2607,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 2 * 8 * 15);
+        assert_eq!(rows, 6 * 2 * 7 * 15);
     }
 
     /// Exhaustively pins `decide_receiver` and `parse` against `spec/Params.tla`
@@ -2638,8 +2629,8 @@ mod tests {
                             Ok(Receiver::None)
                         } else if !is_shared_ref {
                             Err(ReceiverError::NotSharedRef)
-                        } else if site == Site::EntityLoader {
-                            Err(ReceiverError::EntityLoader)
+                        } else if site == Site::EntityKey {
+                            Err(ReceiverError::EntityKey)
                         } else {
                             match mode {
                                 ReceiverMode::FreeFn => Err(ReceiverError::FreeFn),
@@ -2715,7 +2706,7 @@ mod tests {
         }
     }
 
-    /// Every row of `spec/Params.tla` (6 sites x 2 async x 120 x 120 parameter
+    /// Every row of `spec/Params.tla` (6 sites x 2 async x 105 x 105 parameter
     /// pairs): `parse` keeps exactly the roles the model keeps, and reports an
     /// error exactly when it drops one.
     #[test]
@@ -2769,6 +2760,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 2 * 120 * 120);
+        assert_eq!(rows, 6 * 2 * 105 * 105);
     }
 }

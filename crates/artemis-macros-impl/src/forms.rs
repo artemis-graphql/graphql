@@ -36,16 +36,15 @@ impl Pos1 {
 /// Which attribute names something.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NameRule {
-    /// `#[query]` / `#[mutation]`: the field name, positional string or
-    /// `name = "..."`.
+    /// `#[query]` / `#[mutation]` / `#[subscription]`: positional string literal.
     RootField,
-    /// `#[resolver]`: `Type`, `Type.field` or the enclosing
-    /// `#[resolvers(Type)]`'s default type, plus `name = "..."`.
+    /// `#[resolver]`: `Type`, `Type.field`, or (inside `#[resolvers(Type)]`)
+    /// `"fieldName"` / empty using the enclosing default type.
     Resolver {
         /// The enclosing `#[resolvers(Type)]` names a default type.
         default_type: bool,
     },
-    /// `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`.
+    /// `#[arg]` / `#[field]` / `#[loader]` / `#[parent]`.
     Helper,
 }
 
@@ -54,8 +53,6 @@ pub(crate) enum NameRule {
 pub(crate) enum Naming {
     /// The positional argument (`"x"` or the `field` of `Type.field`).
     Positional,
-    /// `name = "..."`.
-    Key,
     /// Derived from the Rust identifier.
     Default,
     /// Rejected.
@@ -65,35 +62,28 @@ pub(crate) enum Naming {
 /// Why naming arguments are rejected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum NamingError {
-    /// Named both positionally and with `name = "..."`.
-    Twice,
-    /// `name = "..."` next to `Type.field`.
-    FieldTwice,
     /// A path where a string is expected.
     ExpectedString,
-    /// A string where a type is expected (`#[resolver("x")]`).
+    /// A string where a type is expected (`#[resolver("x")]` without a default type).
     ExpectedType,
     /// `#[resolver]` without a type and no default.
     NoType,
 }
 
 /// `spec/AttrArgs.tla` `Naming`.
-pub(crate) const fn decide_naming(rule: NameRule, pos1: Pos1, name_key: bool) -> Naming {
+pub(crate) const fn decide_naming(rule: NameRule, pos1: Pos1) -> Naming {
     match rule {
-        NameRule::RootField | NameRule::Helper => match (pos1, name_key) {
-            (Pos1::Str, true) => Naming::Error(NamingError::Twice),
-            (Pos1::Str, false) => Naming::Positional,
-            (Pos1::Type | Pos1::Dotted, _) => Naming::Error(NamingError::ExpectedString),
-            (Pos1::None, true) => Naming::Key,
-            (Pos1::None, false) => Naming::Default,
+        NameRule::RootField | NameRule::Helper => match pos1 {
+            Pos1::Str => Naming::Positional,
+            Pos1::Type | Pos1::Dotted => Naming::Error(NamingError::ExpectedString),
+            Pos1::None => Naming::Default,
         },
-        NameRule::Resolver { default_type } => match (pos1, name_key) {
-            (Pos1::Dotted, true) => Naming::Error(NamingError::FieldTwice),
-            (Pos1::Dotted, false) => Naming::Positional,
-            (Pos1::Str, _) => Naming::Error(NamingError::ExpectedType),
-            (Pos1::None, _) if !default_type => Naming::Error(NamingError::NoType),
-            (Pos1::None | Pos1::Type, true) => Naming::Key,
-            (Pos1::None | Pos1::Type, false) => Naming::Default,
+        NameRule::Resolver { default_type } => match pos1 {
+            Pos1::Dotted => Naming::Positional,
+            Pos1::Str if default_type => Naming::Positional,
+            Pos1::Str => Naming::Error(NamingError::ExpectedType),
+            Pos1::None if !default_type => Naming::Error(NamingError::NoType),
+            Pos1::None | Pos1::Type => Naming::Default,
         },
     }
 }
@@ -141,11 +131,11 @@ pub(crate) enum StreamError {
     Form,
 }
 
-/// `spec/AttrArgs.tla` `StreamSplit`: the `stream` keyword, given last,
-/// marks an async-list resolver and is split off; what is left names the
-/// field ([`decide_naming`]). `pos` has at most two items (`Args::check`
-/// rejects more first). `stream` is a keyword: it never names a type
-/// (`#[resolver(stream)]` in `#[resolvers(Product)]` streams a field of
+/// `spec/AttrArgs.tla` `StreamSplit`: the `stream` keyword marks a list-stream
+/// resolver and is split off (before or after the naming argument); what is
+/// left names the field ([`decide_naming`]). `pos` has at most two items
+/// (`Args::check` rejects more first). `stream` is a keyword: it never names a
+/// type (`#[resolver(stream)]` in `#[resolvers(Product)]` streams a field of
 /// `Product`).
 pub(crate) const fn decide_stream(pos: &[MarkerSym]) -> Result<(Pos1, bool), StreamError> {
     match pos {
@@ -154,6 +144,7 @@ pub(crate) const fn decide_stream(pos: &[MarkerSym]) -> Result<(Pos1, bool), Str
         [first] => Ok((first.pos1(), false)),
         [MarkerSym::Stream, MarkerSym::Stream] => Err(StreamError::Twice),
         [first, MarkerSym::Stream] => Ok((first.pos1(), true)),
+        [MarkerSym::Stream, second] => Ok((second.pos1(), true)),
         _ => Err(StreamError::Form),
     }
 }
@@ -180,6 +171,24 @@ impl EntitySym {
             None => Self::Other,
         }
     }
+
+    pub(crate) fn collect<const N: usize>(positional: &[Positional]) -> ([Self; N], usize) {
+        let mut buf = [Self::Other; N];
+        let len = positional.len().min(N);
+        for (slot, p) in buf[..len].iter_mut().zip(positional) {
+            *slot = Self::of(p);
+        }
+        (buf, len)
+    }
+}
+
+/// Macro context for `#[entity]` / `#[entity_key]` error messages.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EntityAttrSite {
+    /// Schema-first `#[resolvers]` impl block, free function, or unit struct.
+    Resolvers,
+    /// Code-first `#[object]` impl block or method.
+    Object,
 }
 
 /// How an `#[entity]` function resolves.
@@ -222,6 +231,56 @@ pub(crate) enum EntityFnError {
     LoaderOnFn,
     /// `key` placed on a `#[entity]` function.
     KeyOnFn,
+}
+
+impl EntityFnError {
+    pub(crate) const fn message(self, site: EntityAttrSite, empty_pos: bool) -> &'static str {
+        match (self, site) {
+            (Self::FromRepresentationOnFn, EntityAttrSite::Resolvers) => {
+                "`from_representation` needs no function: put \
+                 `#[entity(Type, from_representation)]` on the `#[resolvers]` impl block \
+                 (or on a unit struct)"
+            }
+            (Self::FromRepresentationOnFn, EntityAttrSite::Object) => {
+                "`from_representation` needs no method: put `#[entity(from_representation)]` \
+                 on the `#[object]` impl block"
+            }
+            (Self::LoaderOnFn, EntityAttrSite::Resolvers) => {
+                "`#[entity]` on a function returns the entity, not a loader key: use \
+                 `#[entity(Type, key = \"...\", loader = L)]` on the `#[resolvers]` impl \
+                 block (or a unit struct) when a key field maps directly, or \
+                 `#[entity_key(Type, loader = L)]` on a function that computes the loader \
+                 key"
+            }
+            (Self::LoaderOnFn, EntityAttrSite::Object) => {
+                "`#[entity]` on a method returns the entity, not a loader key: use \
+                 `#[entity(key = \"...\", loader = L)]` on the `#[object]` impl block when a \
+                 key field maps directly, or `#[entity_key(loader = L)]` on a method that \
+                 computes the loader key"
+            }
+            (Self::KeyOnFn, EntityAttrSite::Resolvers) => {
+                "`key = ...` goes on a declarative `#[entity(Type, key = \"...\", loader = L)]` \
+                 on a `#[resolvers]` impl block (or unit struct); on a function, take the \
+                 key fields as parameters"
+            }
+            (Self::KeyOnFn, EntityAttrSite::Object) => {
+                "`key = ...` goes on `#[entity(key = \"...\", loader = L)]` on the `#[object]` \
+                 impl block; on a method, take the key fields as parameters"
+            }
+            (Self::Form, EntityAttrSite::Resolvers) => {
+                "expected #[entity(Type)] or #[entity(Type, batch)]"
+            }
+            (Self::NoType, EntityAttrSite::Resolvers) if empty_pos => {
+                "name the entity type: #[entity(Product)]"
+            }
+            (Self::NoType, EntityAttrSite::Resolvers) => {
+                "name the entity type: #[entity(Product, batch)] (`batch` is a keyword, not a type)"
+            }
+            (Self::Form | Self::NoType, EntityAttrSite::Object) => {
+                "expected `#[entity]` or `#[entity(batch)]`"
+            }
+        }
+    }
 }
 
 /// Boolean flags passed to the `#[entity]` decision tables.
@@ -290,6 +349,52 @@ pub(crate) enum EntityItemError {
     MissingMode,
 }
 
+impl EntityItemError {
+    pub(crate) const fn message(self, site: EntityAttrSite, empty_pos: bool) -> &'static str {
+        match (self, site) {
+            (Self::BatchOnItem, EntityAttrSite::Resolvers) => {
+                "`batch` goes on an `#[entity(Type, batch)]` function, not on an impl block or \
+                 struct"
+            }
+            (Self::BatchOnItem, EntityAttrSite::Object) => {
+                "`batch` goes on an `#[entity(batch)]` method, not on the `#[object]` impl block"
+            }
+            (Self::FromRepresentationConflict, _) => {
+                "`from_representation` cannot be combined with `loader`, `loader_name`, or `key`"
+            }
+            (Self::LoaderWithoutKey, EntityAttrSite::Resolvers) => {
+                "`loader = ...` on an impl block or struct needs `key = \"field\"` (or \
+                 `key = [\"a\", \"b\"]`); for custom key projection, use \
+                 `#[entity_key(Type, loader = ...)]` on a function"
+            }
+            (Self::LoaderWithoutKey, EntityAttrSite::Object) => {
+                "`loader = ...` on `#[object]` needs `key = \"field\"` (or `key = [\"a\", \"b\"]`); \
+                 for custom key projection, use `#[entity_key(loader = ...)]` on a method"
+            }
+            (Self::KeyWithoutLoader, _) => "`key` needs `loader = L`",
+            (Self::LoaderNameWithoutLoader, _) => "`loader_name` needs `loader = L`",
+            (Self::Form, EntityAttrSite::Resolvers) => {
+                "expected #[entity(Type, key = \"field\", loader = L)] or \
+                 #[entity(Type, from_representation)]"
+            }
+            (Self::NoType, EntityAttrSite::Resolvers) if empty_pos => {
+                "name the entity type: #[entity(Product, key = \"sku\", loader = ProductLoader)]"
+            }
+            (Self::NoType, EntityAttrSite::Resolvers) => {
+                "name the entity type: #[entity(Product, from_representation)] \
+                 (`from_representation` is a keyword, not a type)"
+            }
+            (Self::MissingMode, EntityAttrSite::Resolvers) => {
+                "expected `key = \"field\", loader = L` or `from_representation` (per-representation \
+                 and batch `#[entity]` resolvers go on functions)"
+            }
+            (Self::MissingMode | Self::Form | Self::NoType, EntityAttrSite::Object) => {
+                "expected `#[entity(key = \"field\", loader = L)]` or `#[entity(from_representation)]`"
+            }
+        }
+    }
+}
+
 /// Decision table for declarative `#[entity(...)]` on a `#[resolvers]` impl
 /// block or unit struct. `pos` has at most two items (`Args::check` rejects more).
 pub(crate) fn decide_entity_item(
@@ -334,6 +439,23 @@ pub(crate) enum EntityKeyError {
     MissingLoader,
 }
 
+impl EntityKeyError {
+    pub(crate) const fn message(self, site: EntityAttrSite) -> &'static str {
+        match (self, site) {
+            (Self::MissingLoader, _) => {
+                "`#[entity_key]` requires `loader = L` to name the dataloader receiving the key"
+            }
+            (Self::Form, EntityAttrSite::Resolvers) => "expected #[entity_key(Type, loader = L)]",
+            (Self::NoType, EntityAttrSite::Resolvers) => {
+                "name the entity type: #[entity_key(Product, loader = ProductLoader)]"
+            }
+            (Self::Form | Self::NoType, EntityAttrSite::Object) => {
+                "expected `#[entity_key(loader = L)]`"
+            }
+        }
+    }
+}
+
 /// Decision table for `#[entity_key(...)]` on a function. `pos` has at most one
 /// item (`Args::check` rejects more).
 pub(crate) fn decide_entity_key(
@@ -360,6 +482,84 @@ pub(crate) fn decide_entity_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn naming_decision_table() {
+        let rules = [
+            NameRule::RootField,
+            NameRule::Helper,
+            NameRule::Resolver {
+                default_type: false,
+            },
+            NameRule::Resolver { default_type: true },
+        ];
+        let pos1s = [Pos1::None, Pos1::Str, Pos1::Type, Pos1::Dotted];
+        for rule in rules {
+            for pos1 in pos1s {
+                let got = decide_naming(rule, pos1);
+                let want = match (rule, pos1) {
+                    (
+                        NameRule::RootField
+                        | NameRule::Helper
+                        | NameRule::Resolver { default_type: true },
+                        Pos1::None,
+                    )
+                    | (NameRule::Resolver { .. }, Pos1::Type) => Naming::Default,
+                    (
+                        NameRule::RootField
+                        | NameRule::Helper
+                        | NameRule::Resolver { default_type: true },
+                        Pos1::Str,
+                    )
+                    | (NameRule::Resolver { .. }, Pos1::Dotted) => Naming::Positional,
+                    (NameRule::RootField | NameRule::Helper, Pos1::Type | Pos1::Dotted) => {
+                        Naming::Error(NamingError::ExpectedString)
+                    }
+                    (
+                        NameRule::Resolver {
+                            default_type: false,
+                        },
+                        Pos1::Str,
+                    ) => Naming::Error(NamingError::ExpectedType),
+                    (
+                        NameRule::Resolver {
+                            default_type: false,
+                        },
+                        Pos1::None,
+                    ) => Naming::Error(NamingError::NoType),
+                };
+                assert_eq!(got, want, "{rule:?} {pos1:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn stream_decision_table() {
+        let syms = [
+            MarkerSym::Str,
+            MarkerSym::Type,
+            MarkerSym::Dotted,
+            MarkerSym::Stream,
+        ];
+        assert_eq!(decide_stream(&[]), Ok((Pos1::None, false)));
+        for a in syms {
+            let expected = if a == MarkerSym::Stream {
+                Ok((Pos1::None, true))
+            } else {
+                Ok((a.pos1(), false))
+            };
+            assert_eq!(decide_stream(&[a]), expected, "{a:?}");
+            for b in syms {
+                let expected = match (a, b) {
+                    (MarkerSym::Stream, MarkerSym::Stream) => Err(StreamError::Twice),
+                    (first, MarkerSym::Stream) => Ok((first.pos1(), true)),
+                    (MarkerSym::Stream, second) => Ok((second.pos1(), true)),
+                    _ => Err(StreamError::Form),
+                };
+                assert_eq!(decide_stream(&[a, b]), expected, "{a:?} {b:?}");
+            }
+        }
+    }
 
     #[test]
     fn entity_fn_decision_table() {

@@ -8,8 +8,8 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use artemis_code_first::{
-    CodeFirstSchema, Enum, FederationVersion, FieldMeta, Id, InputObject, Interface, ObjectMeta,
-    Scalar, SimpleObject, TypeRef, TypeRegistry, Union, object,
+    Enum, FederationVersion, FieldMeta, Id, InputObject, Interface, ObjectMeta, Scalar, Schema,
+    SimpleObject, TypeRef, TypeRegistry, Union, object,
 };
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{Stream, iter};
@@ -22,7 +22,7 @@ use artemis_test::{ExpectedError, Tester};
 
 #[test]
 fn runtime_only_code_first_schema() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.register_object(
                 ObjectMeta::new("Query").description("Root query").field(
@@ -243,7 +243,7 @@ impl AppQuery {
 
 #[test]
 fn full_type_system_and_custom_root() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .query(AppQuery {
             prefix: "hi".into(),
         })
@@ -338,7 +338,7 @@ fn full_type_system_and_custom_root() {
             r#"{"tree":{"label":"root","children":[{"label":"child","parent":{"label":"root"}}]}}"#,
         );
 
-    // Async list stream
+    // List stream
     tester
         .execute_blocking("{ numbers }")
         .assert_ok()
@@ -427,7 +427,7 @@ impl FedQuery {
 
 #[tokio::test]
 async fn federation_directives_and_entities() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .federation(FederationVersion::V2_7)
         .query(FedQuery)
         .build();
@@ -477,4 +477,56 @@ async fn federation_directives_and_entities() {
         .assert_data(
             r#"{"_entities":[{"id":"1","name":"Rocket"},{"code":"SAVE10","percent":10},null]}"#,
         );
+}
+
+#[derive(Default)]
+struct ExtraObject {
+    prefix: &'static str,
+}
+
+#[object]
+impl ExtraObject {
+    fn tag(&self) -> String {
+        format!("{}:ok", self.prefix)
+    }
+}
+
+struct ObjectBuilderQuery;
+
+#[object]
+impl ObjectBuilderQuery {
+    fn ping() -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn schema_builder_object_registers_additional_object_type() {
+    let schema = Schema::builder()
+        .query(ObjectBuilderQuery)
+        .object(ExtraObject { prefix: "cf" })
+        .build();
+    let sdl = schema.to_sdl();
+    assert!(sdl.contains("type ExtraObject"), "{sdl}");
+
+    // Verify `ExtraObject`'s stateful resolver was registered by building an
+    // executable server whose Query references `ExtraObject`.
+    let server = Server::builder()
+        .sdl("type Query { extra: ExtraObject! }")
+        .register(
+            Schema::builder()
+                .object(ExtraObject { prefix: "cf" })
+                .build(),
+        )
+        .query("extra", |_| {
+            Ok(Value::Object(artemis_server::OrderedMap::new()))
+        })
+        .build()
+        .expect("valid server");
+
+    Tester::new(server)
+        .execute("{ extra { tag } }")
+        .await
+        .assert_ok()
+        .assert_data(r#"{"extra":{"tag":"cf:ok"}}"#);
 }
