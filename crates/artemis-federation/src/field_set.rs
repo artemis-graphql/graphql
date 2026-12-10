@@ -162,7 +162,7 @@ impl FieldSet {
         if count_flat_field_names(source) == 0 {
             return false;
         }
-        let Some(parent) = schema.get_type(parent_type) else {
+        let Some(parent) = schema.type_def(parent_type) else {
             out.push(Diagnostic::new(
                 usage.invalid_code(),
                 format!("{context}: unknown type \"{parent_type}\""),
@@ -207,7 +207,7 @@ impl FieldSet {
         context: &dyn fmt::Display,
         out: &mut Vec<Diagnostic>,
     ) {
-        let Some(parent) = schema.get_type(parent_type) else {
+        let Some(parent) = schema.type_def(parent_type) else {
             out.push(Diagnostic::new(
                 usage.invalid_code(),
                 format!("{context}: unknown type \"{parent_type}\""),
@@ -453,9 +453,9 @@ impl Validator<'_> {
                 } => {
                     let target = match type_condition {
                         None => parent,
-                        Some(cond) => match self.schema.get_type(cond) {
+                        Some(cond) => match self.schema.type_def(cond) {
                             Some(t) if t.is_composite_type() => {
-                                if !self.schema.do_types_overlap(parent.name(), cond) {
+                                if !self.schema.types_overlap(parent.name(), cond) {
                                     self.err(
                                         out,
                                         self.usage.invalid_code(),
@@ -552,7 +552,7 @@ impl Validator<'_> {
                 ),
             );
         }
-        let Some(target) = self.schema.get_type(field.ty.named_type()) else {
+        let Some(target) = self.schema.type_def(field.ty.type_name()) else {
             return;
         };
         if self.usage == FieldSetUsage::Key && target.is_abstract_type() {

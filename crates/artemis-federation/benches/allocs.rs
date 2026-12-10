@@ -85,7 +85,7 @@ fn main() {
         Arc::new(FederatedTracingInstrumentation::new());
     let shared: Arc<[Arc<dyn artemis_core::Instrumentation>]> = Arc::from([tracer]);
     let req_absent = support::entities_request(100, EntityMix::MixedTypes)
-        .with_shared_instrumentations(Arc::clone(&shared));
+        .shared_instrumentations(Arc::clone(&shared));
     let (resp, r) = measure_allocs(|| {
         rt.block_on(async {
             black_box(execute_document(subgraph.schema(), &entities_doc, &req_absent).await)
@@ -99,8 +99,8 @@ fn main() {
     ));
 
     let req_present = support::entities_request(100, EntityMix::MixedTypes)
-        .with_data(FederatedTraceRequest::Ftv1)
-        .with_shared_instrumentations(shared);
+        .data(FederatedTraceRequest::Ftv1)
+        .shared_instrumentations(shared);
     let (resp, r) = measure_allocs(|| {
         rt.block_on(async {
             black_box(execute_document(subgraph.schema(), &entities_doc, &req_present).await)

@@ -306,7 +306,7 @@ mod status_codes {
     async fn subscription_over_post_is_a_request_error() {
         check(
             r#"{"query":"subscription { ticks }"}"#,
-            artemis_core::SUBSCRIPTION_NEEDS_STREAM,
+            artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
         )
         .await;
         check(
@@ -324,7 +324,7 @@ mod status_codes {
             assert_eq!(r.content_type(), GQL, "{accept:?}");
             r.assert_error(
                 StatusCode::BAD_REQUEST,
-                artemis_core::SUBSCRIPTION_NEEDS_STREAM,
+                artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
             );
         }
     }

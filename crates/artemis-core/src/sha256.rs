@@ -185,12 +185,12 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 /// Compute the 64-character lowercase hexadecimal SHA-256 digest of `data`.
 #[inline]
 pub fn sha256_hex(data: &[u8]) -> String {
-    encode_sha256_hex(&sha256(data))
+    encode_hex(&sha256(data))
 }
 
 /// Format a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal
-/// string (the inverse of [`crate::parse_sha256_hex`]).
-pub fn encode_sha256_hex(digest: &[u8; 32]) -> String {
+/// string (the inverse of [`decode_hex`]).
+pub fn encode_hex(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut buf = [0u8; 64];
     for (i, &b) in digest.iter().enumerate() {
@@ -218,10 +218,10 @@ const HEX_DECODE_LUT: [u8; 256] = {
     lut
 };
 
-/// Fast table-driven 64-character ASCII hexadecimal SHA-256 decoder (no
-/// per-nibble branches).
+/// Decode a 64-character ASCII hexadecimal SHA-256 digest (case-insensitive)
+/// into 32 bytes (the inverse of [`encode_hex`]).
 #[inline]
-pub(crate) fn parse_sha256_hex_fast(hex: &str) -> Option<[u8; 32]> {
+pub fn decode_hex(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex.as_bytes();
     let (pairs, rem) = bytes.as_chunks::<2>();
     if !rem.is_empty() || pairs.len() != 32 {
@@ -416,7 +416,6 @@ fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::parse_sha256_hex;
 
     #[test]
     fn fips_180_4_and_rfc_6234_test_vectors() {
@@ -450,7 +449,7 @@ mod tests {
             hasher.update(&chunk);
         }
         assert_eq!(
-            encode_sha256_hex(&hasher.finalize()),
+            encode_hex(&hasher.finalize()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
@@ -489,8 +488,8 @@ mod tests {
                 }
                 assert_eq!(h.finalize(), oneshot, "len={len} step={step}");
             }
-            let hex = encode_sha256_hex(&oneshot);
-            assert_eq!(parse_sha256_hex(&hex), Some(oneshot));
+            let hex = encode_hex(&oneshot);
+            assert_eq!(decode_hex(&hex), Some(oneshot));
         }
     }
 
@@ -506,12 +505,12 @@ mod tests {
     #[test]
     fn fast_hex_decoder_matches_reference() {
         let digest = sha256(b"artemis persisted query");
-        let lower = encode_sha256_hex(&digest);
+        let lower = encode_hex(&digest);
         let upper = lower.to_ascii_uppercase();
-        assert_eq!(parse_sha256_hex_fast(&lower), Some(digest));
-        assert_eq!(parse_sha256_hex_fast(&upper), Some(digest));
-        assert_eq!(parse_sha256_hex_fast(&lower[..63]), None);
-        assert_eq!(parse_sha256_hex_fast(&format!("{lower}0")), None);
+        assert_eq!(decode_hex(&lower), Some(digest));
+        assert_eq!(decode_hex(&upper), Some(digest));
+        assert_eq!(decode_hex(&lower[..63]), None);
+        assert_eq!(decode_hex(&format!("{lower}0")), None);
 
         // Every byte position & every non-hex ASCII byte rejected.
         for bad_byte in 0u8..=127 {
@@ -521,11 +520,11 @@ mod tests {
             let mut candidate = lower.as_bytes().to_vec();
             candidate[0] = bad_byte;
             let s = std::str::from_utf8(&candidate).unwrap();
-            assert_eq!(parse_sha256_hex_fast(s), None, "byte {bad_byte}");
+            assert_eq!(decode_hex(s), None, "byte {bad_byte}");
             let mut candidate_end = lower.as_bytes().to_vec();
             candidate_end[63] = bad_byte;
             let s_end = std::str::from_utf8(&candidate_end).unwrap();
-            assert_eq!(parse_sha256_hex_fast(s_end), None, "end byte {bad_byte}");
+            assert_eq!(decode_hex(s_end), None, "end byte {bad_byte}");
         }
     }
 }

@@ -52,7 +52,7 @@
 //! let schema = SchemaBuilder::new()
 //!     .add_sdl("type Query { ok: Boolean } type Subscription { count(to: Int!): Int! }")
 //!     .sync_subscription("Subscription", "count", |ctx| {
-//!         let to = ctx.arg("to").and_then(Value::as_i64).unwrap_or(0);
+//!         let to = ctx.arg_value("to").and_then(Value::as_i64).unwrap_or(0);
 //!         Ok(subscription::event_stream(subscription::iter((1..=to).map(|i| Ok(Value::Int(i))))))
 //!     })
 //!     .build()
@@ -120,8 +120,8 @@ pub type EventStream =
     Pin<Box<dyn Stream<Item = Result<ResolvedValue, FieldError>> + Send + 'static>>;
 
 /// Adapter converting a stream of `Result<V, FieldError>` (`V: Into<ResolvedValue>`)
-/// into an [`EventStream`].
-struct MapResolvedStream<S>(Pin<Box<S>>);
+/// into a stream of `Result<ResolvedValue, FieldError>`.
+pub(crate) struct MapResolvedStream<S>(pub(crate) Pin<Box<S>>);
 
 impl<S, V> Stream for MapResolvedStream<S>
 where
@@ -315,7 +315,7 @@ pub struct EventContext {
 /// is what the subscribe resolver saw). Some context must not: a
 /// dataloader's cache, for example, would serve stale entities for the
 /// whole life of a long subscription and keep every loaded value alive. An
-/// `EventScope` attached to the request ([`ExecutionRequest::with_event_scope`])
+/// `EventScope` attached to the request ([`ExecutionRequest::event_scope`])
 /// is called before every event's execution to create that execution's
 /// data and dispatcher (the graphql-java / DGS rule: dataloaders are per
 /// event). It is not used by single-response execution.
@@ -342,8 +342,9 @@ pub trait EventScope: Send + Sync {
 
 /// A stream of GraphQL responses for one request: what a streaming transport
 /// (WebSocket, SSE, multipart) drives, and the one type every multi-response
-/// operation produces — a subscription's per-event responses today, and the
-/// payloads of `@defer` / `@stream` later.
+/// operation produces — both a subscription's per-event responses
+/// ([`subscribe`]) and the incremental payloads of `@defer` / `@stream`
+/// ([`crate::execute_incremental`]).
 ///
 /// Drive it with [`ResponseStream::next`] or as a [`Stream`]. Cancel it by
 /// dropping it or calling [`ResponseStream::close`], which drops the
@@ -474,9 +475,10 @@ impl Stream for ResponseStream<'_> {
     }
 }
 
-/// What [`subscribe`] returns: a response stream, or a request error (the
-/// subscription never started; the response has no `data`).
-pub type SubscribeResult<'s> = Result<ResponseStream<'s>, ExecutionResponse>;
+/// What [`subscribe`] and [`crate::execute_incremental`] return: a response
+/// stream, or a request error (the stream never started; the response has no
+/// `data`).
+pub type StreamResult<'s> = Result<ResponseStream<'s>, ExecutionResponse>;
 
 // ---------------------------------------------------------------------------
 // The subscription lifecycle (one explicit state machine)
@@ -939,7 +941,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
     ) -> ExecutionResponse {
         let ResolvedValue {
             value: event_value,
-            local_context: event_tree,
+            local_updates: event_tree,
         } = event;
         let routed_local = self.route_event_local(event_tree);
         let root_value = self.wrap_event_root_value(event_value);
@@ -1037,7 +1039,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             .expect("execute_event_with_hooks requires SubInstrumentation");
         let ResolvedValue {
             value: event_value,
-            local_context: event_tree,
+            local_updates: event_tree,
         } = event;
         let routed_local = self.route_event_local(event_tree);
         let root_value = self.wrap_event_root_value(event_value);
@@ -1410,7 +1412,7 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
 /// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
 /// is `'static` and can be moved to another task).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -1474,7 +1476,7 @@ async fn subscribe_inner<'s, S>(
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
     cancel_slot: &mut Option<CancelGuard>,
-) -> SubscribeResult<'s>
+) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -1660,7 +1662,7 @@ async fn subscribe_instrumented<'s, S>(
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
     cancel_slot: &mut Option<CancelGuard>,
-) -> SubscribeResult<'s>
+) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -2108,7 +2110,9 @@ fn resolve_subscription_root_meta<'d>(
     let field_name = field_node.name.as_str();
     let location = source.map(|s| SourceLocation::from_span(s, field_node.span));
     let has_field_resolver = |registry: &crate::ResolverRegistry| {
-        registry.get_field(&root_type.name, field_name).is_some()
+        registry
+            .field_resolver(&root_type.name, field_name)
+            .is_some()
     };
     let root_event_mode = if request.resolvers.as_deref().is_some_and(has_field_resolver)
         || has_field_resolver(schema.resolvers())
@@ -2222,7 +2226,7 @@ async fn create_source_event_stream<'d>(
 
     let registered = |registry: &crate::ResolverRegistry| {
         registry
-            .get_subscription(&root_type.name, field_name)
+            .subscription_resolver(&root_type.name, field_name)
             .cloned()
     };
     let resolver = request
@@ -2237,7 +2241,9 @@ async fn create_source_event_stream<'d>(
         )))]));
     };
     let has_field_resolver = |registry: &crate::ResolverRegistry| {
-        registry.get_field(&root_type.name, field_name).is_some()
+        registry
+            .field_resolver(&root_type.name, field_name)
+            .is_some()
     };
     let root_event_mode = if request.resolvers.as_deref().is_some_and(has_field_resolver)
         || has_field_resolver(schema.resolvers())

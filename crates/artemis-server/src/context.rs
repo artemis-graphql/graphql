@@ -687,8 +687,8 @@ impl<'a> CtxInner<'a> {
     #[inline]
     fn arg(&self, name: &str) -> Option<&'a Value> {
         match self {
-            Self::Borrowed(c) => c.arg(name),
-            Self::Owned(c) => c.arg(name),
+            Self::Borrowed(c) => c.arg_value(name),
+            Self::Owned(c) => c.arg_value(name),
         }
     }
 
@@ -719,8 +719,8 @@ impl<'a> CtxInner<'a> {
     #[inline]
     fn add_error_at(&self, relative_path: &[PathSegment], error: artemis_core::FieldError) {
         match self {
-            Self::Borrowed(c) => c.add_error_at(relative_path, error),
-            Self::Owned(c) => c.add_error_at(relative_path, error),
+            Self::Borrowed(c) => c.report_error_at(relative_path, error),
+            Self::Owned(c) => c.report_error_at(relative_path, error),
         }
     }
 }

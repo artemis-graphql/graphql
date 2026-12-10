@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use artemis_core::subscription::{self, __private::SubscriptionPlanProbe, scoped_event_stream};
 use artemis_core::{
-    ExecuteContext, ExecuteControl, ExecutionRequest, FieldInstrumentationContext,
-    FieldWrapContext, FieldWrapper, Instrumentation, InstrumentationPhases, LocalContext,
-    LocalContextTree, LocalContextUpdate, NextExecute, NextField, OrderedMap, ResolveFuture,
-    ResolvedValue, SchemaBuilder, Value, subscribe,
+    ExecuteAction, ExecuteContext, ExecutionRequest, FieldInstrumentationContext, FieldWrapContext,
+    FieldWrapper, Instrumentation, InstrumentationPhases, LocalContext, LocalContextTree,
+    LocalContextUpdate, NextExecute, NextField, OrderedMap, ResolveFuture, ResolvedValue,
+    SchemaBuilder, Value, subscribe,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +52,10 @@ impl FieldWrapper for RootFieldObserver {
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
         if ctx.resolve.parent_type.name == "Subscription" {
-            let t = ctx.resolve.local::<Tenant>().map_or("-", |t| t.0.as_str());
+            let t = ctx
+                .resolve
+                .local_opt::<Tenant>()
+                .map_or("-", |t| t.0.as_str());
             self.log.lock().unwrap().push(format!(
                 "wrap:{}.{}:{t}",
                 ctx.resolve.parent_type.name, ctx.resolve.field_def.name
@@ -79,8 +82,8 @@ impl Instrumentation for RootFieldObserver {
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
-        ExecuteControl::Continue(ctx, next)
+    ) -> ExecuteAction<'a> {
+        ExecuteAction::Continue(ctx, next)
     }
 
     fn on_field_start(&self, ctx: &FieldInstrumentationContext<'_>) -> Option<Box<dyn Any + Send>> {
@@ -208,7 +211,7 @@ fn root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list() {
                 // Event 1: ScopedOnly (Extend)
                 Ok(ResolvedValue::new(two_items()).with_local(Tenant("ev1".into()))),
                 // Event 2: ScopedList (Extend + per-item local on item 0)
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::extend(Tenant("ev2".into())),
@@ -216,7 +219,7 @@ fn root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list() {
                     })),
                 )),
                 // Event 3: ScopedList (Clear + per-item local on item 0)
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::clear(),
@@ -224,7 +227,7 @@ fn root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list() {
                     })),
                 )),
                 // Event 4: non-canonical Scoped with all-None items
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::extend(Tenant("ev4".into())),
@@ -235,8 +238,8 @@ fn root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list() {
             Ok(scoped_event_stream(subscription::iter(events)))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{tag}")))
         })
         .build()
@@ -257,8 +260,8 @@ fn root_field_hooks_and_wrapper_see_event_node_local_for_scoped_list() {
             let mut sub = subscribe(
                 &schema,
                 ExecutionRequest::new("subscription { items { detail } }")
-                    .with_local(Tenant("req".into()))
-                    .with_instrumentation(inst),
+                    .local(Tenant("req".into()))
+                    .instrumentation(inst),
             )
             .await
             .expect("subscribe");
@@ -345,7 +348,7 @@ fn root_field_wrapper_outer_scope_is_consistent_between_scoped_only_and_scoped_l
                 // Event 1: ScopedOnly with Tenant("ev")
                 Ok(ResolvedValue::new(two_items()).with_local(Tenant("ev".into()))),
                 // Event 2: ScopedList with Tenant("ev") + item0 ItemTag("i0")
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::extend(Tenant("ev".into())),
@@ -356,8 +359,8 @@ fn root_field_wrapper_outer_scope_is_consistent_between_scoped_only_and_scoped_l
             Ok(scoped_event_stream(subscription::iter(events)))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{tag}")))
         })
         .build()
@@ -367,8 +370,8 @@ fn root_field_wrapper_outer_scope_is_consistent_between_scoped_only_and_scoped_l
         let mut sub = subscribe(
             &schema,
             ExecutionRequest::new("subscription { items { detail } }")
-                .with_local(Tenant("req".into()))
-                .with_instrumentation(Arc::new(OuterScopeRootWrapper)),
+                .local(Tenant("req".into()))
+                .instrumentation(Arc::new(OuterScopeRootWrapper)),
         )
         .await
         .expect("subscribe");
@@ -416,14 +419,14 @@ fn custom_root_resolver_does_not_leak_event_item_locals_to_sibling_default_field
                 LocalContextUpdate::extend(ItemTag("leaked".into())),
             ))]));
             Ok(scoped_event_stream(subscription::iter([Ok(
-                ResolvedValue::with_tree(payload, Some(Box::new(tree))),
+                ResolvedValue::with_local_updates(payload, Some(Box::new(tree))),
             )])))
         })
         .sync_resolver("Subscription", "mapped", |_| {
             Ok(Value::List(vec![empty_obj()]))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(tag))
         })
         .build()
@@ -459,7 +462,7 @@ fn custom_root_resolver_does_not_leak_event_item_locals_to_sibling_default_field
             &schema,
             ExecutionRequest::new("subscription { mapped { detail } other { detail } }")
                 .validate(false)
-                .with_instrumentation(inst),
+                .instrumentation(inst),
         )
         .await
         .expect("subscribe");
@@ -499,11 +502,14 @@ fn direct_root_field_does_not_leak_item_locals_to_wrapped_sibling_default_field(
                 LocalContextUpdate::extend(ItemTag("only-for-items".into())),
             ))]));
             Ok(scoped_event_stream(subscription::iter([Ok(
-                ResolvedValue::with_tree(Value::List(vec![empty_obj()]), Some(Box::new(tree))),
+                ResolvedValue::with_local_updates(
+                    Value::List(vec![empty_obj()]),
+                    Some(Box::new(tree)),
+                ),
             )])))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(tag))
         })
         .build()
@@ -514,7 +520,7 @@ fn direct_root_field_does_not_leak_item_locals_to_wrapped_sibling_default_field(
             &schema,
             ExecutionRequest::new("subscription { items { detail } other { detail } }")
                 .validate(false)
-                .with_instrumentation(Arc::new(FallbackOtherWrapper)),
+                .instrumentation(Arc::new(FallbackOtherWrapper)),
         )
         .await
         .expect("subscribe");
@@ -562,11 +568,11 @@ fn compiled_and_dynamic_runners_are_equivalent_across_event_tree_shapes() {
             let events = vec![
                 Ok(ResolvedValue::new(mk(1, 2))),
                 Ok(ResolvedValue::new(mk(3, 4)).with_local(Tenant("ev".into()))),
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     mk(5, 6),
                     Some(Box::new(LocalContextTree::List(Box::new([item0(), None])))),
                 )),
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     mk(7, 8),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::clear(),
@@ -586,7 +592,7 @@ fn compiled_and_dynamic_runners_are_equivalent_across_event_tree_shapes() {
             SubscriptionPlanProbe::observe()
         });
         let mut req =
-            ExecutionRequest::new("subscription { items { id } }").with_local(Tenant("req".into()));
+            ExecutionRequest::new("subscription { items { id } }").local(Tenant("req".into()));
         req.data.insert_arc(Arc::clone(&probe));
         let out: Vec<String> = block_on(async {
             let mut sub = subscribe(&schema, req).await.expect("subscribe");
@@ -626,7 +632,7 @@ fn multi_event_routing_has_no_cross_event_leakage_across_all_shapes() {
             let two_items = || Value::List(vec![empty_obj(), empty_obj()]);
             let events = vec![
                 // Event 1: ScopedList with Replace + per-item local
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::replace(
@@ -643,7 +649,7 @@ fn multi_event_routing_has_no_cross_event_leakage_across_all_shapes() {
                 // Event 2: plain None (must see pristine subscription Tenant("req") only!)
                 Ok(ResolvedValue::new(two_items())),
                 // Event 3: ListOnly
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::List(Box::new([
                         None,
@@ -658,9 +664,9 @@ fn multi_event_routing_has_no_cross_event_leakage_across_all_shapes() {
             Ok(scoped_event_stream(subscription::iter(events)))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
-            let ex = ctx.local::<Extra>().map_or("-", |e| e.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let ex = ctx.local_opt::<Extra>().map_or("-", |e| e.0.as_str());
             Ok(Value::from(format!("{t}|{tag}|{ex}")))
         })
         .build()
@@ -669,8 +675,7 @@ fn multi_event_routing_has_no_cross_event_leakage_across_all_shapes() {
     let out: Vec<String> = block_on(async {
         let mut sub = subscribe(
             &schema,
-            ExecutionRequest::new("subscription { items { detail } }")
-                .with_local(Tenant("req".into())),
+            ExecutionRequest::new("subscription { items { detail } }").local(Tenant("req".into())),
         )
         .await
         .expect("subscribe");
@@ -731,17 +736,20 @@ fn aliased_root_and_same_name_depth2_field_route_correctly() {
                 ])),
             };
             Ok(scoped_event_stream(subscription::iter([Ok(
-                ResolvedValue::with_tree(Value::List(vec![item0, item1]), Some(Box::new(tree))),
+                ResolvedValue::with_local_updates(
+                    Value::List(vec![item0, item1]),
+                    Some(Box::new(tree)),
+                ),
             )])))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{tag}")))
         })
         .sync_resolver("SubItem", "tag", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{tag}")))
         })
         .build()
@@ -756,7 +764,7 @@ fn aliased_root_and_same_name_depth2_field_route_correctly() {
             ExecutionRequest::new(
                 "subscription { myItems: items(limit: 2) { detail items { tag } } }",
             )
-            .with_local(Tenant("req".into())),
+            .local(Tenant("req".into())),
         )
         .await
         .expect("subscribe");
@@ -774,7 +782,7 @@ fn aliased_root_and_same_name_depth2_field_route_correctly() {
             &schema,
             ExecutionRequest::new("subscription { items { detail items { tag } } __typename }")
                 .validate(false)
-                .with_local(Tenant("req".into())),
+                .local(Tenant("req".into())),
         )
         .await
         .expect("subscribe");
@@ -848,7 +856,7 @@ fn root_field_wrapper_apply_on_top_and_clear_match_across_shapes() {
             )));
             let events = vec![
                 Ok(ResolvedValue::new(two_items()).with_local(Tenant("ev".into()))),
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     two_items(),
                     Some(Box::new(LocalContextTree::Scoped {
                         update: LocalContextUpdate::extend(Tenant("ev".into())),
@@ -859,8 +867,8 @@ fn root_field_wrapper_apply_on_top_and_clear_match_across_shapes() {
             Ok(scoped_event_stream(subscription::iter(events)))
         })
         .sync_resolver("Item", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{tag}")))
         })
         .build()
@@ -871,8 +879,8 @@ fn root_field_wrapper_apply_on_top_and_clear_match_across_shapes() {
         let mut sub = subscribe(
             &schema,
             ExecutionRequest::new("subscription { items { detail } }")
-                .with_local(Tenant("req".into()))
-                .with_instrumentation(Arc::new(ApplyOnTopOrClearWrapper { clear: false })),
+                .local(Tenant("req".into()))
+                .instrumentation(Arc::new(ApplyOnTopOrClearWrapper { clear: false })),
         )
         .await
         .expect("subscribe");
@@ -896,8 +904,8 @@ fn root_field_wrapper_apply_on_top_and_clear_match_across_shapes() {
         let mut sub = subscribe(
             &schema,
             ExecutionRequest::new("subscription { items { detail } }")
-                .with_local(Tenant("req".into()))
-                .with_instrumentation(Arc::new(ApplyOnTopOrClearWrapper { clear: true })),
+                .local(Tenant("req".into()))
+                .instrumentation(Arc::new(ApplyOnTopOrClearWrapper { clear: true })),
         )
         .await
         .expect("subscribe");
@@ -949,7 +957,7 @@ fn nested_list_and_abstract_list_subscriptions_route_scoped_list_locals() {
                 items: Some(Box::new([Some(inner)])),
             };
             Ok(scoped_event_stream(subscription::iter([Ok(
-                ResolvedValue::with_tree(val, Some(Box::new(tree))),
+                ResolvedValue::with_local_updates(val, Some(Box::new(tree))),
             )])))
         })
         .sync_subscription("Subscription", "nodes", |_| {
@@ -967,12 +975,12 @@ fn nested_list_and_abstract_list_subscriptions_route_scoped_list_locals() {
                 ])),
             };
             Ok(scoped_event_stream(subscription::iter([Ok(
-                ResolvedValue::with_tree(val, Some(Box::new(tree))),
+                ResolvedValue::with_local_updates(val, Some(Box::new(tree))),
             )])))
         })
         .sync_resolver("Alpha", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{tag}")))
         })
         .build()
@@ -981,8 +989,7 @@ fn nested_list_and_abstract_list_subscriptions_route_scoped_list_locals() {
     let mat_resp = block_on(async {
         let mut sub = subscribe(
             &schema,
-            ExecutionRequest::new("subscription { matrix { detail } }")
-                .with_local(Tenant("req".into())),
+            ExecutionRequest::new("subscription { matrix { detail } }").local(Tenant("req".into())),
         )
         .await
         .expect("subscribe");
@@ -997,8 +1004,7 @@ fn nested_list_and_abstract_list_subscriptions_route_scoped_list_locals() {
     let abs_resp = block_on(async {
         let mut sub = subscribe(
             &schema,
-            ExecutionRequest::new("subscription { nodes { detail } }")
-                .with_local(Tenant("req".into())),
+            ExecutionRequest::new("subscription { nodes { detail } }").local(Tenant("req".into())),
         )
         .await
         .expect("subscribe");

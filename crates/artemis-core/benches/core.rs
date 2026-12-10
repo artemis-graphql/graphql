@@ -102,7 +102,7 @@ fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
             Ok(Value::List((*items_arc).clone()))
         })
         .sync_resolver("Query", "tree", |ctx| {
-            let depth = ctx.arg("depth").and_then(Value::as_i64).unwrap_or(5);
+            let depth = ctx.arg_value("depth").and_then(Value::as_i64).unwrap_or(5);
             let mut node = Value::object([
                 ("id", Value::Int(0)),
                 ("label", Value::from("leaf")),
@@ -339,7 +339,7 @@ fn bench_execution(c: &mut Criterion) {
             let inst: Arc<dyn Instrumentation> = Arc::new(FieldTimingInstrumentation::new(false));
             let req = ExecutionRequest::new("")
                 .validate(false)
-                .with_instrumentation(inst);
+                .instrumentation(inst);
             rt.block_on(async { black_box(execute_document(&sync_schema, &list_doc, &req).await) })
         });
     });
@@ -386,8 +386,8 @@ fn bench_execution(c: &mut Criterion) {
             let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
             let req = ExecutionRequest::new("")
                 .validate(false)
-                .with_data_arc(Arc::clone(&reg))
-                .with_dispatcher(Arc::new(RegistryDispatcher(reg)));
+                .data_arc(Arc::clone(&reg))
+                .dispatcher(Arc::new(RegistryDispatcher(reg)));
             rt.block_on(async { black_box(execute_document(&dl_schema, &dl_doc, &req).await) })
         });
     });
@@ -422,25 +422,24 @@ fn bench_execution(c: &mut Criterion) {
         fragment NodeLeaf on Node { id label }\n";
     let warm_small = rt.block_on(execute(
         &sync_schema,
-        ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&cache)),
+        ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&cache)),
     ));
     assert!(warm_small.is_ok(), "{:?}", warm_small.errors);
     let warm_deep = rt.block_on(execute(
         &sync_schema,
-        ExecutionRequest::new(deep_frag_src.as_str()).with_instrumentation(Arc::clone(&cache)),
+        ExecutionRequest::new(deep_frag_src.as_str()).instrumentation(Arc::clone(&cache)),
     ));
     assert!(warm_deep.is_ok(), "{:?}", warm_deep.errors);
     group.bench_function("cache_hit_fragments_3", |b| {
         b.iter(|| {
-            let req =
-                ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&cache));
+            let req = ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&cache));
             rt.block_on(async { black_box(execute(&sync_schema, req).await) })
         });
     });
     group.bench_function("cache_hit_deep_fragments_20", |b| {
         b.iter(|| {
-            let req = ExecutionRequest::new(deep_frag_src.as_str())
-                .with_instrumentation(Arc::clone(&cache));
+            let req =
+                ExecutionRequest::new(deep_frag_src.as_str()).instrumentation(Arc::clone(&cache));
             rt.block_on(async { black_box(execute(&sync_schema, req).await) })
         });
     });

@@ -16,10 +16,10 @@ use crate::coerce::{
     serialize_leaf_value_owned,
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
-use crate::error::{ErrorSink, GraphQLError, PathSegment, SourceLocation};
+use crate::error::{ErrorSink, GraphQLError, PathSegment, SourceLocation, codes};
 use crate::incremental::{IncrementalParts, ListStreamResolver};
 use crate::instrumentation::{
-    DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteContext, ExecuteControl,
+    DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext,
     ExecuteHooksRange, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
     Instrumentation, InstrumentationPhases, NextExecute, OwnedInstrumentations, PhaseMasks,
     RequestHooks, RequestStates, needs_cached_validate, next_slot_with_phase, run_field_layer_root,
@@ -154,7 +154,7 @@ pub struct ExecutionRequest {
     /// Once the operation is selected, and before anything else looks at it
     /// (validation and its hooks, the depth guard, any resolver), an
     /// operation of a type outside this set is refused with a request error
-    /// coded [`OPERATION_NOT_ALLOWED_CODE`]. Every entry point checks it:
+    /// coded [`codes::OPERATION_NOT_ALLOWED`]. Every entry point checks it:
     /// [`execute`], [`execute_document`], [`crate::subscribe`] and
     /// [`crate::execute_incremental`], whatever document a hook resolved or
     /// a cache supplied, with validation on or off. Instrumentation hooks
@@ -237,11 +237,6 @@ impl Default for OperationTypes {
     }
 }
 
-/// The `extensions.code` of the request error returned for an operation
-/// whose type the request does not allow
-/// ([`ExecutionRequest::allowed_operations`]). Nothing was executed.
-pub const OPERATION_NOT_ALLOWED_CODE: &str = "OPERATION_NOT_ALLOWED";
-
 /// The request error for an operation of type `ty` refused by
 /// [`ExecutionRequest::allowed_operations`].
 fn operation_not_allowed(ty: ast::OperationType) -> ExecutionResponse {
@@ -251,7 +246,8 @@ fn operation_not_allowed(ty: ast::OperationType) -> ExecutionResponse {
         ast::OperationType::Subscription => "This request may not run a subscription operation.",
     };
     ExecutionResponse::from_errors(vec![
-        GraphQLError::new(message).with_extension("code", Value::from(OPERATION_NOT_ALLOWED_CODE)),
+        GraphQLError::new(message)
+            .with_extension("code", Value::from(codes::OPERATION_NOT_ALLOWED)),
     ])
 }
 
@@ -296,7 +292,7 @@ fn refuse_operation(
 /// `shared_instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>`).
 ///
 /// Because `ExecutionRequest::instrumentations` is public, a caller can attach
-/// shared server hooks via [`ExecutionRequest::with_shared_instrumentations`]
+/// shared server hooks via [`ExecutionRequest::shared_instrumentations`]
 /// and then push per-request hooks directly onto `req.instrumentations`,
 /// entering [`Split`](Self::Split). Modeling all four states explicitly and
 /// routing every storage operation through [`storage_transition`] ensures
@@ -330,11 +326,11 @@ impl InstrumentationStoragePhase {
 /// instrumentation storage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InstrumentationStorageEvent {
-    /// [`ExecutionRequest::with_instrumentation`].
+    /// [`ExecutionRequest::instrumentation`].
     WithOwned,
-    /// [`ExecutionRequest::with_shared_instrumentations`] with a non-empty slice.
+    /// [`ExecutionRequest::shared_instrumentations`] with a non-empty slice.
     WithSharedNonEmpty,
-    /// [`ExecutionRequest::with_shared_instrumentations`] with an empty slice.
+    /// [`ExecutionRequest::shared_instrumentations`] with an empty slice.
     WithSharedEmpty,
     /// Normalize an owned request before computing [`PhaseMasks`]
     /// (`execute`, `subscribe`, `execute_incremental`, `split_for_request_start`).
@@ -523,13 +519,13 @@ impl ExecutionRequest {
     }
 
     /// Insert a request-scoped context value.
-    pub fn with_data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+    pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.data.insert(value);
         self
     }
 
     /// Insert an `Arc`-wrapped request-scoped context value.
-    pub fn with_data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+    pub fn data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.data.insert_arc(value);
         self
     }
@@ -541,25 +537,25 @@ impl ExecutionRequest {
     }
 
     /// Layer a typed value onto the initial subtree-scoped [`LocalContext`].
-    pub fn with_local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
+    pub fn local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.local_context.insert(value);
         self
     }
 
     /// Layer an `Arc`-wrapped value onto the initial subtree-scoped [`LocalContext`].
-    pub fn with_local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+    pub fn local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.local_context.insert_arc(value);
         self
     }
 
     /// Supply a per-request [`ResolverRegistry`] override.
-    pub fn with_resolvers(mut self, resolvers: Arc<ResolverRegistry>) -> Self {
+    pub fn resolvers(mut self, resolvers: Arc<ResolverRegistry>) -> Self {
         self.resolvers = Some(resolvers);
         self
     }
 
     /// Attach a [`BatchDispatcher`] hook for executor-driven batching.
-    pub fn with_dispatcher(mut self, dispatcher: Arc<dyn BatchDispatcher>) -> Self {
+    pub fn dispatcher(mut self, dispatcher: Arc<dyn BatchDispatcher>) -> Self {
         self.dispatcher = Some(dispatcher);
         self
     }
@@ -585,7 +581,7 @@ impl ExecutionRequest {
     }
 
     /// Attach an [`Instrumentation`] hook.
-    pub fn with_instrumentation(mut self, inst: Arc<dyn Instrumentation>) -> Self {
+    pub fn instrumentation(mut self, inst: Arc<dyn Instrumentation>) -> Self {
         let (expected_phase, action) =
             storage_transition(self.storage_phase(), InstrumentationStorageEvent::WithOwned);
         match action {
@@ -605,7 +601,7 @@ impl ExecutionRequest {
 
     /// Attach a shared slice of [`Instrumentation`] hooks without per-request
     /// `Vec` allocation (useful for servers sharing one list across requests).
-    pub fn with_shared_instrumentations(
+    pub fn shared_instrumentations(
         mut self,
         instrumentations: Arc<[Arc<dyn Instrumentation>]>,
     ) -> Self {
@@ -793,7 +789,7 @@ impl ExecutionRequest {
 
     /// Attach a per-event [`EventScope`] for subscriptions (see
     /// [`ExecutionRequest::event_scope`]).
-    pub fn with_event_scope(mut self, scope: Arc<dyn EventScope>) -> Self {
+    pub fn event_scope(mut self, scope: Arc<dyn EventScope>) -> Self {
         self.event_scope = Some(scope);
         self
     }
@@ -860,7 +856,7 @@ impl ExecutionRequest {
     /// Attach a custom [`Timer`] (owned, `Arc<T>`, or `Arc<dyn Timer>`) to
     /// drive async timeout expiration (e.g. tokio's timer wheel). Without one,
     /// the built-in lazy `std` timer is used.
-    pub fn with_timer(mut self, timer: impl Timer + 'static) -> Self {
+    pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
         self.timer = Some(timer.into_shared());
         self
     }
@@ -1869,7 +1865,7 @@ pub(crate) struct TypeResolvers<'a> {
     schema: Option<TypeFieldResolvers<'a>>,
 }
 
-/// Resolved field / async-list stream pair selected by
+/// Resolved field / list-stream pair selected by
 /// [`TypeResolvers::resolve_for_stream`].
 #[derive(Clone, Copy)]
 pub(crate) struct StreamFieldResolvers<'a> {
@@ -1899,7 +1895,7 @@ impl<'a> TypeResolvers<'a> {
     }
 
     /// Resolve both the field resolver and (when `stream_active` is `true`) the
-    /// async-list stream resolver for `field_name` through the single
+    /// list-stream resolver for `field_name` through the single
     /// [`resolve_stream_lookup`] precedence table (`spec/ResolverRegistry.tla`).
     #[inline]
     pub(crate) fn resolve_for_stream(
@@ -2162,12 +2158,12 @@ impl<'a> ExecCtx<'a> {
         value: &'v Value,
     ) -> Option<Cow<'v, str>> {
         if let Some(req_reg) = self.request_resolvers
-            && let Some(tr) = req_reg.get_type_resolver(abstract_type)
+            && let Some(tr) = req_reg.type_resolver(abstract_type)
             && let Some(name) = tr.resolve_type(value, abstract_type, self.data)
         {
             return Some(Cow::Owned(name));
         }
-        if let Some(tr) = self.schema.resolvers().get_type_resolver(abstract_type)
+        if let Some(tr) = self.schema.resolvers().type_resolver(abstract_type)
             && let Some(name) = tr.resolve_type(value, abstract_type, self.data)
         {
             return Some(Cow::Owned(name));
@@ -2345,7 +2341,9 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
     };
     drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(
+            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
+        )]);
     }
     let root_type = schema
         .root_type(prepared.operation.operation_type)
@@ -2668,7 +2666,9 @@ async fn execute_document_inner(
     };
     drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(
+            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
+        )]);
     }
     let root_type = schema
         .root_type(prepared.operation.operation_type)
@@ -2809,7 +2809,9 @@ async fn execute_document_parts(
         // by `Subscribe`, with a stream of responses. A single-response
         // entry point cannot return one, so it is a request error rather
         // than one execution of the selection set against the root value.
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(
+            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
+        )]);
     }
     let env = OperationEnv {
         data,
@@ -2841,7 +2843,7 @@ async fn execute_document_parts(
 
 /// The request error [`execute`] and [`execute_document`] return for a
 /// subscription operation.
-pub const SUBSCRIPTION_NEEDS_STREAM: &str = "The operation is a subscription, which returns a \
+pub const SUBSCRIPTION_NEEDS_STREAM_MESSAGE: &str = "The operation is a subscription, which returns a \
      stream of results: execute it with a subscription entry point (`subscribe`), not as a \
      single request.";
 
@@ -3305,15 +3307,15 @@ pub(crate) async fn execute_operation_with_phases<'a>(
                         base_ref,
                     );
                     match env.instrumentations[i].wrap_execute(inner_ctx, next) {
-                        ExecuteControl::Continue(returned_ctx, returned_next) => {
+                        ExecuteAction::Continue(returned_ctx, returned_next) => {
                             inner_ctx = returned_ctx;
                             base_ref = returned_next.into_base();
                         }
-                        ExecuteControl::Respond(mut resp) => {
+                        ExecuteAction::Respond(mut resp) => {
                             guard.finish(&mut resp);
                             return resp;
                         }
-                        ExecuteControl::Future(fut) => {
+                        ExecuteAction::Future(fut) => {
                             fut_out = Some(fut);
                             break;
                         }
@@ -3538,7 +3540,7 @@ fn should_include_directives_slow(
                 }
                 continue;
             }
-            if let Some(skip_def) = schema.get_directive("skip")
+            if let Some(skip_def) = schema.directive("skip")
                 && let Ok(args) = coerce_argument_values(
                     schema,
                     &skip_def.arguments,
@@ -3557,7 +3559,7 @@ fn should_include_directives_slow(
                 }
                 continue;
             }
-            if let Some(inc_def) = schema.get_directive("include")
+            if let Some(inc_def) = schema.directive("include")
                 && let Ok(args) = coerce_argument_values(
                     schema,
                     &inc_def.arguments,
@@ -3730,7 +3732,7 @@ fn build_collected_field<'a>(
         type_resolvers.get(field_name)
     };
     let named_return_type = field_def.and_then(|fd| match fd.ty.nullable_type() {
-        TypeRef::Named(tname) => ctx.schema.get_type(tname),
+        TypeRef::Named(tname) => ctx.schema.type_def(tname),
         _ => None,
     });
     let leaf_kind = LeafKind::from_type_def(named_return_type);
@@ -3820,7 +3822,7 @@ fn unwrap_object_return_type<'a>(
 ) -> Option<&'a ObjectType> {
     loop {
         match ty.nullable_type() {
-            TypeRef::Named(name) => return schema.get_type(name).and_then(TypeDef::as_object),
+            TypeRef::Named(name) => return schema.type_def(name).and_then(TypeDef::as_object),
             TypeRef::List(inner) => ty = inner,
             TypeRef::NonNull(_) => unreachable!(),
         }
@@ -5842,7 +5844,7 @@ fn complete_detached_field_step<'a>(
         }
         Ok(ResolvedValue {
             value: raw_value,
-            local_context: local_tree,
+            local_updates: local_tree,
         }) => {
             if let Some(type_def @ (TypeDef::Scalar(_) | TypeDef::Enum(_))) = meta.named_return_type
             {
@@ -6022,7 +6024,7 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
                     field_path,
                     local,
                     InstStates::None,
-                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
                 ) {
                     StepResult::Ready(o) => {
                         if matches!(o, FieldOutcome::NullBubble) {
@@ -6366,7 +6368,7 @@ fn execute_compiled_fields_hybrid_typed_raw<'a>(
                     field_path,
                     local,
                     InstStates::None,
-                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
                 ) {
                     StepResult::Ready(o) => {
                         if matches!(o, FieldOutcome::NullBubble) {
@@ -6907,7 +6909,7 @@ fn execute_field_step<'a>(
                     path,
                     local,
                     inst_states,
-                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
                 ) {
                     StepResult::Ready(o) => FieldStep::Ready(o),
                     StepResult::Pending(f) => FieldStep::PendingFuture(f),
@@ -7096,7 +7098,7 @@ fn resolve_hybrid_owned_or_borrowed_async<'a>(
             field_path,
             local,
             InstStates::None,
-            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
         ) {
             StepResult::Ready(o) => {
                 if matches!(o, FieldOutcome::NullBubble) {
@@ -7173,7 +7175,7 @@ fn execute_field_step_owned_or_borrowed_async<'a>(
             path,
             local,
             inst_states,
-            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_context)),
+            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
         ) {
             StepResult::Ready(o) => FieldStep::Ready(o),
             StepResult::Pending(f) => FieldStep::PendingFuture(f),
@@ -7245,7 +7247,7 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
             });
         ResolveFuture::Ready(
             crate::resolver::default_field_resolver(wctx.resolve.parent, self.field_name)
-                .map(|v| ResolvedValue::with_tree(v, local_tree)),
+                .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
         )
     }
 }
@@ -8213,7 +8215,7 @@ fn complete_wrapped_field_result<'a>(
         }
         Ok(ResolvedValue {
             value: raw_value,
-            local_context: local_tree,
+            local_updates: local_tree,
         }) => {
             if !matches!(leaf_kind, LeafKind::NotLeaf) {
                 if is_valid_leaf_fast(leaf_kind, &raw_value) {
@@ -8564,7 +8566,7 @@ async fn finish_resolved_saved_async<'a>(
         }
         Ok(ResolvedValue {
             value: raw_value,
-            local_context: local_tree,
+            local_updates: local_tree,
         }) => {
             if !matches!(inst_states, InstStates::None) {
                 let path_vec = saved_path.to_vec();
@@ -8813,7 +8815,7 @@ fn complete_non_null_value_step<'a>(
         TypeRef::Named(type_name) => {
             let type_def = match pre_resolved_named {
                 Some(td) => td,
-                None => match ctx.schema.get_type(type_name) {
+                None => match ctx.schema.type_def(type_name) {
                     Some(td) => td,
                     None => return StepResult::Ready(Ok(Value::Null)),
                 },
@@ -8896,7 +8898,7 @@ fn complete_non_null_value_step<'a>(
 
                         let Some(concrete_obj) = ctx
                             .schema
-                            .get_type(&concrete_name)
+                            .type_def(&concrete_name)
                             .and_then(TypeDef::as_object)
                         else {
                             return StepResult::Ready(Ok(Value::Null));
@@ -8966,7 +8968,7 @@ fn complete_list_step<'a>(
     let item_non_null = inner.is_non_null();
     let item_nullable_type = inner.nullable_type();
     if let TypeRef::Named(item_type_name) = item_nullable_type
-        && let Some(item_type_def) = ctx.schema.get_type(item_type_name)
+        && let Some(item_type_def) = ctx.schema.type_def(item_type_name)
     {
         if let TypeDef::Object(item_obj) = item_type_def {
             let owned_collected;
@@ -9464,7 +9466,7 @@ fn complete_list_step<'a>(
 
     // General list completion (scalars, enums, nested lists, interfaces, unions).
     let pre_resolved_item = match item_nullable_type {
-        TypeRef::Named(tname) => ctx.schema.get_type(tname),
+        TypeRef::Named(tname) => ctx.schema.type_def(tname),
         _ => None,
     };
     let mut out = Vec::with_capacity(len);
@@ -9629,7 +9631,7 @@ fn resolve_abstract_list_member<'a>(
 
     let Some(concrete_obj) = ctx
         .schema
-        .get_type(&concrete_name)
+        .type_def(&concrete_name)
         .and_then(TypeDef::as_object)
     else {
         return AbstractMemberResolution::Null;
@@ -10143,7 +10145,7 @@ fn execute_root_type_introspection<'a>(
         };
 
     let target_def = if let Some(name) = fast_name {
-        ctx.schema.get_type(name)
+        ctx.schema.type_def(name)
     } else {
         let args = match coerce_argument_values(
             ctx.schema,
@@ -10166,7 +10168,7 @@ fn execute_root_type_introspection<'a>(
         };
         args.get("name")
             .and_then(Value::as_str)
-            .and_then(|n| ctx.schema.get_type(n))
+            .and_then(|n| ctx.schema.type_def(n))
     };
 
     let Some(td) = target_def else {
@@ -10219,7 +10221,7 @@ struct CompiledIntroField<'a> {
 
 /// Flat arena of pre-compiled introspection selection sets for one `__schema` or
 /// `__type` execution. Eliminates per-object field-cache lookups, `Rc` refcount
-/// traffic, `schema.get_type("__Type")` lookups, `CompactStr::as_str()` UTF-8
+/// traffic, `schema.type_def("__Type")` lookups, `CompactStr::as_str()` UTF-8
 /// checks, string-matched field dispatch, and temporary target list `Vec`s.
 struct IntrospectionPlan<'a> {
     objs: IntroSchemaObjs<'a>,
@@ -10469,7 +10471,7 @@ fn execute_introspection_plan_node<'a>(
             }
             (IntrospectionTarget::Schema, IntroFieldOp::SchemaQueryType) => {
                 if let (Some(td), Some(child_set)) = (
-                    ctx.schema.get_type(ctx.schema.query_type_name()),
+                    ctx.schema.type_def(ctx.schema.query_type_name()),
                     cf.child_plan,
                 ) {
                     finish_intro_child(
@@ -10490,7 +10492,7 @@ fn execute_introspection_plan_node<'a>(
                 if let (Some(td), Some(child_set)) = (
                     ctx.schema
                         .mutation_type_name()
-                        .and_then(|n| ctx.schema.get_type(n)),
+                        .and_then(|n| ctx.schema.type_def(n)),
                     cf.child_plan,
                 ) {
                     finish_intro_child(
@@ -10511,7 +10513,7 @@ fn execute_introspection_plan_node<'a>(
                 if let (Some(td), Some(child_set)) = (
                     ctx.schema
                         .subscription_type_name()
-                        .and_then(|n| ctx.schema.get_type(n)),
+                        .and_then(|n| ctx.schema.type_def(n)),
                     cf.child_plan,
                 ) {
                     finish_intro_child(
@@ -10649,7 +10651,7 @@ fn execute_introspection_plan_node<'a>(
                         o.interfaces.len(),
                         o.interfaces
                             .iter()
-                            .filter_map(|n| ctx.schema.get_type(n))
+                            .filter_map(|n| ctx.schema.type_def(n))
                             .map(IntrospectionTarget::NamedType),
                     ),
                     (TypeDef::Interface(i), Some(child_set)) => exec_intro_list(
@@ -10661,7 +10663,7 @@ fn execute_introspection_plan_node<'a>(
                         i.interfaces.len(),
                         i.interfaces
                             .iter()
-                            .filter_map(|n| ctx.schema.get_type(n))
+                            .filter_map(|n| ctx.schema.type_def(n))
                             .map(IntrospectionTarget::NamedType),
                     ),
                     _ => Ok(Value::Null),
@@ -10680,7 +10682,7 @@ fn execute_introspection_plan_node<'a>(
                         field_path,
                         pts.len(),
                         pts.iter()
-                            .filter_map(|n| ctx.schema.get_type(n))
+                            .filter_map(|n| ctx.schema.type_def(n))
                             .map(IntrospectionTarget::NamedType),
                     )
                 } else {
@@ -11010,7 +11012,7 @@ impl<'a> CompiledItemPlan<'a> {
         let item_non_null = item_type.is_non_null();
         let nullable = item_type.nullable_type();
         if let TypeRef::Named(type_name) = nullable
-            && let Some(type_def) = ctx.schema.get_type(type_name)
+            && let Some(type_def) = ctx.schema.type_def(type_name)
         {
             return Self(match type_def {
                 TypeDef::Object(object_type) => {
@@ -12218,7 +12220,7 @@ mod tests {
             let tags = match phase {
                 P::Empty => vec![],
                 P::SharedOnly => {
-                    req = req.with_shared_instrumentations(Arc::from([
+                    req = req.shared_instrumentations(Arc::from([
                         s.clone() as Arc<dyn Instrumentation>
                     ]));
                     vec!["S"]
@@ -12228,7 +12230,7 @@ mod tests {
                     vec!["O"]
                 }
                 P::Split => {
-                    req = req.with_shared_instrumentations(Arc::from([
+                    req = req.shared_instrumentations(Arc::from([
                         s.clone() as Arc<dyn Instrumentation>
                     ]));
                     req.instrumentations.push(o.clone());
@@ -12249,7 +12251,7 @@ mod tests {
             let (mut req, mut expected_tags) = make_phase(phase);
             match event {
                 E::WithOwned => {
-                    req = req.with_instrumentation(x.clone());
+                    req = req.instrumentation(x.clone());
                     expected_tags.push("X");
                     assert_eq!(req.storage_phase(), expected_next);
                     assert_eq!(
@@ -12258,7 +12260,7 @@ mod tests {
                     );
                 }
                 E::WithSharedNonEmpty => {
-                    req = req.with_shared_instrumentations(Arc::from([
+                    req = req.shared_instrumentations(Arc::from([
                         x.clone() as Arc<dyn Instrumentation>
                     ]));
                     expected_tags.push("X");
@@ -12269,7 +12271,7 @@ mod tests {
                     );
                 }
                 E::WithSharedEmpty => {
-                    req = req.with_shared_instrumentations(Arc::from([]));
+                    req = req.shared_instrumentations(Arc::from([]));
                     assert_eq!(req.storage_phase(), expected_next);
                     assert_eq!(
                         hook_tags(req.resolve_instrumentations().as_slice(), &known),
@@ -12316,11 +12318,10 @@ mod tests {
         // Case 1: SharedOnly storage
         let h1 = TaggedHook::req("S1", false);
         let h2 = TaggedHook::req("S2", true);
-        let mut req_shared =
-            ExecutionRequest::new("{ a }").with_shared_instrumentations(Arc::from([
-                h1.clone() as Arc<dyn Instrumentation>,
-                h2.clone() as Arc<dyn Instrumentation>,
-            ]));
+        let mut req_shared = ExecutionRequest::new("{ a }").shared_instrumentations(Arc::from([
+            h1.clone() as Arc<dyn Instrumentation>,
+            h2.clone() as Arc<dyn Instrumentation>,
+        ]));
         let masks = PhaseMasks::from_slice(req_shared.normalize_instrumentations());
         let mut states = RequestStates::EMPTY;
         let res = catch_unwind(AssertUnwindSafe(|| {
@@ -12338,7 +12339,7 @@ mod tests {
         let s1 = TaggedHook::req("S", false);
         let o1 = TaggedHook::req("O", true);
         let mut req_split = ExecutionRequest::new("{ a }")
-            .with_shared_instrumentations(Arc::from([s1.clone() as Arc<dyn Instrumentation>]));
+            .shared_instrumentations(Arc::from([s1.clone() as Arc<dyn Instrumentation>]));
         req_split.instrumentations.push(o1.clone());
         let masks2 = PhaseMasks::from_slice(req_split.normalize_instrumentations());
         let mut states2 = RequestStates::EMPTY;

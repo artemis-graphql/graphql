@@ -126,8 +126,8 @@ fn validate_field_set_directive(
         }
     };
     let target = if usage == FieldSetUsage::Provides {
-        let ret = field.ty.named_type();
-        if !schema.get_type(ret).is_some_and(TypeDef::is_composite_type) {
+        let ret = field.ty.type_name();
+        if !schema.type_def(ret).is_some_and(TypeDef::is_composite_type) {
             // Preserve exact diagnostic order: parse errors on `fields:`
             // are reported before `ProvidesOnNonObjectField`.
             if let Err(msg) = FieldSet::parse(src) {
@@ -196,7 +196,7 @@ fn field_set_argument(dir: &AppliedDirective) -> Result<&str, String> {
 
 #[inline]
 fn is_known_directive(schema: &Schema, name: &str) -> bool {
-    schema.get_directive(name).is_some() || BUILTIN_DIRECTIVES.contains(&name)
+    schema.directive(name).is_some() || BUILTIN_DIRECTIVES.contains(&name)
 }
 
 #[cold]
@@ -229,7 +229,7 @@ fn check_unknown_directives(
     metadata: &SubgraphMetadata,
     out: &mut Vec<Diagnostic>,
 ) {
-    for dir in schema.schema_directives() {
+    for dir in schema.applied_directives() {
         if !is_known_directive(schema, &dir.name) {
             push_unknown_directive(metadata, out, dir, format_args!("the schema"));
         }
@@ -320,7 +320,7 @@ fn check_compose_directives(
         return;
     };
     for dir in schema
-        .schema_directives()
+        .applied_directives()
         .iter()
         .filter(|d| d.name == compose)
     {
@@ -337,7 +337,7 @@ fn check_compose_directives(
             )));
             continue;
         };
-        if schema.get_directive(bare).is_none() || BUILTIN_DIRECTIVES.contains(&bare) {
+        if schema.directive(bare).is_none() || BUILTIN_DIRECTIVES.contains(&bare) {
             out.push(err(format!(
                 "Could not find matching directive definition for argument to @{compose} \"{name}\""
             )));

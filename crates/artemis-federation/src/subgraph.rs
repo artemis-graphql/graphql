@@ -138,7 +138,7 @@ impl SubgraphBuilder {
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> Self {
-        self.map_schema_builder(|b| b.field_resolver(type_name, field_name, resolver))
+        self.map_schema_builder(|b| b.resolver_impl(type_name, field_name, resolver))
     }
 
     /// Register a synchronous field resolver closure.
@@ -174,7 +174,7 @@ impl SubgraphBuilder {
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
     ) -> Self {
-        self.map_schema_builder(|b| b.type_resolver(abstract_type, resolver))
+        self.map_schema_builder(|b| b.type_resolver_impl(abstract_type, resolver))
     }
 
     /// Register a custom scalar coercer.
@@ -292,7 +292,7 @@ impl SubgraphBuilder {
         let service_sdl = Arc::clone(&sdl);
         let mut builder = self
             .schema_builder
-            .add_ast_owned(transformed.document)
+            .add_ast(transformed.document)
             .scalar_coercer("_Any", AnyCoercer)
             .sync_resolver(query.clone(), "_service", move |_| {
                 Ok(Value::object([(
@@ -301,7 +301,7 @@ impl SubgraphBuilder {
                 )]))
             });
         if metadata.has_entities() {
-            builder = builder.field_resolver(
+            builder = builder.resolver_impl(
                 query,
                 "_entities",
                 EntitiesResolver {

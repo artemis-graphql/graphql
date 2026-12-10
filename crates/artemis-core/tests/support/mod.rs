@@ -14,7 +14,7 @@ use std::ops::Deref;
 
 use artemis_core::subscription::__private::SubscriptionPlanProbe;
 use artemis_core::{
-    EventStream, ExecutionRequest, FieldError, Schema, Stream, SubscribeResult, Value,
+    EventStream, ExecutionRequest, FieldError, Schema, Stream, StreamResult, Value,
 };
 
 /// [`artemis_core::subscribe`], with every event forced through the general
@@ -23,7 +23,7 @@ use artemis_core::{
 /// way, so their pinned responses check both the compiled plan and the
 /// executor).
 #[allow(clippy::result_large_err)] // mirrors `artemis_core::subscribe`
-pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {

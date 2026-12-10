@@ -5,12 +5,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use artemis_core::{
-    BoxFuture, EventStream, ExecuteContext, ExecuteControl, ExecutionResponse, FieldDef,
-    FieldError, FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation,
-    InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    ObjectType, ParseContext, ParseResult, PathSegment, RequestAction, RequestContext,
-    RequestEndContext, ResolveFuture, ResolvedValue, SubscribeContext, TypeRef, ValidateContext,
-    ValidateResult, Value,
+    BoxFuture, EventStream, ExecuteAction, ExecuteContext, ExecutionResponse, FieldDef, FieldError,
+    FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation, InstrumentationPhases,
+    NextExecute, NextField, NextParse, NextSubscribe, NextValidate, ObjectType, ParseContext,
+    ParseResult, PathSegment, RequestAction, RequestContext, RequestEndContext, ResolveFuture,
+    ResolvedValue, SubscribeContext, TypeRef, ValidateContext, ValidateResult, Value,
 };
 use artemis_parser as ast;
 use opentelemetry::global::{self, BoxedTracer};
@@ -739,16 +738,16 @@ where
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
+    ) -> ExecuteAction<'a> {
         let state = match ctx.state::<RequestTrace>() {
             Some(RequestTrace::Traced(state)) => state,
             Some(RequestTrace::PassThrough(parent_cx)) => {
                 let parent_cx = parent_cx.clone();
-                return ExecuteControl::future(async move {
+                return ExecuteAction::future(async move {
                     next.run(ctx).with_context(parent_cx).await
                 });
             }
-            None => return ExecuteControl::Continue(ctx, next),
+            None => return ExecuteAction::Continue(ctx, next),
         };
         let op_name_val = self.operation_name(
             state,
@@ -781,7 +780,7 @@ where
         let exec_cx = state.request_cx.with_span(span);
         let guard = SpanGuard::open(exec_cx.clone());
 
-        ExecuteControl::future(async move {
+        ExecuteAction::future(async move {
             let resp = next.run(ctx).with_context(exec_cx).await;
             finish_with_errors(guard, semconv::ERROR_TYPE_EXECUTE, &resp.errors);
             resp

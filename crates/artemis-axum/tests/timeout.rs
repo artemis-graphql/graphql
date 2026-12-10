@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse};
-use artemis_server::{REQUEST_TIMEOUT_CODE, Server};
+use artemis_server::{Server, codes};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -60,7 +60,7 @@ impl Drop for StallingBody {
 #[cfg(any(feature = "sse", feature = "ws"))]
 #[tokio::test(start_paused = true)]
 async fn http_execution_timeout_returns_504_and_uses_tokio_timer_under_paused_time() {
-    use artemis_server::REQUEST_TIMEOUT_MESSAGE;
+    use artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE;
     let dropped = Arc::new(AtomicBool::new(false));
     let d = Arc::clone(&dropped);
 
@@ -82,10 +82,11 @@ async fn http_execution_timeout_returns_504_and_uses_tokio_timer_under_paused_ti
     let r = send(svc, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(r.content_type(), GQL);
+    let code = codes::REQUEST_TIMEOUT;
     assert_eq!(
         r.body,
         format!(
-            r#"{{"errors":[{{"message":"{REQUEST_TIMEOUT_MESSAGE}","extensions":{{"code":"{REQUEST_TIMEOUT_CODE}"}}}}]}}"#
+            r#"{{"errors":[{{"message":"{REQUEST_TIMEOUT_MESSAGE}","extensions":{{"code":"{code}"}}}}]}}"#
         )
     );
     assert!(dropped.load(Ordering::SeqCst));
@@ -120,7 +121,7 @@ async fn http_context_async_timeout_returns_504_and_drops_hook() {
     let r = send(svc, post(r#"{"query":"{ ok }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(r.content_type(), GQL);
-    assert!(r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
     assert!(hook_dropped.load(Ordering::SeqCst));
     assert!(!resolver_ran.load(Ordering::SeqCst));
 }
@@ -150,7 +151,7 @@ async fn http_slow_body_read_returns_408_and_drops_body() {
     let r = send(svc, req).await;
     assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT);
     assert_eq!(r.content_type(), GQL);
-    assert!(r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
     assert!(body_dropped.load(Ordering::SeqCst));
 }
 
@@ -174,7 +175,7 @@ async fn http_shared_deadline_spans_context_and_execution() {
     // 50ms context + 55ms resolver = 105ms > 80ms shared deadline -> 504.
     let r = send(svc, post(r#"{"query":"{ work }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
-    assert!(r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
 }
 
 #[tokio::test]
@@ -234,7 +235,7 @@ async fn graphql_request_extractor_returns_504_on_timeout() {
     let r = send(app, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
     assert_eq!(r.content_type(), GQL);
-    assert!(r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
 }
 
 #[tokio::test]
@@ -267,7 +268,7 @@ async fn multipart_incremental_timeout_mid_stream_aborts_and_closes_cleanly() {
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.content_type().starts_with("multipart/mixed"));
     assert!(r.body.contains(r#""fast":"now""#));
-    assert!(r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
     assert!(r.body.contains(r#""hasNext":false"#));
     assert!(r.body.ends_with("\r\n-----\r\n"));
     assert!(dropped.load(Ordering::SeqCst));
@@ -310,7 +311,7 @@ async fn sse_query_times_out_while_live_subscription_survives() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
     assert!(r.body.contains("event: complete\ndata:\n\n"));
 
     // 2. Live subscription over SSE survives idle wait > 2x timeout.
@@ -330,7 +331,7 @@ async fn sse_query_times_out_while_live_subscription_survives() {
     producer.await.unwrap();
     assert_eq!(r.status, StatusCode::OK);
     assert!(r.body.contains(r#"{"data":{"ticks":42}}"#));
-    assert!(!r.body.contains(REQUEST_TIMEOUT_CODE));
+    assert!(!r.body.contains(codes::REQUEST_TIMEOUT));
 }
 
 #[cfg(feature = "ws")]
@@ -433,7 +434,7 @@ async fn ws_query_times_out_and_drops_resolver() {
         panic!("expected text message");
     };
     assert!(text.contains(r#""type":"error""#), "{text}");
-    assert!(text.contains(REQUEST_TIMEOUT_CODE), "{text}");
+    assert!(text.contains(codes::REQUEST_TIMEOUT), "{text}");
     assert!(dropped.load(Ordering::SeqCst));
 
     drop(client_tx);

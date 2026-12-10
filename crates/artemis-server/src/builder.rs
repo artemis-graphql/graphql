@@ -1047,7 +1047,7 @@ impl ServerBuilder {
         self.type_resolvers.push((
             name,
             Box::new(move |registry: &mut ResolverRegistry| {
-                registry.register_type_resolver(registered, resolver);
+                registry.register_type_resolver_impl(registered, resolver);
             }),
         ));
         self
@@ -1676,7 +1676,7 @@ impl ServerBuilder {
     /// are admitted only after SHA-256 verification, full validation, and the
     /// built-in `max_depth` guard succeed, and are stored in a bounded
     /// [`DocumentCache`] (dedicated by default, or shared via
-    /// [`ApqConfig::with_shared_cache`]).
+    /// [`ApqConfig::shared_cache`]).
     ///
     /// Cannot be combined with strict allow-list mode
     /// ([`TrustedOperationsConfig::allow_list`]): doing so is reported by
@@ -2133,16 +2133,16 @@ impl ServerBuilder {
             };
             match reg.make {
                 Make::Field(make) => {
-                    registry.register_field(type_name, reg.field, make(&shared));
+                    registry.register_resolver_impl(type_name, reg.field, make(&shared));
                 }
                 Make::FieldReady(r) => {
-                    registry.register_field(type_name, reg.field, r);
+                    registry.register_resolver_impl(type_name, reg.field, r);
                 }
                 Make::ListStream(make) => {
-                    registry.register_list_stream(type_name, reg.field, make(&shared));
+                    registry.register_list_stream_impl(type_name, reg.field, make(&shared));
                 }
                 Make::ListStreamReady(r) => {
-                    registry.register_list_stream(type_name, reg.field, r);
+                    registry.register_list_stream_impl(type_name, reg.field, r);
                 }
             }
         }
@@ -2161,7 +2161,7 @@ impl ServerBuilder {
                 SubscriberMake::Factory(make) => make(&shared),
                 SubscriberMake::Ready(r) => r,
             };
-            registry.register_subscription(type_name, reg.field, resolver);
+            registry.register_subscription_impl(type_name, reg.field, resolver);
         }
         for ((_, install), kept) in self.type_resolvers.into_iter().zip(keep_type_resolvers) {
             if kept {
@@ -2210,7 +2210,7 @@ impl ServerBuilder {
             } else {
                 let mut sb = SchemaBuilder::new();
                 for doc in docs {
-                    sb = sb.add_ast_owned(doc);
+                    sb = sb.add_ast(doc);
                 }
                 for ((_, install), kept) in self.scalars.into_iter().zip(keep_scalars) {
                     if kept {
@@ -2533,7 +2533,7 @@ fn apply_wirings(
                 let current = resolver.take().unwrap_or_else(|| {
                     schema
                         .resolvers()
-                        .get_field(type_name, &field.name)
+                        .field_resolver(type_name, &field.name)
                         .cloned()
                         .unwrap_or_else(|| {
                             if subscription.as_deref() == Some(type_name.as_str()) {
@@ -2569,12 +2569,12 @@ fn apply_wirings(
         }
     }
     let registry = schema.resolvers_mut();
-    // `register_field` atomically replaces any `FieldEntry::ListStream` entry
+    // `register_resolver_impl` atomically replaces any `FieldEntry::ListStream` entry
     // with the directive-wrapped `FieldEntry::Field` (which wraps the prior
     // `CollectListStream` fallback), so `@stream` runs the directive rather
     // than bypassing it.
     for (t, f, r) in updates {
-        registry.register_field(t, f, r);
+        registry.register_resolver_impl(t, f, r);
     }
 }
 

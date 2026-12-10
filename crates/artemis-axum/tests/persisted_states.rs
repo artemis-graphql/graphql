@@ -13,8 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse};
 use artemis_core::json;
 use artemis_server::{
-    ApqConfig, OperationManifest, PERSISTED_QUERY_NOT_SUPPORTED_CODE, Server,
-    TrustedOperationsConfig, Value, sha256_hex,
+    ApqConfig, OperationManifest, Server, TrustedOperationsConfig, Value, codes, sha256_hex,
 };
 use axum::Router;
 use axum::body::Body;
@@ -119,7 +118,7 @@ async fn an_empty_query_is_a_request_error_not_an_apq_signal() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body.to_json_string());
         assert_ne!(
             code(&body).as_deref(),
-            Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            Some(codes::PERSISTED_QUERY_NOT_SUPPORTED),
             "{}",
             body.to_json_string()
         );
@@ -133,7 +132,7 @@ async fn an_empty_query_is_a_request_error_not_an_apq_signal() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         code(&body).as_deref(),
-        Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE)
+        Some(codes::PERSISTED_QUERY_NOT_SUPPORTED)
     );
 }
 
@@ -151,7 +150,7 @@ async fn an_empty_query_is_a_request_error_through_the_extractor() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body.to_json_string());
     assert_ne!(
         code(&body).as_deref(),
-        Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE)
+        Some(codes::PERSISTED_QUERY_NOT_SUPPORTED)
     );
 }
 
@@ -165,8 +164,8 @@ async fn the_extractor_refuses_a_persisted_mutation_over_get() {
     }
     let bumps = Arc::new(AtomicUsize::new(0));
     let manifest = OperationManifest::new()
-        .with_operation("bump-op", BUMP)
-        .with_operation("hello-op", "{ hello }");
+        .operation("bump-op", BUMP)
+        .operation("hello-op", "{ hello }");
     let server = builder(&bumps)
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
         .build()
@@ -412,7 +411,7 @@ mod ws {
         .await;
         assert!(frame.contains(r#""type":"error""#), "{frame}");
         assert!(
-            !frame.contains(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            !frame.contains(codes::PERSISTED_QUERY_NOT_SUPPORTED),
             "{frame}"
         );
     }
@@ -431,7 +430,7 @@ mod ws {
         )
         .await;
         assert!(
-            frame.contains(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            frame.contains(codes::PERSISTED_QUERY_NOT_SUPPORTED),
             "{frame}"
         );
     }

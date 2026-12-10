@@ -77,7 +77,7 @@ pub(crate) fn check_directives_and_vars<'a>(
             }
         }
 
-        let Some(def) = schema.get_directive(name) else {
+        let Some(def) = schema.directive(name) else {
             errors.push((format!("Unknown directive \"@{name}\"."), dir.span));
             for arg in &dir.arguments {
                 if matches!(
@@ -343,7 +343,7 @@ pub(crate) fn check_value_of_correct_type(
             if matches!(value.kind, ast::ValueKind::Null) {
                 return;
             }
-            let Some(type_def) = schema.get_type(name) else {
+            let Some(type_def) = schema.type_def(name) else {
                 return;
             };
             match type_def {

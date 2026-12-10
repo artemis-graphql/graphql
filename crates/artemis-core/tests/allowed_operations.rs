@@ -5,15 +5,15 @@
 //! Each test runs a restricted request (no mutations, what `artemis-axum`
 //! asks for over GET) down one route and checks that the mutation's
 //! resolver never ran and the response is the refusal
-//! (`OPERATION_NOT_ALLOWED_CODE`, no `data`).
+//! (`codes::OPERATION_NOT_ALLOWED`, no `data`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_core::{
     ApqConfig, DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation,
-    InstrumentationPhases, NextParse, OPERATION_NOT_ALLOWED_CODE, OperationTypes, ParseContext,
-    ParseResult, PersistedOperations, RequestAction, RequestContext, Schema, SchemaBuilder, Value,
+    InstrumentationPhases, NextParse, OperationTypes, ParseContext, ParseResult,
+    PersistedOperations, RequestAction, RequestContext, Schema, SchemaBuilder, Value, codes,
     execute, execute_document, execute_incremental, sha256_hex, subscribe, subscription,
 };
 
@@ -64,7 +64,7 @@ fn assert_refused(response: &ExecutionResponse) {
             .extensions
             .get("code")
             .and_then(Value::as_str),
-        Some(OPERATION_NOT_ALLOWED_CODE),
+        Some(codes::OPERATION_NOT_ALLOWED),
         "{}",
         response.to_json_string()
     );
@@ -158,7 +158,7 @@ fn the_selected_operation_is_the_one_checked() {
             .extensions
             .get("code")
             .and_then(Value::as_str),
-        Some(OPERATION_NOT_ALLOWED_CODE)
+        Some(codes::OPERATION_NOT_ALLOWED)
     );
     let unknown = block_on(execute(&schema, restricted(doc).operation_name("X")));
     assert!(unknown.data.is_none());
@@ -183,7 +183,7 @@ fn a_document_cache_hit_is_refused() {
     let bumps = Arc::new(AtomicUsize::new(0));
     let schema = schema(&bumps);
     let cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
-    let with_cache = |r: ExecutionRequest| r.with_instrumentation(Arc::clone(&cache));
+    let with_cache = |r: ExecutionRequest| r.instrumentation(Arc::clone(&cache));
     assert_ran(&block_on(execute(
         &schema,
         with_cache(ExecutionRequest::new(BUMP)),
@@ -220,7 +220,7 @@ fn a_document_a_request_hook_substitutes_is_refused() {
         ExecutionRequest::new("")
             .document_id("bump-op")
             .allowed_operations(allowed)
-            .with_instrumentation(Arc::new(Resolver))
+            .instrumentation(Arc::new(Resolver))
     };
     assert_refused(&block_on(execute(&schema, request(NO_MUTATIONS))));
     assert_ran(&block_on(execute(&schema, request(OperationTypes::ALL))));
@@ -248,7 +248,7 @@ fn a_pre_validated_document_a_parse_hook_supplies_is_refused() {
     for validate in [true, false] {
         let request = restricted("{ hello }")
             .validate(validate)
-            .with_instrumentation(Arc::clone(&supplier));
+            .instrumentation(Arc::clone(&supplier));
         assert_refused(&block_on(execute(&schema, request)));
     }
     assert_eq!(bumps.load(Ordering::SeqCst), 0);
@@ -265,8 +265,8 @@ fn execute_document_refuses_a_mutation_on_every_branch() {
     let requests = [
         restricted(""),
         restricted("").validate(false),
-        restricted("").with_instrumentation(Arc::new(Resolver)),
-        restricted("").with_instrumentation(Arc::new(DocumentCache::new())),
+        restricted("").instrumentation(Arc::new(Resolver)),
+        restricted("").instrumentation(Arc::new(DocumentCache::new())),
     ];
     for request in &requests {
         assert_refused(&block_on(execute_document(&schema, &doc, request)));
@@ -292,7 +292,7 @@ fn subscribe_refuses_a_mutation_and_runs_a_subscription() {
     assert_refused(&response);
     let Err(response) = block_on(subscribe(
         &schema,
-        restricted(BUMP).with_instrumentation(Arc::new(Resolver)),
+        restricted(BUMP).instrumentation(Arc::new(Resolver)),
     )) else {
         panic!("a refused mutation is a request error");
     };
@@ -332,7 +332,7 @@ fn execute_incremental_refuses_a_mutation() {
     for request in [
         restricted(BUMP),
         restricted("mutation { ... @defer { bump } }"),
-        restricted(BUMP).with_instrumentation(Arc::new(Resolver)),
+        restricted(BUMP).instrumentation(Arc::new(Resolver)),
     ] {
         let Err(response) = block_on(execute_incremental(&schema, request)) else {
             panic!("a refused mutation is a request error");
@@ -361,7 +361,7 @@ fn a_refused_request_registers_nothing() {
                 ("sha256Hash", Value::from(hash.as_str())),
             ]),
         )
-        .with_instrumentation(Arc::clone(&persisted))
+        .instrumentation(Arc::clone(&persisted))
     };
     assert_refused(&block_on(execute(&schema, ext(restricted(BUMP)))));
     let lookup = block_on(execute(&schema, ext(ExecutionRequest::new(""))));
@@ -370,7 +370,7 @@ fn a_refused_request_registers_nothing() {
             .extensions
             .get("code")
             .and_then(Value::as_str),
-        Some(artemis_core::PERSISTED_QUERY_NOT_FOUND_CODE),
+        Some(artemis_core::codes::PERSISTED_QUERY_NOT_FOUND),
         "{}",
         lookup.to_json_string()
     );

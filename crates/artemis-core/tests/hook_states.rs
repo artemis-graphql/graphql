@@ -33,7 +33,10 @@ fn schema() -> Schema {
         )
         .incremental_delivery(true)
         .sync_resolver("Query", "hello", |ctx| {
-            let name = ctx.arg("name").and_then(Value::as_str).unwrap_or("world");
+            let name = ctx
+                .arg_value("name")
+                .and_then(Value::as_str)
+                .unwrap_or("world");
             Ok(Value::String(format!("Hello, {name}!")))
         })
         .async_resolver("Query", "forever", |_| async {
@@ -41,7 +44,7 @@ fn schema() -> Schema {
             Ok(Value::Null)
         })
         .sync_subscription("Subscription", "ticks", |ctx| {
-            let count = ctx.arg("count").and_then(Value::as_i64).unwrap_or(2);
+            let count = ctx.arg_value("count").and_then(Value::as_i64).unwrap_or(2);
             Ok(subscription::event_stream(subscription::iter(
                 (1..=count).map(|n| Ok(Value::Int(n))),
             )))
@@ -173,9 +176,9 @@ fn a_panicking_on_request_end_does_not_cancel_hooks_that_already_ended() {
         rt().block_on(execute(
             &schema,
             ExecutionRequest::new("{ hello }")
-                .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd))
-                .with_instrumentation(Hook::arc("B", &log, Fault::None)),
+                .instrumentation(Hook::arc("A", &log, Fault::None))
+                .instrumentation(Hook::arc("P", &log, Fault::RequestEnd))
+                .instrumentation(Hook::arc("B", &log, Fault::None)),
         ))
     }));
     assert!(res.is_err(), "the hook's panic propagates");
@@ -191,9 +194,9 @@ fn a_panicking_on_request_end_in_execute_document_closes_each_hook_once() {
     let log = Log::default();
     let doc = artemis_parser::parse("{ hello }").document;
     let request = ExecutionRequest::new("")
-        .with_instrumentation(Hook::arc("A", &log, Fault::None))
-        .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd))
-        .with_instrumentation(Hook::arc("B", &log, Fault::None));
+        .instrumentation(Hook::arc("A", &log, Fault::None))
+        .instrumentation(Hook::arc("P", &log, Fault::RequestEnd))
+        .instrumentation(Hook::arc("B", &log, Fault::None));
     let res = catch_unwind(AssertUnwindSafe(|| {
         rt().block_on(execute_document(&schema, &doc, &request))
     }));
@@ -218,8 +221,8 @@ fn a_panicking_on_execute_end_still_closes_outer_execute_hooks() {
         rt().block_on(execute(
             &schema,
             ExecutionRequest::new("{ hello }")
-                .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                .with_instrumentation(Hook::arc("P", &log, Fault::ExecuteEnd)),
+                .instrumentation(Hook::arc("A", &log, Fault::None))
+                .instrumentation(Hook::arc("P", &log, Fault::ExecuteEnd)),
         ))
     }));
     assert!(res.is_err());
@@ -239,9 +242,9 @@ fn a_panicking_on_request_end_after_a_respond_still_closes_outer_hooks() {
         rt().block_on(execute(
             &schema,
             ExecutionRequest::new("{ hello }")
-                .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd))
-                .with_instrumentation(Hook::arc("R", &log, Fault::Respond)),
+                .instrumentation(Hook::arc("A", &log, Fault::None))
+                .instrumentation(Hook::arc("P", &log, Fault::RequestEnd))
+                .instrumentation(Hook::arc("R", &log, Fault::Respond)),
         ))
     }));
     assert!(res.is_err());
@@ -263,8 +266,8 @@ fn a_panicking_on_request_end_at_subscription_end_still_closes_outer_hooks() {
             let mut stream = subscribe(
                 &schema,
                 ExecutionRequest::new("subscription { ticks(count: 1) }")
-                    .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                    .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
+                    .instrumentation(Hook::arc("A", &log, Fault::None))
+                    .instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
             )
             .await
             .expect("subscribed");
@@ -286,8 +289,8 @@ fn a_panicking_on_request_end_at_incremental_end_still_closes_outer_hooks() {
             let mut stream = execute_incremental(
                 &schema,
                 ExecutionRequest::new("{ hello ... @defer { other: hello(name: \"x\") } }")
-                    .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                    .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
+                    .instrumentation(Hook::arc("A", &log, Fault::None))
+                    .instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
             )
             .await
             .expect("incremental");
@@ -317,8 +320,8 @@ fn a_panicking_on_request_end_on_initial_complete_closes_outer_hooks_once() {
             let mut stream = execute_incremental(
                 &schema,
                 ExecutionRequest::new("{ child { ... @defer { name } } }")
-                    .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                    .with_instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
+                    .instrumentation(Hook::arc("A", &log, Fault::None))
+                    .instrumentation(Hook::arc("P", &log, Fault::RequestEnd)),
             )
             .await
             .expect("incremental");
@@ -338,8 +341,8 @@ fn a_panicking_on_request_cancelled_still_cancels_outer_hooks() {
     let schema = schema();
     let log = Log::default();
     let request = ExecutionRequest::new("{ forever }")
-        .with_instrumentation(Hook::arc("A", &log, Fault::None))
-        .with_instrumentation(Hook::arc("P", &log, Fault::RequestCancelled));
+        .instrumentation(Hook::arc("A", &log, Fault::None))
+        .instrumentation(Hook::arc("P", &log, Fault::RequestCancelled));
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut fut = Box::pin(execute(&schema, request));
         let mut cx = Context::from_waker(Waker::noop());
@@ -361,8 +364,8 @@ fn clean_finish_and_cancel_close_every_hook_once_in_reverse_order() {
     let resp = rt().block_on(execute(
         &schema,
         ExecutionRequest::new("{ hello }")
-            .with_instrumentation(Hook::arc("A", &log, Fault::None))
-            .with_instrumentation(Hook::arc("B", &log, Fault::None)),
+            .instrumentation(Hook::arc("A", &log, Fault::None))
+            .instrumentation(Hook::arc("B", &log, Fault::None)),
     ));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert_eq!(
@@ -384,8 +387,8 @@ fn clean_finish_and_cancel_close_every_hook_once_in_reverse_order() {
         let mut fut = pin!(execute(
             &schema,
             ExecutionRequest::new("{ forever }")
-                .with_instrumentation(Hook::arc("A", &log, Fault::None))
-                .with_instrumentation(Hook::arc("B", &log, Fault::None)),
+                .instrumentation(Hook::arc("A", &log, Fault::None))
+                .instrumentation(Hook::arc("B", &log, Fault::None)),
         ));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
@@ -437,7 +440,7 @@ fn request_edits_before_skip_apply_on_execute() {
     let schema = schema();
     let resp = rt().block_on(execute(
         &schema,
-        ExecutionRequest::new(RENAMED).with_instrumentation(Arc::new(RenameThenSkip)),
+        ExecutionRequest::new(RENAMED).instrumentation(Arc::new(RenameThenSkip)),
     ));
     assert_eq!(hello_of(&resp), Value::from("Hello, edited!"));
 }
@@ -449,7 +452,7 @@ fn request_edits_before_skip_apply_on_execute() {
 fn request_edits_before_skip_apply_on_execute_document() {
     let schema = schema();
     let doc = artemis_parser::parse(RENAMED).document;
-    let request = ExecutionRequest::new("").with_instrumentation(Arc::new(RenameThenSkip));
+    let request = ExecutionRequest::new("").instrumentation(Arc::new(RenameThenSkip));
     let resp = rt().block_on(execute_document(&schema, &doc, &request));
     assert_eq!(hello_of(&resp), Value::from("Hello, edited!"));
 }
@@ -467,8 +470,8 @@ fn request_edits_before_skip_apply_on_execute_document_with_a_validate_hook() {
     let schema = schema();
     let doc = artemis_parser::parse(RENAMED).document;
     let request = ExecutionRequest::new("")
-        .with_instrumentation(Arc::new(RenameThenSkip))
-        .with_instrumentation(Arc::new(NoopValidate));
+        .instrumentation(Arc::new(RenameThenSkip))
+        .instrumentation(Arc::new(NoopValidate));
     let resp = rt().block_on(execute_document(&schema, &doc, &request));
     assert_eq!(hello_of(&resp), Value::from("Hello, edited!"));
 }

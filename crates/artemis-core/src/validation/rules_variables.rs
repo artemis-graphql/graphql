@@ -73,7 +73,7 @@ pub(crate) fn check_operation_var_defs(
         // 5.5.1.2 KnownTypeNames + 5.8.2 VariablesAreInputTypes (single schema lookup)
         let named_node = ast_named_type_node(&vd.ty);
         let named_str = named_node.as_str();
-        let is_valid_input = match schema.get_type(named_str) {
+        let is_valid_input = match schema.type_def(named_str) {
             None => {
                 errors.push((format!("Unknown type \"{named_str}\"."), named_node.span));
                 false
@@ -239,7 +239,7 @@ pub(crate) fn collect_value_var_usages<'a>(
         }
         ast::ValueKind::Object(fields) => {
             let input_obj = expected_ty.and_then(|ty| match ty.nullable_type() {
-                TypeRef::Named(name) => schema.get_type(name).and_then(TypeDef::as_input_object),
+                TypeRef::Named(name) => schema.type_def(name).and_then(TypeDef::as_input_object),
                 _ => None,
             });
             let is_one_of = input_obj.is_some_and(|io| io.is_one_of);

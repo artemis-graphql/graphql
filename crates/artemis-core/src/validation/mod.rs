@@ -232,7 +232,7 @@ impl<'a> ValidationContext<'a> {
                             .with_span(source, frag.name.span),
                         );
                     } else {
-                        let type_def = schema.get_type(frag.type_condition.as_str());
+                        let type_def = schema.type_def(frag.type_condition.as_str());
                         let composite_type = type_def.filter(|t| t.is_composite_type());
                         fragments.push_unique(
                             fname,
@@ -306,7 +306,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
             {
                 (Some(idx), entry.type_def, entry.composite_type)
             } else {
-                let td = ctx.schema.get_type(tc_str);
+                let td = ctx.schema.type_def(tc_str);
                 (None, td, td.filter(|t| t.is_composite_type()))
             };
 
@@ -494,8 +494,8 @@ fn walk_selection_set_fused<'a>(
                 let fdef = if let Some(parent_def) = field_parent {
                     let fdef = schema.get_type_field_def(parent_def, fname);
                     if let Some(fd) = fdef {
-                        let named = fd.ty.named_type();
-                        if let Some(target_ty) = schema.get_type(named) {
+                        let named = fd.ty.type_name();
+                        if let Some(target_ty) = schema.type_def(named) {
                             if target_ty.is_leaf_type() {
                                 if let Some(sub) = &field.selection_set {
                                     errors.push((
@@ -574,7 +574,7 @@ fn walk_selection_set_fused<'a>(
                 let (next_field_parent, next_spread_parent) = match &inline.type_condition {
                     Some(tc) => {
                         let tc_name = tc.as_str();
-                        match schema.get_type(tc_name) {
+                        match schema.type_def(tc_name) {
                             None => {
                                 errors.push((format!("Unknown type \"{tc_name}\"."), tc.span));
                                 (None, spread_parent)

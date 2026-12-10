@@ -39,9 +39,9 @@ where
         for r in representations {
             if ctx.is_cancelled() {
                 return Box::pin(std::future::ready(Err(FieldError::new(
-                    artemis_core::REQUEST_TIMEOUT_MESSAGE,
+                    artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE,
                 )
-                .with_extension("code", Value::from(artemis_core::REQUEST_TIMEOUT_CODE)))));
+                .with_extension("code", Value::from(artemis_core::codes::REQUEST_TIMEOUT)))));
             }
             out.push(match (self.f)(ctx, r) {
                 Ok(v) => Ok(v.into_resolve_output()),

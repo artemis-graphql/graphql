@@ -20,7 +20,7 @@
 //!   nulled the fragment boundary: `completed` with the errors, and every
 //!   descendant is cancelled without being announced.
 //! - **Streams** run one batch at a time: the rest of a list in one batch,
-//!   an async list one item per batch. Items and their errors go in an
+//!   a list stream one item per batch. Items and their errors go in an
 //!   `incremental` entry; a non-null item error or a source error ends the
 //!   stream with `completed` + errors.
 //! - **Batching and ordering.** Each payload carries everything that

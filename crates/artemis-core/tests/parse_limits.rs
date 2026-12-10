@@ -195,7 +195,7 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
         &schema,
         ExecutionRequest::new("{ a }")
             .parse_options(tight)
-            .with_instrumentation(Arc::clone(&cache_inst)),
+            .instrumentation(Arc::clone(&cache_inst)),
     )
     .await;
     assert!(miss_err.data.is_none() && !miss_err.errors.is_empty());
@@ -205,7 +205,7 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
     // Warm the cache under normal limits.
     let warm = execute(
         &schema,
-        ExecutionRequest::new("{ a }").with_instrumentation(Arc::clone(&cache_inst)),
+        ExecutionRequest::new("{ a }").instrumentation(Arc::clone(&cache_inst)),
     )
     .await;
     assert!(warm.is_ok(), "{:?}", warm.errors);
@@ -222,7 +222,7 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
         &schema,
         ExecutionRequest::new("{ a }")
             .parse_options(impossible)
-            .with_instrumentation(Arc::clone(&cache_inst)),
+            .instrumentation(Arc::clone(&cache_inst)),
     )
     .await;
     assert!(hit.is_ok(), "{:?}", hit.errors);
@@ -234,7 +234,7 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
         &schema,
         ExecutionRequest::new("subscription { ticks }")
             .parse_options(tight)
-            .with_instrumentation(Arc::clone(&cache_inst)),
+            .instrumentation(Arc::clone(&cache_inst)),
     )
     .await
     else {
@@ -246,7 +246,7 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
         &schema,
         ExecutionRequest::new("{ ... @defer { a } }")
             .parse_options(tight)
-            .with_instrumentation(cache_inst),
+            .instrumentation(cache_inst),
     )
     .await
     else {

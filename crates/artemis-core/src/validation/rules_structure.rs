@@ -186,7 +186,7 @@ fn collect_subscription_root_fields<'a>(
                     let applies = inline
                         .type_condition
                         .as_ref()
-                        .is_none_or(|tc| ctx.schema.do_types_overlap(root_type, tc.as_str()));
+                        .is_none_or(|tc| ctx.schema.types_overlap(root_type, tc.as_str()));
                     if applies {
                         if i < cur.len() {
                             stack.push(&cur[i..]);
@@ -202,7 +202,7 @@ fn collect_subscription_root_fields<'a>(
                         && let Some(entry) = ctx.fragments.get(fname)
                         && ctx
                             .schema
-                            .do_types_overlap(root_type, entry.def.type_condition.as_str())
+                            .types_overlap(root_type, entry.def.type_condition.as_str())
                     {
                         if i < cur.len() {
                             stack.push(&cur[i..]);

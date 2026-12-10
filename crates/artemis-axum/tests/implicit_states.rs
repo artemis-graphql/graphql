@@ -178,8 +178,8 @@ async fn h5_head_is_answered_like_get() {
 mod extractor_response {
     use artemis_axum::{GraphQLRequest, GraphQLResponse, ResponseFormat};
     use artemis_core::{
-        GraphQLError, Instrumentation, InstrumentationPhases, OPERATION_NOT_ALLOWED_CODE,
-        RequestAction, RequestContext, Value,
+        GraphQLError, Instrumentation, InstrumentationPhases, RequestAction, RequestContext, Value,
+        codes,
     };
     use artemis_server::{
         OperationManifest, Response as GqlResponse, Server, TrustedOperationsConfig,
@@ -195,8 +195,8 @@ mod extractor_response {
 
     fn server_with_manifest() -> Server {
         let manifest = OperationManifest::new()
-            .with_operation("bump-op", "mutation { bump }")
-            .with_operation("hello-op", "{ hello }");
+            .operation("bump-op", "mutation { bump }")
+            .operation("hello-op", "{ hello }");
         Server::builder()
             .sdl("type Query { hello: String! } type Mutation { bump: Int! }")
             .query("hello", |_| Ok("hi"))
@@ -313,7 +313,7 @@ mod extractor_response {
                     .extensions
                     .get("code")
                     .and_then(Value::as_str),
-                Some(OPERATION_NOT_ALLOWED_CODE)
+                Some(codes::OPERATION_NOT_ALLOWED)
             );
             let rebuilt = GraphQLResponse::new(resp.response, resp.format);
             assert_eq!(rebuilt.status(), StatusCode::METHOD_NOT_ALLOWED);

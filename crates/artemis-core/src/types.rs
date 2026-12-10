@@ -58,10 +58,10 @@ impl TypeRef {
     }
 
     /// Return the innermost named type name.
-    pub fn named_type(&self) -> &str {
+    pub fn type_name(&self) -> &str {
         match self {
             Self::Named(n) => n,
-            Self::List(inner) | Self::NonNull(inner) => inner.named_type(),
+            Self::List(inner) | Self::NonNull(inner) => inner.type_name(),
         }
     }
 
@@ -548,7 +548,7 @@ impl Schema {
 
     /// Look up any named type in the schema (including built-ins and introspection types).
     #[inline]
-    pub fn get_type(&self, name: &str) -> Option<&TypeDef> {
+    pub fn type_def(&self, name: &str) -> Option<&TypeDef> {
         self.types.get(name)
     }
 
@@ -581,7 +581,7 @@ impl Schema {
 
     /// Look up a directive definition by name.
     #[inline]
-    pub fn get_directive(&self, name: &str) -> Option<&DirectiveDef> {
+    pub fn directive(&self, name: &str) -> Option<&DirectiveDef> {
         self.directives.get(name)
     }
 
@@ -601,7 +601,7 @@ impl Schema {
     ///
     /// let plain = SchemaBuilder::new().add_sdl("type Query { a: Int }").build().unwrap();
     /// assert!(!plain.supports_incremental_delivery());
-    /// assert!(plain.get_directive("defer").is_none());
+    /// assert!(plain.directive("defer").is_none());
     ///
     /// let incremental = SchemaBuilder::new()
     ///     .add_sdl("type Query { a: Int }")
@@ -609,7 +609,7 @@ impl Schema {
     ///     .build()
     ///     .unwrap();
     /// assert!(incremental.supports_incremental_delivery());
-    /// assert!(incremental.get_directive("stream").is_some());
+    /// assert!(incremental.directive("stream").is_some());
     /// ```
     #[inline]
     pub const fn supports_incremental_delivery(&self) -> bool {
@@ -617,7 +617,7 @@ impl Schema {
     }
 
     /// Directives applied directly to the `schema` definition.
-    pub fn schema_directives(&self) -> &[AppliedDirective] {
+    pub fn applied_directives(&self) -> &[AppliedDirective] {
         &self.applied_directives
     }
 
@@ -677,9 +677,9 @@ impl Schema {
                 if sub_name == base_name {
                     return true;
                 }
-                match self.get_type(base_name) {
+                match self.type_def(base_name) {
                     Some(TypeDef::Union(_)) => self.is_possible_type(base_name, sub_name),
-                    Some(TypeDef::Interface(_)) => match self.get_type(sub_name) {
+                    Some(TypeDef::Interface(_)) => match self.type_def(sub_name) {
                         Some(TypeDef::Object(obj)) => obj.interfaces.iter().any(|i| i == base_name),
                         Some(TypeDef::Interface(iface)) => {
                             iface.interfaces.iter().any(|i| i == base_name)
@@ -695,17 +695,17 @@ impl Schema {
 
     /// Return `true` if two composite named types share at least one possible
     /// concrete object type (`DoTypesOverlap` in the GraphQL spec).
-    pub fn do_types_overlap(&self, type_a: &str, type_b: &str) -> bool {
+    pub fn types_overlap(&self, type_a: &str, type_b: &str) -> bool {
         if type_a == type_b {
             return true;
         }
-        let (Some(a), Some(b)) = (self.get_type(type_a), self.get_type(type_b)) else {
+        let (Some(a), Some(b)) = (self.type_def(type_a), self.type_def(type_b)) else {
             return false;
         };
         self.do_type_defs_overlap(a, b)
     }
 
-    /// Fast variant of [`Schema::do_types_overlap`] when callers already hold `&TypeDef`.
+    /// Fast variant of [`Schema::types_overlap`] when callers already hold `&TypeDef`.
     #[inline]
     pub(crate) fn do_type_defs_overlap(&self, a: &TypeDef, b: &TypeDef) -> bool {
         let type_a = a.name();
@@ -726,38 +726,23 @@ impl Schema {
 
     /// Return `true` if `ty` resolves to an input type in this schema.
     pub fn is_input_type(&self, ty: &TypeRef) -> bool {
-        self.get_type(ty.named_type())
+        self.type_def(ty.type_name())
             .is_some_and(TypeDef::is_input_type)
     }
 
     /// Return `true` if `ty` resolves to an output type in this schema.
     pub fn is_output_type(&self, ty: &TypeRef) -> bool {
-        self.get_type(ty.named_type())
+        self.type_def(ty.type_name())
             .is_some_and(TypeDef::is_output_type)
     }
 
     /// Look up a field definition on `parent_type`, including meta-fields
     /// (`__typename` on any composite type; `__schema` and `__type` on the query root).
-    pub fn get_field_def(
-        &self,
-        parent_type_name: &str,
-        field_name: &str,
-    ) -> Option<FieldDefRef<'_>> {
-        self.get_field_def_borrowed(parent_type_name, field_name)
-            .map(FieldDefRef::Borrowed)
-    }
-
-    /// Zero-allocation borrowed field definition lookup (including cached static
-    /// meta-fields `__typename`, `__schema`, and `__type`).
     #[inline]
-    pub(crate) fn get_field_def_borrowed(
-        &self,
-        parent_type_name: &str,
-        field_name: &str,
-    ) -> Option<&FieldDef> {
+    pub fn field_def(&self, parent_type_name: &str, field_name: &str) -> Option<&FieldDef> {
         if field_name.starts_with("__") {
             if field_name == "__typename" {
-                let parent = self.get_type(parent_type_name)?;
+                let parent = self.type_def(parent_type_name)?;
                 return parent
                     .is_composite_type()
                     .then(crate::introspection::typename_field_def);
@@ -771,12 +756,12 @@ impl Schema {
                 }
             }
         }
-        let parent = self.get_type(parent_type_name)?;
+        let parent = self.type_def(parent_type_name)?;
         parent.fields().and_then(|fields| fields.get(field_name))
     }
 
     /// Fast field definition lookup when the caller already holds `&TypeDef`,
-    /// avoiding a redundant `self.get_type(parent_type_name)` lookup.
+    /// avoiding a redundant `self.type_def(parent_type_name)` lookup.
     #[inline]
     pub(crate) fn get_type_field_def<'a>(
         &'a self,
@@ -804,7 +789,7 @@ impl Schema {
     }
 
     /// Fast field definition lookup when the caller already holds `&ObjectType`,
-    /// avoiding a redundant `self.get_type(parent_type_name)` lookup.
+    /// avoiding a redundant `self.type_def(parent_type_name)` lookup.
     #[inline]
     pub(crate) fn get_object_field_def<'a>(
         &'a self,
@@ -825,35 +810,6 @@ impl Schema {
             }
         }
         parent_type.fields.get(field_name)
-    }
-}
-
-/// Borrowed or meta-field [`FieldDef`] reference returned by [`Schema::get_field_def`].
-#[derive(Debug)]
-pub enum FieldDefRef<'a> {
-    /// Field defined on a schema object or interface type.
-    Borrowed(&'a FieldDef),
-    /// Synthesized introspection meta-field (`__typename`, `__schema`, `__type`).
-    Owned(FieldDef),
-}
-
-impl FieldDefRef<'_> {
-    /// Borrow the underlying [`FieldDef`].
-    #[inline]
-    pub fn as_def(&self) -> &FieldDef {
-        match self {
-            Self::Borrowed(d) => d,
-            Self::Owned(d) => d,
-        }
-    }
-}
-
-impl std::ops::Deref for FieldDefRef<'_> {
-    type Target = FieldDef;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.as_def()
     }
 }
 
@@ -930,11 +886,6 @@ pub(crate) fn builtin_scalar_defs() -> Vec<ScalarType> {
         },
     ]
 }
-
-/// Names of the incremental delivery directives (`@defer`, `@stream`) that a
-/// schema built with [`SchemaBuilder::incremental_delivery`](crate::SchemaBuilder::incremental_delivery)
-/// declares as built-ins.
-pub const INCREMENTAL_DIRECTIVES: [&str; 2] = ["defer", "stream"];
 
 /// An `InputValueDef` for a built-in directive argument.
 fn builtin_arg(

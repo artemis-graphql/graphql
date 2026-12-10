@@ -387,11 +387,11 @@ fn single_leaf_group_resolver_errors_and_extra_errors() {
         .add_sdl("type Query { a: String b: String! c(x: Int): String s: String e: Color } enum Color { RED }")
         .incremental_delivery(true)
         .sync_resolver("Query", "a", |ctx| {
-            ctx.add_error_at(&[], FieldError::new("side note"));
+            ctx.report_error_at(&[], FieldError::new("side note"));
             Err(FieldError::new("main").with_extension("code", Value::from("E")))
         })
         .sync_resolver("Query", "b", |ctx| {
-            ctx.add_error_at(&[], FieldError::new("side b"));
+            ctx.report_error_at(&[], FieldError::new("side b"));
             Ok(Value::Null)
         })
         .sync_resolver("Query", "c", |ctx| Ok(ctx.arguments.get("x").cloned().unwrap_or(Value::Null)))
@@ -825,8 +825,8 @@ fn request_registry_resolvers_disable_the_resolver_free_group() {
         let mut request = ExecutionRequest::new(c.query.clone());
         request.root_value = c.root.clone();
         let mut reg = artemis_core::ResolverRegistry::new();
-        reg.register_sync("Query", "f1", |_| Ok(Value::from("from request")));
-        reg.register_sync("Item", "name", |_| Ok(Value::from("request name")));
+        reg.register_sync_resolver("Query", "f1", |_| Ok(Value::from("from request")));
+        reg.register_sync_resolver("Item", "name", |_| Ok(Value::from("request name")));
         request.resolvers = Some(Arc::new(reg));
         let probe = Arc::new(if force {
             IncrementalPathProbe::force_general()

@@ -23,17 +23,17 @@ use crate::types::{
 use crate::value::Value;
 
 /// Build and validate a [`Schema`] from a GraphQL SDL source string.
-pub fn build_schema_from_sdl(sdl: &str) -> Result<Schema, SchemaError> {
+pub(crate) fn build_schema_from_sdl(sdl: &str) -> Result<Schema, SchemaError> {
     let doc = ast::parse_type_system(sdl).into_result().map_err(|errs| {
         SchemaError::new(errs.iter().map(GraphQLError::from_parse_error).collect())
     })?;
-    SchemaBuilder::new().add_ast_owned(doc).build()
+    SchemaBuilder::new().add_ast(doc).build()
 }
 
 /// Build and validate a [`Schema`] from a parsed [`ast::Document`] without
 /// cloning the AST.
 #[allow(clippy::too_many_lines)]
-pub fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, SchemaError> {
+pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, SchemaError> {
     let mut errors = Vec::new();
     let mut description: Option<String> = None;
     let mut explicit_schema_def = false;
@@ -199,15 +199,7 @@ impl SchemaBuilder {
     }
 
     /// Add an already-parsed [`ast::Document`] containing type system definitions/extensions.
-    pub fn add_ast(mut self, doc: &ast::Document) -> Self {
-        self.sdl_docs.push(doc.clone());
-        self
-    }
-
-    /// Add an owned, already-parsed [`ast::Document`] without cloning it
-    /// (used by schema transformers such as `artemis-federation` that
-    /// rewrite the AST before building).
-    pub fn add_ast_owned(mut self, doc: ast::Document) -> Self {
+    pub fn add_ast(mut self, doc: ast::Document) -> Self {
         self.sdl_docs.push(doc);
         self
     }
@@ -260,14 +252,14 @@ impl SchemaBuilder {
     }
 
     /// Register a [`FieldResolver`] for `type_name.field_name`.
-    pub fn field_resolver(
+    pub fn resolver_impl(
         mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> Self {
         self.resolvers
-            .register_field(type_name, field_name, resolver);
+            .register_resolver_impl(type_name, field_name, resolver);
         self
     }
 
@@ -284,7 +276,8 @@ impl SchemaBuilder {
             + Sync
             + 'static,
     {
-        self.resolvers.register_sync(type_name, field_name, f);
+        self.resolvers
+            .register_sync_resolver(type_name, field_name, f);
         self
     }
 
@@ -305,7 +298,7 @@ impl SchemaBuilder {
             + 'static,
     {
         self.resolvers
-            .register_sync_scoped(type_name, field_name, f);
+            .register_sync_scoped_resolver(type_name, field_name, f);
         self
     }
 
@@ -320,7 +313,8 @@ impl SchemaBuilder {
         F: Fn(crate::resolver::ResolveContext<'_>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Value, crate::error::FieldError>> + Send + 'static,
     {
-        self.resolvers.register_async(type_name, field_name, f);
+        self.resolvers
+            .register_async_resolver(type_name, field_name, f);
         self
     }
 
@@ -340,21 +334,21 @@ impl SchemaBuilder {
             + 'static,
     {
         self.resolvers
-            .register_async_scoped(type_name, field_name, f);
+            .register_async_scoped_resolver(type_name, field_name, f);
         self
     }
 
     /// Register a [`SubscriptionResolver`](crate::SubscriptionResolver) for
     /// the root subscription field `type_name.field_name` (see
-    /// [`ResolverRegistry::register_subscription`]).
-    pub fn subscription_resolver(
+    /// [`ResolverRegistry::register_subscription_impl`]).
+    pub fn subscription_impl(
         mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl crate::subscription::SubscriptionResolver + 'static,
     ) -> Self {
         self.resolvers
-            .register_subscription(type_name, field_name, resolver);
+            .register_subscription_impl(type_name, field_name, resolver);
         self
     }
 
@@ -375,7 +369,7 @@ impl SchemaBuilder {
             + 'static,
     {
         self.resolvers
-            .register_subscription_sync(type_name, field_name, f);
+            .register_sync_subscription(type_name, field_name, f);
         self
     }
 
@@ -395,21 +389,21 @@ impl SchemaBuilder {
             + 'static,
     {
         self.resolvers
-            .register_subscription_async(type_name, field_name, f);
+            .register_async_subscription(type_name, field_name, f);
         self
     }
 
     /// Register a [`ListStreamResolver`](crate::incremental::ListStreamResolver)
-    /// for the list field `type_name.field_name` (an async list; see
-    /// [`ResolverRegistry::register_list_stream`]).
-    pub fn list_stream_resolver(
+    /// for the list field `type_name.field_name` (a list stream; see
+    /// [`ResolverRegistry::register_list_stream_impl`]).
+    pub fn list_stream_impl(
         mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl crate::incremental::ListStreamResolver + 'static,
     ) -> Self {
         self.resolvers
-            .register_list_stream(type_name, field_name, resolver);
+            .register_list_stream_impl(type_name, field_name, resolver);
         self
     }
 
@@ -430,7 +424,7 @@ impl SchemaBuilder {
             + 'static,
     {
         self.resolvers
-            .register_list_stream_sync(type_name, field_name, f);
+            .register_sync_list_stream(type_name, field_name, f);
         self
     }
 
@@ -450,18 +444,18 @@ impl SchemaBuilder {
             + 'static,
     {
         self.resolvers
-            .register_list_stream_async(type_name, field_name, f);
+            .register_async_list_stream(type_name, field_name, f);
         self
     }
 
     /// Register a [`TypeResolver`] for an abstract type (interface or union).
-    pub fn type_resolver(
+    pub fn type_resolver_impl(
         mut self,
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
     ) -> Self {
         self.resolvers
-            .register_type_resolver(abstract_type, resolver);
+            .register_type_resolver_impl(abstract_type, resolver);
         self
     }
 
@@ -2293,7 +2287,7 @@ fn coerce_schema_defaults(schema: &mut Schema, errors: &mut Vec<GraphQLError>) {
 #[allow(clippy::too_many_lines)]
 fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
     // 1. Validate root operation types.
-    match schema.get_type(schema.query_type_name()) {
+    match schema.type_def(schema.query_type_name()) {
         Some(TypeDef::Object(_)) => {}
         Some(other) => errors.push(GraphQLError::new(format!(
             "Query root type must be Object type, it cannot be {} \"{}\".",
@@ -2307,7 +2301,7 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
     }
 
     if let Some(mname) = schema.mutation_type_name() {
-        match schema.get_type(mname) {
+        match schema.type_def(mname) {
             Some(TypeDef::Object(_)) => {}
             Some(other) => errors.push(GraphQLError::new(format!(
                 "Mutation root type must be Object type if provided, it cannot be {} \"{mname}\".",
@@ -2320,7 +2314,7 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
     }
 
     if let Some(sname) = schema.subscription_type_name() {
-        match schema.get_type(sname) {
+        match schema.type_def(sname) {
             Some(TypeDef::Object(_)) => {}
             Some(other) => errors.push(GraphQLError::new(format!(
                 "Subscription root type must be Object type if provided, it cannot be {} \"{sname}\".",
@@ -2395,7 +2389,7 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                     )));
                 }
                 for member in &u.possible_types {
-                    match schema.get_type(member) {
+                    match schema.type_def(member) {
                         Some(TypeDef::Object(_)) => {}
                         Some(_) => errors.push(GraphQLError::new(format!(
                             "Union type \"{tname}\" can only include Object types, it cannot include \"{member}\"."
@@ -2475,8 +2469,8 @@ fn validate_output_type_ref(
     location: impl FnOnce() -> String,
     errors: &mut Vec<GraphQLError>,
 ) {
-    let named = ty.named_type();
-    match schema.get_type(named) {
+    let named = ty.type_name();
+    match schema.type_def(named) {
         Some(def) if def.is_output_type() => {}
         Some(_) => errors.push(GraphQLError::new(format!(
             "The type of {} must be Output Type but got: \"{ty}\".",
@@ -2495,8 +2489,8 @@ fn validate_input_type_ref(
     location: impl FnOnce() -> String,
     errors: &mut Vec<GraphQLError>,
 ) {
-    let named = ty.named_type();
-    match schema.get_type(named) {
+    let named = ty.type_name();
+    match schema.type_def(named) {
         Some(def) if def.is_input_type() => {}
         Some(_) => errors.push(GraphQLError::new(format!(
             "The type of {} must be Input Type but got: \"{ty}\".",
@@ -2558,7 +2552,7 @@ fn validate_implemented_interfaces(
             )));
             continue;
         }
-        let Some(iface_def) = schema.get_type(iface_name) else {
+        let Some(iface_def) = schema.type_def(iface_name) else {
             errors.push(GraphQLError::new(format!(
                 "Type \"{type_name}\" implements unknown interface \"{iface_name}\"."
             )));
@@ -2661,7 +2655,7 @@ fn validate_input_object_cycles(schema: &Schema, errors: &mut Vec<GraphQLError>)
             return false;
         };
         io.fields.as_slice().iter().any(|(_, field)| {
-            matches!(&field.ty, TypeRef::NonNull(inner) if matches!(inner.as_ref(), TypeRef::Named(target) if matches!(schema.get_type(target), Some(TypeDef::InputObject(_)))))
+            matches!(&field.ty, TypeRef::NonNull(inner) if matches!(inner.as_ref(), TypeRef::Named(target) if matches!(schema.type_def(target), Some(TypeDef::InputObject(_)))))
         })
     });
     if !has_non_null_input_edge {
