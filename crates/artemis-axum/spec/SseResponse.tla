@@ -1,7 +1,7 @@
 ---------------------------- MODULE SseResponse ----------------------------
 \* Model of one GraphQL-over-SSE response body (src/sse.rs), after the HTTP
 \* request lifecycle (HttpRequest.tla) reached Reply::EventStream: the body
-\* is one `SseStage`, moved only by `sse_transition(stage, event)`:
+\* is one `Stage`, moved only by `transition(stage, event)`:
 \*   Opening  --Polled-->    Streaming   writes the opening `:` comment
 \*   Streaming --Response--> Streaming   writes `event: next`
 \*   Streaming --KeepAlive--> Streaming  writes a `:` comment

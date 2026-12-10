@@ -251,7 +251,7 @@ impl BatchLoader for ProductLoader {
     type Value = Product;
     type Error = Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         skus: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Product>, Infallible>> + Send {
@@ -274,7 +274,7 @@ impl BatchLoader for WarehouseLoader {
     type Value = Warehouse;
     type Error = Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         codes: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Warehouse>, Infallible>> + Send {

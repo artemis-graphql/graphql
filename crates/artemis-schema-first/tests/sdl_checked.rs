@@ -166,7 +166,7 @@ impl artemis_dataloader::BatchLoader for BookLoader {
     type Value = Book;
     type Error = std::convert::Infallible;
 
-    async fn load(
+    async fn load_batch(
         &self,
         keys: &[String],
     ) -> Result<std::collections::HashMap<String, Book>, Self::Error> {
@@ -342,7 +342,7 @@ impl artemis_dataloader::BatchLoader for IdAuthorLoader {
     type Value = IdAuthor;
     type Error = std::convert::Infallible;
 
-    async fn load(
+    async fn load_batch(
         &self,
         keys: &[Id],
     ) -> Result<std::collections::HashMap<Id, IdAuthor>, Self::Error> {

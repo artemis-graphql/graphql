@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use artemis_axum::Shutdown;
-use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs, close_code};
+use artemis_axum::ws::{
+    ConnectionData, ConnectionInit, ConnectionRejection, GraphQLWs, close_code,
+};
 use artemis_core::{GraphQLError, OrderedMap, Value};
 use axum::extract::ws::Message;
 use streaming_support::{ClientSocket, Probe, Received, User, server, socket_pair};
@@ -142,7 +144,7 @@ mod connection_init {
         let ws = GraphQLWs::new(server).on_connection_init(|init| {
             let header = init.parts().headers["x-user"].to_str().unwrap().to_owned();
             let Some(Value::String(token)) = init.payload_field("token") else {
-                return Err(ConnectionRejected::default());
+                return Err(ConnectionRejection::default());
             };
             let mut ack = OrderedMap::new();
             ack.insert("via".to_owned(), Value::from(header));
@@ -163,15 +165,15 @@ mod connection_init {
     }
 
     #[allow(clippy::needless_pass_by_value)]
-    fn sync_init_item(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+    fn sync_init_item(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejection> {
         let header = init.parts().headers["x-user"].to_str().unwrap().to_owned();
         let Some(Value::String(token)) = init.payload_field("token") else {
-            return Err(ConnectionRejected::default());
+            return Err(ConnectionRejection::default());
         };
         Ok(ConnectionData::new().data(User(format!("{header}:{token}"))))
     }
 
-    async fn async_init_item(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+    async fn async_init_item(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejection> {
         tokio::task::yield_now().await;
         sync_init_item(init)
     }
@@ -206,7 +208,7 @@ mod connection_init {
             let header = init.parts().headers["x-user"].to_str().unwrap();
             let token = match init.payload_field("token") {
                 Some(Value::String(t)) => t.as_str(),
-                _ => return Err(ConnectionRejected::new("missing token")),
+                _ => return Err(ConnectionRejection::new("missing token")),
             };
             Ok(ConnectionData::new().data(User(format!("{header}:{token}"))))
         });
@@ -223,7 +225,7 @@ mod connection_init {
     async fn rejection_closes_with_4403_and_the_reason() {
         let (server, _) = server();
         let ws = GraphQLWs::new(server)
-            .on_connection_init(|_| Err(ConnectionRejected::new("bad token")));
+            .on_connection_init(|_| Err(ConnectionRejection::new("bad token")));
         let conn = connect(&ws);
         conn.send(r#"{"type":"connection_init"}"#);
         conn.expect_close(close_code::FORBIDDEN, "bad token").await;
@@ -255,7 +257,7 @@ mod connection_init {
     async fn async_rejection_and_panics() {
         let (server, _) = server();
         let rejecting = GraphQLWs::new(server.clone())
-            .on_connection_init(|_| async { Err(ConnectionRejected::default()) });
+            .on_connection_init(|_| async { Err(ConnectionRejection::default()) });
         let conn = connect(&rejecting);
         conn.send(r#"{"type":"connection_init"}"#);
         conn.expect_close(close_code::FORBIDDEN, "Forbidden").await;
@@ -646,9 +648,9 @@ mod operations {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn context_hook_adds_data_or_refuses_one_operation() {
+    async fn operation_hook_adds_data_or_refuses_one_operation() {
         let (server, _) = server();
-        let ws = GraphQLWs::new(server).context(|parts, request| {
+        let ws = GraphQLWs::new(server).on_operation(|parts, request| {
             if request.query.contains("hello") {
                 return Err(vec![GraphQLError::new("no hellos")]);
             }
@@ -1176,7 +1178,7 @@ mod budget_and_signals {
             let polled_hook = Arc::clone(&polled_hook);
             async move {
                 polled_hook.store(true, Ordering::SeqCst);
-                Err(ConnectionRejected::new("denied"))
+                Err(ConnectionRejection::new("denied"))
             }
         });
 
@@ -1209,7 +1211,7 @@ mod budget_and_signals {
             let polled_hook = Arc::clone(&polled_hook);
             async move {
                 polled_hook.store(true, Ordering::SeqCst);
-                Err(ConnectionRejected::new("denied"))
+                Err(ConnectionRejection::new("denied"))
             }
         });
 

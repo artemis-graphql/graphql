@@ -34,6 +34,7 @@ pub(crate) fn read_path(
     out: &mut Vec<Source<'_>>,
     tracked: &mut Tracked,
     errors: &mut Vec<Diagnostic>,
+    io_source: &mut Option<std::io::Error>,
 ) {
     let display = path.display().to_string();
     tracked.paths.push(path.to_path_buf());
@@ -48,13 +49,16 @@ pub(crate) fn read_path(
                     Location::Source(display),
                     format!("cannot read schema directory: {e}"),
                 ));
+                if io_source.is_none() {
+                    *io_source = Some(e);
+                }
                 return;
             }
         };
         entries.sort();
         for entry in entries {
             if entry.is_dir() || is_sdl(&entry) {
-                read_path(&entry, out, tracked, errors);
+                read_path(&entry, out, tracked, errors, io_source);
             }
         }
         return;
@@ -65,9 +69,14 @@ pub(crate) fn read_path(
             text: Cow::Owned(text),
             path: Some(path.to_path_buf()),
         }),
-        Err(e) => errors.push(Diagnostic::new(
-            Location::Source(display),
-            format!("cannot read schema file: {e}"),
-        )),
+        Err(e) => {
+            errors.push(Diagnostic::new(
+                Location::Source(display),
+                format!("cannot read schema file: {e}"),
+            ));
+            if io_source.is_none() {
+                *io_source = Some(e);
+            }
+        }
     }
 }

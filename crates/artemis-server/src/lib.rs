@@ -90,7 +90,7 @@
 //!     type Key = i64;
 //!     type Value = Value;
 //!     type Error = std::convert::Infallible;
-//!     fn load(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
+//!     fn load_batch(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
 //!         let found = ids.iter().map(|&id| (id, Value::object([("name", Value::from(format!("Author {id}")))])));
 //!         std::future::ready(Ok(found.collect()))
 //!     }

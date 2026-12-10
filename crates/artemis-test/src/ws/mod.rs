@@ -548,7 +548,7 @@ impl WsClient {
     }
 
     /// Connect as if upgraded from `request` (its headers reach the init
-    /// and context hooks).
+    /// and operation hooks).
     ///
     /// # Panics
     ///
@@ -634,7 +634,13 @@ impl WsClient {
     ///
     /// On a message the server may not send at that point of the
     /// protocol (see [`WsClient`]); the message shows the transcript.
-    pub async fn recv(&mut self) -> Option<WsMessage> {
+    #[track_caller]
+    pub fn recv(&mut self) -> impl Future<Output = Option<WsMessage>> + '_ {
+        let location = std::panic::Location::caller();
+        async move { self.recv_at(location).await }
+    }
+
+    async fn recv_at(&mut self, location: &std::panic::Location<'_>) -> Option<WsMessage> {
         if let Some(stashed) = self.stash.pop_front() {
             self.observe_received(
                 &stashed.message,
@@ -642,20 +648,28 @@ impl WsClient {
             );
             return Some(stashed.message);
         }
-        let msg = std::future::poll_fn(|cx| self.poll_socket(cx)).await?;
+        let msg = std::future::poll_fn(|cx| self.poll_socket_at(cx, Some(location))).await?;
         self.observe_received(&msg, None);
         Some(msg)
     }
 
     /// Take the next message off the socket, checking it.
-    fn poll_socket(&mut self, cx: &mut Context<'_>) -> Poll<Option<WsMessage>> {
+    #[track_caller]
+    fn poll_socket_at(
+        &mut self,
+        cx: &mut Context<'_>,
+        location: Option<&std::panic::Location<'_>>,
+    ) -> Poll<Option<WsMessage>> {
         let mut s = lock(&self.socket);
         if let Some(m) = s.to_client.pop_front() {
             let index = self.received;
             self.received += 1;
             if let Some(violation) = s.violation.take_at(index) {
                 drop(s);
-                panic!("{violation}");
+                match location {
+                    Some(location) => panic!("{violation} (at {location})"),
+                    None => panic!("{violation}"),
+                }
             }
             return Poll::Ready(Some(convert(m)));
         }
@@ -671,6 +685,7 @@ impl WsClient {
     /// # Panics
     ///
     /// As [`recv`](Self::recv).
+    #[track_caller]
     pub fn try_recv(&mut self) -> Option<WsMessage> {
         if let Some(stashed) = self.stash.pop_front() {
             self.observe_received(
@@ -679,7 +694,7 @@ impl WsClient {
             );
             return Some(stashed.message);
         }
-        match self.poll_socket(&mut Context::from_waker(Waker::noop())) {
+        match self.poll_socket_at(&mut Context::from_waker(Waker::noop()), None) {
             Poll::Ready(Some(m)) => {
                 self.observe_received(&m, None);
                 Some(m)
@@ -694,24 +709,39 @@ impl WsClient {
     /// # Panics
     ///
     /// If the connection ended.
-    pub async fn recv_text(&mut self) -> String {
+    #[track_caller]
+    pub fn recv_text(&mut self) -> impl Future<Output = String> + '_ {
+        let location = std::panic::Location::caller();
+        async move { self.recv_text_at(location).await }
+    }
+
+    async fn recv_text_at(&mut self, location: &std::panic::Location<'_>) -> String {
         loop {
-            match self.recv().await {
+            match self.recv_at(location).await {
                 Some(WsMessage::Other(_)) => {}
                 Some(m) => return m.to_string(),
-                None => panic!("the connection ended"),
+                None => panic!("the connection ended (at {location})"),
             }
         }
     }
 
     /// Send `connection_init` (with `payload`, a JSON object) and return
     /// the server's answer (`{"type":"connection_ack"}`, or a close).
-    pub async fn init(&mut self, payload: Option<&str>) -> String {
-        match payload {
-            Some(p) => self.send(&format!(r#"{{"type":"connection_init","payload":{p}}}"#)),
-            None => self.send(r#"{"type":"connection_init"}"#),
+    ///
+    /// # Panics
+    ///
+    /// As [`recv_text`](Self::recv_text).
+    #[track_caller]
+    pub fn init(&mut self, payload: Option<&str>) -> impl Future<Output = String> + '_ {
+        let location = std::panic::Location::caller();
+        let payload = payload.map(str::to_owned);
+        async move {
+            match payload {
+                Some(p) => self.send(&format!(r#"{{"type":"connection_init","payload":{p}}}"#)),
+                None => self.send(r#"{"type":"connection_init"}"#),
+            }
+            self.recv_text_at(location).await
         }
-        self.recv_text().await
     }
 
     /// Send `subscribe` for `query` with operation id `id`.
@@ -735,22 +765,38 @@ impl WsClient {
 
     /// Send `complete` for operation `id` (cancel it).
     pub fn complete(&self, id: &str) {
-        self.send(&format!(r#"{{"id":"{id}","type":"complete"}}"#));
+        let message = Value::object([("id", Value::from(id)), ("type", Value::from("complete"))]);
+        self.send(&message.to_json_string());
     }
 
     /// The `next` payloads of operation `id` until its `complete`. Messages
     /// for other operations are kept for later [`recv`](Self::recv)s.
-    pub async fn operation(&mut self, id: &str) -> Result<Vec<TestResponse>, OperationError> {
+    ///
+    /// # Panics
+    ///
+    /// If this client has no active subscription for `id` (never subscribed,
+    /// already finished, or cancelled: nothing could arrive and it would wait
+    /// for ever); on a message for `id` that is not a well-formed `next`,
+    /// `error` or `complete`; as [`recv`](Self::recv).
+    #[track_caller]
+    pub fn operation(
+        &mut self,
+        id: &str,
+    ) -> impl Future<Output = Result<Vec<TestResponse>, OperationError>> + '_ {
+        let location = std::panic::Location::caller();
         if !lock(&self.socket).subscribed.contains_key(id) {
             panic!(
-                "next_for({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
+                "operation({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
             );
         }
-        let mut out = Vec::new();
-        loop {
-            match self.next_for_subscribed(id).await? {
-                Some(r) => out.push(r),
-                None => return Ok(out),
+        let id = id.to_owned();
+        async move {
+            let mut out = Vec::new();
+            loop {
+                match self.next_for_subscribed(&id, location).await? {
+                    Some(r) => out.push(r),
+                    None => return Ok(out),
+                }
             }
         }
     }
@@ -770,24 +816,28 @@ impl WsClient {
         &mut self,
         id: &str,
     ) -> impl Future<Output = Result<Option<TestResponse>, OperationError>> + '_ {
+        let location = std::panic::Location::caller();
         if !lock(&self.socket).subscribed.contains_key(id) {
             panic!(
                 "next_for({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
             );
         }
         let id = id.to_owned();
-        async move { self.next_for_subscribed(&id).await }
+        async move { self.next_for_subscribed(&id, location).await }
     }
 
     async fn next_for_subscribed(
         &mut self,
         id: &str,
+        location: &std::panic::Location<'_>,
     ) -> Result<Option<TestResponse>, OperationError> {
         loop {
             let (message, parsed) = if let Some(stashed) = self.stash.pop_for(id) {
                 (stashed.message, stashed.parsed)
             } else {
-                let Some(message) = std::future::poll_fn(|cx| self.poll_socket(cx)).await else {
+                let Some(message) =
+                    std::future::poll_fn(|cx| self.poll_socket_at(cx, Some(location))).await
+                else {
                     return Err(OperationError::Closed(self.close_frame.clone()));
                 };
                 (message, None)
@@ -807,7 +857,7 @@ impl WsClient {
                 p
             } else {
                 let Some((msg_id, parsed)) = parse_op_message(text) else {
-                    panic!("not a JSON message: {text}");
+                    panic!("not a JSON message (at {location}): {text}");
                 };
                 if msg_id.as_deref() != Some(id) {
                     self.stash.push(message, msg_id, Some(parsed));
@@ -818,7 +868,11 @@ impl WsClient {
             match parsed {
                 ParsedOpMsg::Next(payload) => match response_from_value(payload) {
                     Ok(r) => return Ok(Some(TestResponse::new(r))),
-                    Err(e) => panic!("`next` payload is not a GraphQL response ({e}): {text}"),
+                    Err(e) => {
+                        panic!(
+                            "`next` payload is not a GraphQL response ({e}) (at {location}): {text}"
+                        );
+                    }
                 },
                 ParsedOpMsg::Complete => {
                     lock(&self.socket).finish_op(id);
@@ -831,14 +885,18 @@ impl WsClient {
                             .into_iter()
                             .map(error_from_value)
                             .collect::<Result<Vec<_>, _>>()
-                            .unwrap_or_else(|e| panic!("invalid `error` payload ({e}): {text}")),
-                        _ => panic!("invalid `error` payload: {text}"),
+                            .unwrap_or_else(|e| {
+                                panic!("invalid `error` payload ({e}) (at {location}): {text}")
+                            }),
+                        _ => panic!("invalid `error` payload (at {location}): {text}"),
                     };
                     return Err(OperationError::Error(Box::new(TestResponse::new(
                         artemis_server::Response::from_errors(errors),
                     ))));
                 }
-                ParsedOpMsg::Other => panic!("unexpected message for operation {id:?}: {text}"),
+                ParsedOpMsg::Other => {
+                    panic!("unexpected message for operation {id:?} (at {location}): {text}");
+                }
             }
         }
     }
@@ -850,14 +908,19 @@ impl WsClient {
     /// If the connection task panicked, or if the server sent a message
     /// it may not send at that point of the protocol (also one the test
     /// did not read).
-    pub async fn close(mut self) {
-        self.hang_up();
-        if let Some(task) = self.task.take() {
-            task.await.expect("the connection task");
-        }
-        let violation = lock(&self.socket).violation.take_unreported();
-        if let Some(violation) = violation {
-            panic!("{violation}");
+    #[track_caller]
+    pub fn close(mut self) -> impl Future<Output = ()> {
+        let location = std::panic::Location::caller();
+        async move {
+            self.hang_up();
+            if let Some(task) = self.task.take() {
+                task.await
+                    .unwrap_or_else(|e| panic!("the connection task (at {location}): {e}"));
+            }
+            let violation = lock(&self.socket).violation.take_unreported();
+            if let Some(violation) = violation {
+                panic!("{violation} (at {location})");
+            }
         }
     }
 }
@@ -1113,5 +1176,91 @@ mod tests {
         let err = unwind_drop.expect_err("expected original test panic");
         let msg = err.downcast_ref::<&str>().copied().unwrap_or_default();
         assert_eq!(msg, "test assertion failed first");
+    }
+
+    fn client_with_violation() -> WsClient {
+        let socket: Socket = Arc::default();
+        let mut server = ServerEnd(Arc::clone(&socket));
+        sink_send(
+            &mut server,
+            Message::Text(r#"{"id":"1","type":"next","payload":{"data":{}}}"#.into()),
+        );
+        drop(server);
+        WsClient {
+            socket,
+            stash: WsStash::default(),
+            close_frame: None,
+            task: None,
+            received: 0,
+        }
+    }
+
+    #[test]
+    fn try_recv_reports_caller_location() {
+        let mut client = client_with_violation();
+        let mut expected_line = 0;
+        let (msg, file, line) = crate::test_panic::capture(|| {
+            expected_line = line!() + 1;
+            let _ = client.try_recv();
+        });
+        assert!(msg.contains("graphql-transport-ws violation"), "{msg}");
+        assert_eq!(file, file!());
+        assert_eq!(line, expected_line);
+    }
+
+    #[tokio::test]
+    async fn recv_and_close_report_caller_location() {
+        let mut client = client_with_violation();
+        let expected_line = line!() + 2;
+        let err = tokio::spawn(async move {
+            let _ = client.recv().await;
+        })
+        .await
+        .expect_err("expected violation panic")
+        .into_panic();
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("graphql-transport-ws violation"), "{msg}");
+        assert!(
+            msg.contains(&format!("{}:{expected_line}:", file!())),
+            "{msg}"
+        );
+
+        let client = client_with_violation();
+        let expected_line = line!() + 2;
+        let err = tokio::spawn(async move {
+            client.close().await;
+        })
+        .await
+        .expect_err("expected violation panic")
+        .into_panic();
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("graphql-transport-ws violation"), "{msg}");
+        assert!(
+            msg.contains(&format!("{}:{expected_line}:", file!())),
+            "{msg}"
+        );
+
+        let socket: Socket = Arc::default();
+        let mut client = WsClient {
+            socket,
+            stash: WsStash::default(),
+            close_frame: None,
+            task: None,
+            received: 0,
+        };
+        client.task = Some(tokio::spawn(async { panic!("task boom") }));
+        let expected_line = line!() + 2;
+        let err = tokio::spawn(async move {
+            client.close().await;
+        })
+        .await
+        .expect_err("expected task panic")
+        .into_panic();
+        let msg = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(msg.contains("the connection task"), "{msg}");
+        assert!(
+            msg.contains(&format!("{}:{expected_line}:", file!())),
+            "{msg}"
+        );
     }
 }

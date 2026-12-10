@@ -194,7 +194,8 @@ impl Generator {
         self
     }
 
-    /// The file name in `OUT_DIR` (default `artemis_schema.rs`).
+    /// The file name in `OUT_DIR` (default `artemis_schema.rs`). Cannot be
+    /// combined with [`write_to`](Generator::write_to).
     ///
     /// ```no_run
     /// // build.rs: then `include!(concat!(env!("OUT_DIR"), "/inventory.rs"));`
@@ -310,14 +311,14 @@ impl Generator {
         } else {
             let Some(dir) = std::env::var_os("OUT_DIR") else {
                 return Err(CodegenError::new(vec![
-                    Diagnostic::new(Location::Output("OUT_DIR".into()), "OUT_DIR is not set").help(
+                    Diagnostic::config("OUT_DIR is not set").help(
                         "call `generate` from a build script, or write to a path with `Generator::write_to`",
                     ),
                 ]));
             };
             PathBuf::from(dir).join(self.out_file.as_deref().unwrap_or(DEFAULT_OUT_FILE))
         };
-        let written = write_if_changed(&path, &code).map_err(|e| write_error(&path, &e))?;
+        let written = write_if_changed(&path, &code).map_err(|e| write_error(&path, e))?;
         Ok(Generated {
             path,
             code,
@@ -330,9 +331,12 @@ impl Generator {
         let mut sources = Vec::with_capacity(self.inputs.len());
         let mut tracked = Tracked::default();
         let mut diags = Vec::new();
+        let mut io_source = None;
         for input in &self.inputs {
             match input {
-                Input::Path(path) => read_path(path, &mut sources, &mut tracked, &mut diags),
+                Input::Path(path) => {
+                    read_path(path, &mut sources, &mut tracked, &mut diags, &mut io_source);
+                }
                 Input::Text { name, text } => sources.push(Source {
                     name: Cow::Borrowed(name.as_str()),
                     text: Cow::Borrowed(text.as_str()),
@@ -345,8 +349,34 @@ impl Generator {
                 "add SDL with `Generator::schema(path)` or `Generator::schema_str(name, sdl)`",
             ));
         }
+        if self.out_file.is_some() && self.write_to.is_some() {
+            diags.push(
+                Diagnostic::config(
+                    "`Generator::out_file` and `Generator::write_to` cannot both be set",
+                )
+                .help(
+                    "use `out_file` to name a file in `OUT_DIR`, or `write_to` to write to a path",
+                ),
+            );
+        }
+        if let ModuleChoice::Named(name) = &self.module {
+            if !is_rust_ident(name) {
+                diags.push(Diagnostic::config(format!(
+                    "module(\"{name}\"): `{name}` is not a Rust identifier"
+                )));
+            } else if crate::naming::is_keyword(name) {
+                diags.push(
+                    Diagnostic::config(format!("module(\"{name}\"): `{name}` is a Rust keyword"))
+                        .help("choose another module name"),
+                );
+            }
+        }
         if !diags.is_empty() {
-            return (tracked, Err(CodegenError::new(diags)));
+            let err = match io_source {
+                Some(src) => CodegenError::with_source(diags, src),
+                None => CodegenError::new(diags),
+            };
+            return (tracked, Err(err));
         }
         let (model, mut diags) = Model::build(&sources);
         if !diags.is_empty() {
@@ -417,11 +447,23 @@ fn sort_by_source(diags: &mut [Diagnostic], sources: &[Source<'_>]) {
     });
 }
 
-fn write_error(path: &Path, e: &std::io::Error) -> CodegenError {
-    CodegenError::new(vec![Diagnostic::new(
-        Location::Output(path.display().to_string()),
-        format!("cannot write the generated code: {e}"),
-    )])
+fn is_rust_ident(name: &str) -> bool {
+    name != "_"
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn write_error(path: &Path, e: std::io::Error) -> CodegenError {
+    CodegenError::with_source(
+        vec![Diagnostic::new(
+            Location::Output(path.display().to_string()),
+            format!("cannot write the generated code: {e}"),
+        )],
+        e,
+    )
 }
 
 fn absolute(path: &Path) -> PathBuf {

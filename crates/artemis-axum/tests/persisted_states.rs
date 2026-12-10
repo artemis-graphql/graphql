@@ -414,7 +414,7 @@ mod ws {
     async fn the_context_hook_runs_before_the_unsupported_answer_over_websocket() {
         let bumps = Arc::new(AtomicUsize::new(0));
         let ws = GraphQLWs::new(builder(&bumps).build().unwrap())
-            .context(|_, _| Err(vec![GraphQLError::new("unauthenticated")]));
+            .on_operation(|_, _| Err(vec![GraphQLError::new("unauthenticated")]));
         let frame = exchange(ws, r#"{"documentId":"x"}"#).await;
         assert!(frame.contains("unauthenticated"), "{frame}");
         // Without a hook the probe is still answered NOT_SUPPORTED.

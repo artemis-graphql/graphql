@@ -154,7 +154,7 @@ impl BatchLoader for AuthorLoader {
     type Value = AuthorRecord;
     type Error = Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         ids: &[String],
     ) -> impl Future<Output = Result<HashMap<String, AuthorRecord>, Infallible>> + Send {
@@ -180,7 +180,7 @@ impl BatchLoader for ProductLoader {
     type Value = Record;
     type Error = Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         ids: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Record>, Infallible>> + Send {

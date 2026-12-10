@@ -53,7 +53,10 @@ impl BatchLoader for IdentityLoader {
     type Value = u64;
     type Error = ();
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k.wrapping_mul(31));
@@ -136,14 +139,14 @@ fn main() {
     rows.push((
         "max_batch_size=100 split (1k)",
         1_000,
-        measure_load_dispatch(&medium_keys, LoaderConfig::new().with_max_batch_size(100)),
+        measure_load_dispatch(&medium_keys, LoaderConfig::new().max_batch_size(100)),
     ));
 
     let (_, report) = measure_allocs(|| {
         let registry = LoaderRegistry::new()
-            .with_named("a", DataLoader::new(IdentityLoader))
-            .with_named("b", DataLoader::new(IdentityLoader))
-            .with_named("c", DataLoader::new(IdentityLoader));
+            .loader_named("a", DataLoader::new(IdentityLoader))
+            .loader_named("b", DataLoader::new(IdentityLoader))
+            .loader_named("c", DataLoader::new(IdentityLoader));
         let la = registry.get_named::<IdentityLoader>("a").unwrap();
         let lb = registry.get_named::<IdentityLoader>("b").unwrap();
         let lc = registry.get_named::<IdentityLoader>("c").unwrap();

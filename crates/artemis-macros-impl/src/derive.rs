@@ -1163,6 +1163,9 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                     "default_sdl",
                     errors,
                 ) {
+                    if let Err(e) = crate::meta::validate_const_value(&lit) {
+                        push_syn_err(errors, e);
+                    }
                     default_sdl = Some((lit, meta.path.span()));
                 }
             } else if meta.path.is_ident("skip") {

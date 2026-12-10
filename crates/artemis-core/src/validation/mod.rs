@@ -363,7 +363,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
             if !res.usages.is_empty() {
                 ctx.any_frag_var_usages = true;
             }
-            let entry = &mut ctx.fragments.as_mut_slice()[res.idx].1;
+            let entry = &mut ctx.fragments.as_mut_slice_owned()[res.idx].1;
             entry.spreads = res.spreads;
             entry.var_usages = res.usages;
         }

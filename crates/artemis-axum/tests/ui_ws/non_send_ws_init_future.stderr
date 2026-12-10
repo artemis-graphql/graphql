@@ -5,11 +5,11 @@ error: future cannot be sent between threads safely
    |                                    ^^^^^^^^^^^^^^^^^^ future created by async block is not `Send`
    |
    = help: within `{async block@$DIR/tests/ui_ws/non_send_ws_init_future.rs:13:63: 13:73}`, the trait `Send` is not implemented for `Rc<i32>`
-help: the trait `ConnectionInitOutput<artemis_axum::marker::Sync>` is implemented for `Result<ConnectionData, ConnectionRejected>`
+help: the trait `ConnectionInitOutput<artemis_axum::marker::Sync>` is implemented for `Result<ConnectionData, ConnectionRejection>`
   --> src/ws/mod.rs
    |
-   | impl ConnectionInitOutput<crate::marker::Sync> for Result<ConnectionData, ConnectionRejected> {
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   | impl ConnectionInitOutput<crate::marker::Sync> for Result<ConnectionData, ConnectionRejection> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 note: future is not `Send` as this value is used across an await
   --> tests/ui_ws/non_send_ws_init_future.rs:15:32
    |
