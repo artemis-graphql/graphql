@@ -11,7 +11,6 @@ use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
 const SMALL_REGISTRY_LIMIT: usize = 8;
 
 trait RegisteredLoader: Dispatchable + Any + Send + Sync {
-    fn as_any(&self) -> &dyn Any;
     fn clear_all(&self);
 }
 
@@ -19,10 +18,6 @@ impl<L> RegisteredLoader for DataLoader<L>
 where
     L: BatchLoader + 'static,
 {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn clear_all(&self) {
         DataLoader::clear_all(self);
     }
@@ -206,7 +201,7 @@ impl LoaderRegistry {
                 .find(|entry| matches!(entry.key, RegistryKey::Type(id) if id == type_id))?
                 .loader
         };
-        loader.as_any().downcast_ref::<DataLoader<L>>()
+        (loader.as_ref() as &dyn Any).downcast_ref::<DataLoader<L>>()
     }
 
     /// Look up a loader registered by name, downcasting to `DataLoader<L>`.
@@ -228,7 +223,7 @@ impl LoaderRegistry {
                 .find(|entry| matches!(&entry.key, RegistryKey::Named(n) if n == name))?
                 .loader
         };
-        loader.as_any().downcast_ref::<DataLoader<L>>()
+        (loader.as_ref() as &dyn Any).downcast_ref::<DataLoader<L>>()
     }
 
     /// Number of registered loaders.

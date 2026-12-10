@@ -6,7 +6,7 @@
 \* `completed`) with one enum:
 \*   ReadyOk | ReadyErr | Pending | Completed
 \*
-\* During construction (`load_many_cached_warm` / `load_many_ordered_cached`),
+\* During construction (`load_many_cached_warm` / `load_many_ordered_cached_warm`),
 \* hitting a cached error immediately drops the builder's `results` and `pending`
 \* and returns `ReadyErr`. During `poll`, reading `FastOutcome::Aborted`
 \* settles waiters and transitions the state to `Completed` (dropping `results`
@@ -40,7 +40,7 @@ Init ==
     /\ holdsPending = FALSE
     /\ outcome = "building"
 
-\* ---- Construction: load_many_cached_warm / load_many_ordered_cached ----
+\* ---- Construction: load_many_cached_warm / load_many_ordered_cached_warm ----
 
 BuildCachedHit ==
     /\ state = "Building" /\ buildStep < 2
