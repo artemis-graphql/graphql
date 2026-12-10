@@ -212,27 +212,68 @@ fn expect_abort_panic<F: Future + Unpin>(fut: &mut F, waker: &Waker) {
 fn dropping_a_loader_with_queued_keys_aborts_its_waiters() {
     for caching in [true, false] {
         let loader = DataLoader::with_config(Identity, LoaderConfig::new().caching(caching));
-        let wake = Arc::new(CountingWake::default());
-        let waker = Waker::from(Arc::clone(&wake));
+        let one_counter = Arc::new(CountingWake::default());
+        let many_counter = Arc::new(CountingWake::default());
+        let ordered_counter = Arc::new(CountingWake::default());
+        let one_waker = Waker::from(Arc::clone(&one_counter));
+        let many_waker = Waker::from(Arc::clone(&many_counter));
+        let ordered_waker = Waker::from(Arc::clone(&ordered_counter));
 
         let mut parked = loader.load(1);
         let mut many = loader.load_many([2, 3]);
         let mut ordered = loader.load_many_ordered([3, 4]);
         let mut unpolled = loader.load(5);
-        assert!(poll_once(&mut parked, &waker).is_pending());
-        assert!(poll_once(&mut many, &waker).is_pending());
-        assert!(poll_once(&mut ordered, &waker).is_pending());
+        assert!(poll_once(&mut parked, &one_waker).is_pending());
+        assert!(poll_once(&mut many, &many_waker).is_pending());
+        assert!(poll_once(&mut ordered, &ordered_waker).is_pending());
 
         drop(loader);
         assert_eq!(
-            wake.wakes.load(Ordering::SeqCst),
-            3,
-            "caching={caching}: parked loads were not woken when their loader was dropped"
+            one_counter.wakes.load(Ordering::SeqCst),
+            1,
+            "caching={caching}: parked LoadFuture was not woken when its loader was dropped"
         );
-        expect_abort_panic(&mut parked, &waker);
-        expect_abort_panic(&mut many, &waker);
-        expect_abort_panic(&mut ordered, &waker);
-        expect_abort_panic(&mut unpolled, &waker);
+        assert_eq!(
+            many_counter.wakes.load(Ordering::SeqCst),
+            1,
+            "caching={caching}: parked LoadManyFuture was not woken when its loader was dropped"
+        );
+        assert_eq!(
+            ordered_counter.wakes.load(Ordering::SeqCst),
+            1,
+            "caching={caching}: parked LoadManyOrderedFuture was not woken when its loader was dropped"
+        );
+        expect_abort_panic(&mut parked, &one_waker);
+        expect_abort_panic(&mut many, &many_waker);
+        expect_abort_panic(&mut ordered, &ordered_waker);
+        expect_abort_panic(&mut unpolled, &one_waker);
+    }
+}
+
+#[test]
+fn deduplicated_same_waker_wakes_once_and_survives_partial_drop() {
+    for caching in [true, false] {
+        let loader = DataLoader::with_config(Identity, LoaderConfig::new().caching(caching));
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut a = loader.load(1);
+        let mut b = loader.load(2);
+        let mut c = loader.load(3);
+        assert!(poll_once(&mut a, &waker).is_pending());
+        assert!(poll_once(&mut b, &waker).is_pending());
+        assert!(poll_once(&mut c, &waker).is_pending());
+
+        // Dropping two of the three futures must keep the shared waker registered for `c`.
+        drop(a);
+        drop(b);
+        drop(loader);
+        assert_eq!(
+            wake.wakes.load(Ordering::SeqCst),
+            1,
+            "caching={caching}: surviving waiter was not woken once"
+        );
+        expect_abort_panic(&mut c, &waker);
     }
 }
 

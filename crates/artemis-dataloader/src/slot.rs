@@ -24,6 +24,12 @@ use crate::lifecycle::{WaiterEffect, WaiterEvent, WaiterPhase, waiter_transition
 pub(crate) struct Batch<V, E> {
     fast_outcome: OnceLock<FastOutcome<V, E>>,
     chunked: OnceLock<Box<ChunkedOutcome<V, E>>>,
+    /// `0` when `max_batch_size` is `None` (every slot resolves together),
+    /// otherwise `max_batch_size.max(1)` clamped to `u32::MAX` so parked
+    /// waiters can be grouped by chunk before `init_chunks` runs.
+    chunk_size: u32,
+    /// `chunk_size.trailing_zeros()` when `chunk_size` is a power of two, else `u8::MAX`.
+    chunk_shift: u8,
     has_waiters: AtomicBool,
     state: Mutex<BatchInner>,
 }
@@ -61,22 +67,120 @@ enum Outcome<T, E> {
     Aborted,
 }
 
+struct WaiterEntry {
+    id: NonZeroU32,
+    chunk_idx: u32,
+    count: u32,
+    waker: Waker,
+}
+
 struct BatchInner {
-    /// Waiters registered before their slot resolved: `(waiter_id, slot_idx, waker)`.
-    waiters: Vec<(NonZeroU32, u32, Waker)>,
+    /// Inline slot for the first distinct `(chunk_idx, Waker)` group. In the
+    /// common single-task GraphQL execution case all futures in a wave share
+    /// one `Waker` and collapse into this slot with zero heap allocations,
+    /// zero reallocs, one `Waker::clone`, and one `Waker::wake`.
+    first: Option<WaiterEntry>,
+    /// Overflow entries for additional distinct wakers or chunks.
+    extra: Vec<WaiterEntry>,
     next_waiter_id: u32,
 }
 
+impl BatchInner {
+    #[inline]
+    fn alloc_id(&mut self) -> NonZeroU32 {
+        let raw_id = self.next_waiter_id;
+        self.next_waiter_id = raw_id
+            .checked_add(1)
+            .expect("waiter id overflow in single batch");
+        NonZeroU32::new(raw_id).expect("waiter id starts at 1")
+    }
+
+    #[inline]
+    fn find_by_id_mut(&mut self, id: NonZeroU32) -> Option<&mut WaiterEntry> {
+        if let Some(f) = &mut self.first
+            && f.id == id
+        {
+            return Some(f);
+        }
+        self.extra.iter_mut().find(|e| e.id == id)
+    }
+
+    fn insert_waiter(&mut self, chunk_idx: u32, waker: &Waker) -> NonZeroU32 {
+        if let Some(f) = &mut self.first {
+            if f.chunk_idx == chunk_idx && f.count < u32::MAX && waker.will_wake(&f.waker) {
+                f.count += 1;
+                return f.id;
+            }
+        } else if self.extra.is_empty() {
+            let id = self.alloc_id();
+            self.first = Some(WaiterEntry {
+                id,
+                chunk_idx,
+                count: 1,
+                waker: waker.clone(),
+            });
+            return id;
+        }
+
+        // O(1) tail check handles sequential chunks on one task without scanning
+        // `extra` linearly when many distinct tasks park concurrently.
+        if let Some(last) = self.extra.last_mut()
+            && last.chunk_idx == chunk_idx
+            && last.count < u32::MAX
+            && waker.will_wake(&last.waker)
+        {
+            last.count += 1;
+            return last.id;
+        }
+
+        let id = self.alloc_id();
+        let entry = WaiterEntry {
+            id,
+            chunk_idx,
+            count: 1,
+            waker: waker.clone(),
+        };
+        if self.first.is_none() {
+            self.first = Some(entry);
+        } else {
+            self.extra.push(entry);
+        }
+        id
+    }
+}
+
 impl<V, E> Batch<V, E> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(chunk_size: usize) -> Self {
+        // Batches panic past `u32::MAX` slots, so any larger `max_batch_size`
+        // can never split a batch into multiple chunks (`chunk_size = 0`).
+        let chunk_size = u32::try_from(chunk_size).unwrap_or(0);
+        let chunk_shift = if chunk_size != 0 && chunk_size.is_power_of_two() {
+            u8::try_from(chunk_size.trailing_zeros()).expect("shift fits in u8")
+        } else {
+            u8::MAX
+        };
         Self {
             fast_outcome: OnceLock::new(),
             chunked: OnceLock::new(),
+            chunk_size,
+            chunk_shift,
             has_waiters: AtomicBool::new(false),
             state: Mutex::new(BatchInner {
-                waiters: Vec::new(),
+                first: None,
+                extra: Vec::new(),
                 next_waiter_id: 1,
             }),
+        }
+    }
+
+    #[inline]
+    fn chunk_of(&self, slot_idx: u32) -> u32 {
+        if self.chunk_size == 0 {
+            0
+        } else if self.chunk_shift != u8::MAX {
+            slot_idx >> self.chunk_shift
+        } else {
+            slot_idx / self.chunk_size
         }
     }
 
@@ -153,14 +257,17 @@ impl<V, E> Batch<V, E> {
     /// Publish that a waiter is about to re-check outcomes and register under
     /// `self.state`.
     ///
-    /// Pairs with [`Self::has_waiters_after_publish`] via full `SeqCst` fences on
-    /// both sides (Dekker pattern): on ARMv8.3+ (`FEAT_LRCPC`), `OnceLock::get`
-    /// compiles to `LDAPR` (`Acquire`), which can reorder ahead of a bare `STLR`
-    /// (`SeqCst` store) without an explicit `fence(Ordering::SeqCst)`.
+    /// Must be called with `self.state` held. Once `has_waiters` is `true`,
+    /// an earlier waiter already executed the `SeqCst` fence + `Acquire` outcome
+    /// check before releasing `self.state`; because `self.state` synchronizes
+    /// subsequent waiters with that earlier release, subsequent waiters can skip
+    /// the redundant `SeqCst` fence.
     #[inline]
-    fn mark_has_waiters(&self) {
-        self.has_waiters.store(true, Ordering::Relaxed);
-        fence(Ordering::SeqCst);
+    fn mark_has_waiters_locked(&self) {
+        if !self.has_waiters.load(Ordering::Relaxed) {
+            self.has_waiters.store(true, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+        }
     }
 
     /// Check whether any waiter may have registered after publishing an outcome
@@ -171,21 +278,28 @@ impl<V, E> Batch<V, E> {
         self.has_waiters.load(Ordering::Relaxed)
     }
 
+    fn wake_all_waiters(&self) {
+        let (first, extra) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (guard.first.take(), std::mem::take(&mut guard.extra))
+        };
+        if let Some(entry) = first {
+            entry.waker.wake();
+        }
+        for entry in extra {
+            entry.waker.wake();
+        }
+    }
+
     fn set_fast_outcome(&self, outcome: FastOutcome<V, E>) {
         if self.fast_outcome.set(outcome).is_err() {
             return;
         }
         if self.has_waiters_after_publish() {
-            let waiters = {
-                let mut guard = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::mem::take(&mut guard.waiters)
-            };
-            for (_, _, waker) in waiters {
-                waker.wake();
-            }
+            self.wake_all_waiters();
         }
     }
 
@@ -211,27 +325,19 @@ impl<V, E> Batch<V, E> {
         debug_assert!(was_unset, "Batch::init_chunks called more than once");
     }
 
-    /// Resolve a contiguous chunk `[start..start + values.len()]` in a multi-chunk batch
-    /// lock-free and wake only the waiters attached to that range.
-    pub(crate) fn resolve_chunk_ok(&self, chunk_idx: usize, start: usize, values: Vec<Option<V>>) {
-        let end = start + values.len();
-        self.set_chunk_outcome(chunk_idx, start, end, FastOutcome::Resolved(values));
+    /// Resolve a contiguous chunk in a multi-chunk batch lock-free and wake
+    /// only the waiters attached to `chunk_idx`.
+    pub(crate) fn resolve_chunk_ok(&self, chunk_idx: usize, values: Vec<Option<V>>) {
+        self.set_chunk_outcome(chunk_idx, FastOutcome::Resolved(values));
     }
 
-    /// Fail a contiguous chunk `[start..start + len]` in a multi-chunk batch
-    /// lock-free and wake waiters attached to that range.
-    pub(crate) fn resolve_chunk_err(&self, chunk_idx: usize, start: usize, len: usize, err: E) {
-        let end = start + len;
-        self.set_chunk_outcome(chunk_idx, start, end, FastOutcome::Failed(err));
+    /// Fail a contiguous chunk in a multi-chunk batch lock-free and wake
+    /// waiters attached to `chunk_idx`.
+    pub(crate) fn resolve_chunk_err(&self, chunk_idx: usize, err: E) {
+        self.set_chunk_outcome(chunk_idx, FastOutcome::Failed(err));
     }
 
-    fn set_chunk_outcome(
-        &self,
-        chunk_idx: usize,
-        start: usize,
-        end: usize,
-        outcome: FastOutcome<V, E>,
-    ) {
+    fn set_chunk_outcome(&self, chunk_idx: usize, outcome: FastOutcome<V, E>) {
         let Some(chunked) = self.chunked.get() else {
             return;
         };
@@ -239,14 +345,28 @@ impl<V, E> Batch<V, E> {
             return;
         }
         if self.has_waiters_after_publish() {
-            let to_wake = {
+            let chunk_u32 = u32::try_from(chunk_idx).expect("chunk index exceeds u32::MAX");
+            let (first, extra) = {
                 let mut guard = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                extract_range_waiters(&mut guard.waiters, start, end)
+                let first = if guard
+                    .first
+                    .as_ref()
+                    .is_some_and(|entry| entry.chunk_idx == chunk_u32)
+                {
+                    guard.first.take()
+                } else {
+                    None
+                };
+                let extra = extract_chunk_waiters(&mut guard.extra, chunk_u32);
+                (first, extra)
             };
-            for waker in to_wake {
+            if let Some(entry) = first {
+                entry.waker.wake();
+            }
+            for waker in extra {
                 waker.wake();
             }
         }
@@ -263,16 +383,7 @@ impl<V, E> Batch<V, E> {
                 let _ = slot.set(FastOutcome::Aborted);
             }
             if self.has_waiters_after_publish() {
-                let waiters = {
-                    let mut guard = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    std::mem::take(&mut guard.waiters)
-                };
-                for (_, _, waker) in waiters {
-                    waker.wake();
-                }
+                self.wake_all_waiters();
             }
             return;
         }
@@ -287,24 +398,31 @@ impl<V, E> Batch<V, E> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pos) = guard.waiters.iter().position(|(id, _, _)| *id == waiter_id) {
-            guard.waiters.swap_remove(pos);
+        if let Some(first) = &mut guard.first
+            && first.id == waiter_id
+        {
+            first.count -= 1;
+            if first.count == 0 {
+                guard.first = None;
+            }
+            return;
+        }
+        if let Some(pos) = guard.extra.iter().position(|e| e.id == waiter_id) {
+            guard.extra[pos].count -= 1;
+            if guard.extra[pos].count == 0 {
+                guard.extra.swap_remove(pos);
+            }
         }
     }
 }
 
-fn extract_range_waiters(
-    waiters: &mut Vec<(NonZeroU32, u32, Waker)>,
-    start: usize,
-    end: usize,
-) -> Vec<Waker> {
+fn extract_chunk_waiters(waiters: &mut Vec<WaiterEntry>, chunk_idx: u32) -> Vec<Waker> {
     let mut ready = Vec::new();
     let mut i = 0;
     while i < waiters.len() {
-        let slot_idx = waiters[i].1 as usize;
-        if slot_idx >= start && slot_idx < end {
-            let (_, _, waker) = waiters.swap_remove(i);
-            ready.push(waker);
+        if waiters[i].chunk_idx == chunk_idx {
+            let entry = waiters.swap_remove(i);
+            ready.push(entry.waker);
         } else {
             i += 1;
         }
@@ -399,7 +517,6 @@ fn polled_ordered_after_completion() -> ! {
     panic!("LoadManyOrderedFuture polled after completion")
 }
 
-#[cold]
 #[inline(never)]
 fn poll_pending_slow<V: Clone, E: Clone>(
     batch: &Batch<V, E>,
@@ -413,15 +530,16 @@ fn poll_pending_slow<V: Clone, E: Clone>(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     // Publish that a waiter is entering before re-checking outcomes.
-    batch.mark_has_waiters();
+    batch.mark_has_waiters_locked();
 
     if let Some(out) = batch.try_read_outcome(slot_idx) {
-        drop(guard);
-        waiter.settle(batch, slot_idx, WaiterEvent::Finish);
+        // `slot_idx` is published, so `Finish` is guaranteed a no-op by
+        // `PUBLISHED_FINISH_IS_NOOP`.
+        *waiter = Waiter::Unregistered;
         return Some(out);
     }
 
-    waiter.park(&mut guard, slot_idx, cx.waker());
+    waiter.park(&mut guard, batch.chunk_of(slot_idx), cx.waker());
     None
 }
 
@@ -451,7 +569,9 @@ where
             } => {
                 // Lock-free fast path for resolved single-chunk or chunked batches.
                 if let Some(out) = batch.try_read_outcome(*slot_idx) {
-                    waiter.settle(batch, *slot_idx, WaiterEvent::Finish);
+                    // `slot_idx` is published and a `LoadFuture` only ever parks
+                    // on its own `slot_idx`, so `Finish` is guaranteed a no-op
+                    // by `PUBLISHED_FINISH_IS_NOOP`.
                     self.inner = LoadFutureInner::Completed;
                     return Poll::Ready(out);
                 }
@@ -514,26 +634,26 @@ impl Waiter {
     }
 
     /// `WaiterEvent::Park`: the poll returns `Pending` and waits on
-    /// `slot_idx`. Called with the batch lock held; refreshes this future's
-    /// entry if the publisher has not taken it, else pushes a new one.
-    fn park(&mut self, guard: &mut BatchInner, slot_idx: u32, waker: &Waker) {
+    /// `chunk_idx`. Called with the batch lock held; refreshes this future's
+    /// entry if the publisher has not taken it, else joins or inserts one.
+    fn park(&mut self, guard: &mut BatchInner, chunk_idx: u32, waker: &Waker) {
         // Every phase parks the same way (checked at compile time by
         // `PARK_ALWAYS_REGISTERS`), so the phase is not computed here.
         if let Self::Registered(id) = *self
-            && let Some((_, existing_slot, existing_waker)) =
-                guard.waiters.iter_mut().find(|(wid, _, _)| *wid == id)
+            && let Some(existing) = guard.find_by_id_mut(id)
         {
-            *existing_slot = slot_idx;
-            existing_waker.clone_from(waker);
-            return;
+            if existing.chunk_idx == chunk_idx && waker.will_wake(&existing.waker) {
+                return;
+            }
+            if existing.count == 1 {
+                existing.chunk_idx = chunk_idx;
+                existing.waker.clone_from(waker);
+                return;
+            }
+            existing.count -= 1;
         }
 
-        let raw_id = guard.next_waiter_id;
-        guard.next_waiter_id = raw_id
-            .checked_add(1)
-            .expect("waiter id overflow in single batch");
-        let id = NonZeroU32::new(raw_id).expect("waiter id starts at 1");
-        guard.waiters.push((id, slot_idx, waker.clone()));
+        let id = guard.insert_waiter(chunk_idx, waker);
         *self = Self::Registered(id);
     }
 
@@ -598,6 +718,23 @@ const PARK_ALWAYS_REGISTERS: () = {
 };
 const _: () = PARK_ALWAYS_REGISTERS;
 
+/// `waiter_transition(Unregistered | RegisteredOnPublished, Finish)` is
+/// `(Unregistered, Nothing)`, which lets futures skip `Waiter::settle` once
+/// their parked slot (or `fast_outcome`) is known to be published.
+const _: () = {
+    let phases = [
+        WaiterPhase::Unregistered,
+        WaiterPhase::RegisteredOnPublished,
+    ];
+    let mut i = 0;
+    while i < phases.len() {
+        let (next, effect) = waiter_transition(phases[i], WaiterEvent::Finish);
+        assert!(matches!(next, WaiterPhase::Unregistered));
+        assert!(matches!(effect, WaiterEffect::Nothing));
+        i += 1;
+    }
+};
+
 /// A [`Waiter`] together with the slot it last parked on, for the
 /// single-batch multi-key futures, whose wait slot changes between polls.
 #[derive(Clone, Copy)]
@@ -614,12 +751,12 @@ impl SlotWaiter {
 
     fn park<V, E>(
         &mut self,
-        _batch: &Batch<V, E>,
+        batch: &Batch<V, E>,
         guard: &mut BatchInner,
         slot_idx: u32,
         waker: &Waker,
     ) {
-        self.waiter.park(guard, slot_idx, waker);
+        self.waiter.park(guard, batch.chunk_of(slot_idx), waker);
         self.slot = slot_idx;
     }
 
@@ -812,7 +949,7 @@ where
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters();
+    batch.mark_has_waiters_locked();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_contiguous_fast(outcome, start_slot, keys);
@@ -892,7 +1029,7 @@ where
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters();
+    batch.mark_has_waiters_locked();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_indexed_fast(outcome, entries, results);
@@ -991,14 +1128,22 @@ where
                 keys,
                 waiter,
             } => {
-                let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
-                    Poll::Ready(resolve_contiguous_fast(outcome, *start_slot, keys))
+                let (outcome_poll, fast) = if let Some(outcome) = batch.fast_outcome.get() {
+                    (
+                        Poll::Ready(resolve_contiguous_fast(outcome, *start_slot, keys)),
+                        true,
+                    )
                 } else {
-                    poll_many_contiguous_slow(batch, *start_slot, keys, waiter, cx)
+                    (
+                        poll_many_contiguous_slow(batch, *start_slot, keys, waiter, cx),
+                        false,
+                    )
                 };
                 match outcome_poll {
                     Poll::Ready(outcome) => {
-                        waiter.settle(batch, WaiterEvent::Finish);
+                        if !fast {
+                            waiter.settle(batch, WaiterEvent::Finish);
+                        }
                         this.state = LoadManyState::Completed;
                         match outcome {
                             Outcome::Ok(map) => Poll::Ready(Ok(map)),
@@ -1015,14 +1160,22 @@ where
                 waiter,
                 results,
             } => {
-                let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
-                    Poll::Ready(resolve_indexed_fast(outcome, entries, results))
+                let (outcome_poll, fast) = if let Some(outcome) = batch.fast_outcome.get() {
+                    (
+                        Poll::Ready(resolve_indexed_fast(outcome, entries, results)),
+                        true,
+                    )
                 } else {
-                    poll_many_indexed_slow(batch, entries, waiter, results, cx)
+                    (
+                        poll_many_indexed_slow(batch, entries, waiter, results, cx),
+                        false,
+                    )
                 };
                 match outcome_poll {
                     Poll::Ready(outcome) => {
-                        waiter.settle(batch, WaiterEvent::Finish);
+                        if !fast {
+                            waiter.settle(batch, WaiterEvent::Finish);
+                        }
                         let map = if matches!(outcome, Outcome::Ok(())) {
                             std::mem::take(results)
                         } else {
@@ -1081,7 +1234,15 @@ pub(crate) enum LoadManyOrderedState<V, E> {
         len: u32,
         waiter: SlotWaiter,
     },
-    /// All pending entries belong to a single [`Batch`], mixed with ready hits or duplicates.
+    /// All entries are pending slots (possibly non-contiguous or duplicated) in a single
+    /// [`Batch`], with no pre-resolved cache hits. Stores compact 4-byte slot indices instead
+    /// of `OrderedSlot<V>`.
+    SingleSlots {
+        batch: Arc<Batch<V, E>>,
+        slots: Vec<u32>,
+        waiter: SlotWaiter,
+    },
+    /// All pending entries belong to a single [`Batch`], mixed with ready cache hits.
     SingleIndexed {
         batch: Arc<Batch<V, E>>,
         entries: Vec<OrderedSlot<V>>,
@@ -1115,6 +1276,7 @@ impl<V, E> Drop for LoadManyOrderedFuture<V, E> {
     fn drop(&mut self) {
         match &mut self.state {
             LoadManyOrderedState::SingleContiguous { batch, waiter, .. }
+            | LoadManyOrderedState::SingleSlots { batch, waiter, .. }
             | LoadManyOrderedState::SingleIndexed { batch, waiter, .. } => {
                 waiter.settle(batch, WaiterEvent::Drop);
             }
@@ -1141,6 +1303,94 @@ fn resolve_ordered_contiguous_fast<V: Clone, E: Clone>(
         FastOutcome::Failed(err) => Outcome::Err(err.clone()),
         FastOutcome::Aborted => Outcome::Aborted,
     }
+}
+
+#[inline]
+fn resolve_ordered_slots_fast<V: Clone, E: Clone>(
+    outcome: &FastOutcome<V, E>,
+    slots: &[u32],
+) -> Outcome<Vec<Option<V>>, E> {
+    match outcome {
+        FastOutcome::Resolved(values) => Outcome::Ok(
+            slots
+                .iter()
+                .map(|&idx| values[idx as usize].clone())
+                .collect(),
+        ),
+        FastOutcome::Failed(err) => Outcome::Err(err.clone()),
+        FastOutcome::Aborted => Outcome::Aborted,
+    }
+}
+
+#[cold]
+fn poll_ordered_slots_slow<V: Clone, E: Clone>(
+    batch: &Arc<Batch<V, E>>,
+    slots: &[u32],
+    waiter: &mut SlotWaiter,
+    cx: &mut Context<'_>,
+) -> Poll<Outcome<Vec<Option<V>>, E>> {
+    let try_chunked = || -> Outcome<Result<Vec<Option<V>>, u32>, E> {
+        if let Some(chunked) = batch.chunked.get() {
+            for &slot_idx in slots {
+                let (chunk_idx, _) = chunked.split_index(slot_idx as usize);
+                match chunked.chunks[chunk_idx].get() {
+                    Some(FastOutcome::Resolved(_)) => {}
+                    Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
+                    Some(FastOutcome::Aborted) => return Outcome::Aborted,
+                    None => return Outcome::Ok(Err(slot_idx)),
+                }
+            }
+            let mut out = Vec::with_capacity(slots.len());
+            for &slot_idx in slots {
+                let (chunk_idx, in_chunk) = chunked.split_index(slot_idx as usize);
+                if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() {
+                    out.push(vals[in_chunk].clone());
+                }
+            }
+            return Outcome::Ok(Ok(out));
+        }
+        Outcome::Ok(Err(slots[0]))
+    };
+
+    if batch.chunked.get().is_some() {
+        match try_chunked() {
+            Outcome::Ok(Ok(out)) => return Poll::Ready(Outcome::Ok(out)),
+            Outcome::Err(err) => return Poll::Ready(Outcome::Err(err)),
+            Outcome::Aborted => return Poll::Ready(Outcome::Aborted),
+            Outcome::Ok(Err(_)) => {}
+        }
+    }
+
+    let mut guard = batch
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    batch.mark_has_waiters_locked();
+
+    if let Some(outcome) = batch.fast_outcome.get() {
+        let res = resolve_ordered_slots_fast(outcome, slots);
+        drop(guard);
+        return Poll::Ready(res);
+    }
+
+    let wait_slot = match try_chunked() {
+        Outcome::Ok(Ok(out)) => {
+            drop(guard);
+            return Poll::Ready(Outcome::Ok(out));
+        }
+        Outcome::Err(err) => {
+            drop(guard);
+            return Poll::Ready(Outcome::Err(err));
+        }
+        Outcome::Aborted => {
+            drop(guard);
+            return Poll::Ready(Outcome::Aborted);
+        }
+        Outcome::Ok(Err(slot)) => slot,
+    };
+
+    waiter.park(batch, &mut guard, wait_slot, cx.waker());
+    Poll::Pending
 }
 
 #[inline]
@@ -1214,7 +1464,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters();
+    batch.mark_has_waiters_locked();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_contiguous_fast(outcome, start_slot, len);
@@ -1289,7 +1539,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
         .state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters();
+    batch.mark_has_waiters_locked();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_indexed_fast(outcome, entries);
@@ -1341,6 +1591,7 @@ where
 {
     type Output = Result<Vec<Option<V>>, E>;
 
+    #[allow(clippy::too_many_lines)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         match &mut this.state {
@@ -1358,14 +1609,50 @@ where
                 len,
                 waiter,
             } => {
-                let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
-                    Poll::Ready(resolve_ordered_contiguous_fast(outcome, *start_slot, *len))
+                let (outcome_poll, fast) = if let Some(outcome) = batch.fast_outcome.get() {
+                    (
+                        Poll::Ready(resolve_ordered_contiguous_fast(outcome, *start_slot, *len)),
+                        true,
+                    )
                 } else {
-                    poll_ordered_contiguous_slow(batch, *start_slot, *len, waiter, cx)
+                    (
+                        poll_ordered_contiguous_slow(batch, *start_slot, *len, waiter, cx),
+                        false,
+                    )
                 };
                 match outcome_poll {
                     Poll::Ready(outcome) => {
-                        waiter.settle(batch, WaiterEvent::Finish);
+                        if !fast {
+                            waiter.settle(batch, WaiterEvent::Finish);
+                        }
+                        this.state = LoadManyOrderedState::Completed;
+                        match outcome {
+                            Outcome::Ok(v) => Poll::Ready(Ok(v)),
+                            Outcome::Err(err) => Poll::Ready(Err(err)),
+                            Outcome::Aborted => aborted(),
+                        }
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            LoadManyOrderedState::SingleSlots {
+                batch,
+                slots,
+                waiter,
+            } => {
+                let (outcome_poll, fast) = if let Some(outcome) = batch.fast_outcome.get() {
+                    (
+                        Poll::Ready(resolve_ordered_slots_fast(outcome, slots)),
+                        true,
+                    )
+                } else {
+                    (poll_ordered_slots_slow(batch, slots, waiter, cx), false)
+                };
+                match outcome_poll {
+                    Poll::Ready(outcome) => {
+                        if !fast {
+                            waiter.settle(batch, WaiterEvent::Finish);
+                        }
                         this.state = LoadManyOrderedState::Completed;
                         match outcome {
                             Outcome::Ok(v) => Poll::Ready(Ok(v)),
@@ -1381,14 +1668,19 @@ where
                 entries,
                 waiter,
             } => {
-                let outcome_poll = if let Some(outcome) = batch.fast_outcome.get() {
-                    Poll::Ready(resolve_ordered_indexed_fast(outcome, entries))
+                let (outcome_poll, fast) = if let Some(outcome) = batch.fast_outcome.get() {
+                    (
+                        Poll::Ready(resolve_ordered_indexed_fast(outcome, entries)),
+                        true,
+                    )
                 } else {
-                    poll_ordered_indexed_slow(batch, entries, waiter, cx)
+                    (poll_ordered_indexed_slow(batch, entries, waiter, cx), false)
                 };
                 match outcome_poll {
                     Poll::Ready(outcome) => {
-                        waiter.settle(batch, WaiterEvent::Finish);
+                        if !fast {
+                            waiter.settle(batch, WaiterEvent::Finish);
+                        }
                         this.state = LoadManyOrderedState::Completed;
                         match outcome {
                             Outcome::Ok(v) => Poll::Ready(Ok(v)),
