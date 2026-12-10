@@ -2,6 +2,7 @@
 //! enums, input objects (`@oneOf` included), and serialized output results.
 
 use std::fmt;
+use std::sync::Arc;
 
 use artemis_parser as ast;
 
@@ -35,8 +36,7 @@ pub fn coerce_variable_values(
             continue;
         }
 
-        let has_value = raw_variables.contains_key(var_name);
-        if !has_value {
+        let Some(raw_val) = raw_variables.get_str(var_name) else {
             if let Some(default_ast) = &var_def.default_value {
                 match coerce_ast_value(schema, default_ast, &var_type, &OrderedMap::new()) {
                     Ok(val) => {
@@ -60,11 +60,7 @@ pub fn coerce_variable_values(
                 );
             }
             continue;
-        }
-
-        let raw_val = raw_variables
-            .get(var_name)
-            .expect("contains_key checked above");
+        };
         if raw_val.is_null() {
             if var_type.is_non_null() {
                 errors.push(
@@ -148,7 +144,7 @@ pub fn coerce_argument_values(
             Some(node) => match &node.value.kind {
                 ast::ValueKind::Variable(var_name) => {
                     let vname = var_name.as_str();
-                    if let Some(val) = variables.get(vname) {
+                    if let Some(val) = variables.get_str(vname) {
                         if val.is_null() && arg_def.ty.is_non_null() {
                             let mut err = GraphQLError::new(format!(
                                 "Argument \"{arg_name}\" of non-null type \"{}\" must not be null.",
@@ -360,7 +356,7 @@ where
                     .map_err(|e| vec![format!("{} at {path}.", e.message)]),
                 TypeDef::Enum(enum_ty) => match value {
                     Value::String(s) | Value::Enum(s) => {
-                        if enum_ty.values.contains_key(s) {
+                        if enum_ty.values.contains_str(s) {
                             Ok(Value::Enum(s.clone()))
                         } else {
                             Err(vec![format!(
@@ -383,46 +379,98 @@ where
                     };
                     let mut errors = Vec::new();
                     for (k, _) in obj {
-                        if !input_obj.fields.contains_key(k) {
+                        if !input_obj.fields.contains_str(k) {
                             errors.push(format!(
                                 "Field \"{k}\" is not defined by type \"{}\" at {path}.",
                                 input_obj.name
                             ));
                         }
                     }
-                    let mut out = OrderedMap::with_capacity(input_obj.fields.len());
-                    for (fname, fdef) in &input_obj.fields {
-                        match obj.get(fname) {
-                            None => match resolve_default(&input_obj.name, fname) {
-                                Ok(Some(default_val)) => {
-                                    out.insert(fname.clone(), default_val);
-                                }
-                                Ok(None) => {
-                                    if fdef.ty.is_non_null() {
-                                        errors.push(format!(
-                                            "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
-                                            fdef.ty
-                                        ));
+                    let coerced_map = if input_obj.fields.len() <= crate::map::INDEX_THRESHOLD {
+                        let mut staged: [Option<(String, Value)>; crate::map::INDEX_THRESHOLD] =
+                            std::array::from_fn(|_| None);
+                        let mut count = 0usize;
+                        for (fname, fdef) in &input_obj.fields {
+                            match obj.get_str(fname) {
+                                None => match resolve_default(&input_obj.name, fname) {
+                                    Ok(Some(default_val)) => {
+                                        staged[count] = Some((fname.clone(), default_val));
+                                        count += 1;
                                     }
-                                }
-                                Err(msg) => errors.push(msg),
-                            },
-                            Some(val) => {
-                                match coerce_input_value_inner(
-                                    schema,
-                                    val,
-                                    &fdef.ty,
-                                    CoercePath::Field(&path, fname),
-                                    resolve_default,
-                                ) {
-                                    Ok(coerced) => {
-                                        out.insert(fname.clone(), coerced);
+                                    Ok(None) => {
+                                        if fdef.ty.is_non_null() {
+                                            errors.push(format!(
+                                                "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
+                                                fdef.ty
+                                            ));
+                                        }
                                     }
-                                    Err(mut e) => errors.append(&mut e),
+                                    Err(msg) => errors.push(msg),
+                                },
+                                Some(val) => {
+                                    match coerce_input_value_inner(
+                                        schema,
+                                        val,
+                                        &fdef.ty,
+                                        CoercePath::Field(&path, fname),
+                                        resolve_default,
+                                    ) {
+                                        Ok(coerced) => {
+                                            staged[count] = Some((fname.clone(), coerced));
+                                            count += 1;
+                                        }
+                                        Err(mut e) => errors.append(&mut e),
+                                    }
                                 }
                             }
                         }
-                    }
+                        if errors.is_empty() && count > 0 {
+                            let data: Arc<[(String, Value)]> = staged[..count]
+                                .iter_mut()
+                                .map(|slot| slot.take().expect("staged[..count] populated"))
+                                .collect();
+                            Some(OrderedMap::from_shared_unique(data))
+                        } else if errors.is_empty() {
+                            Some(OrderedMap::new())
+                        } else {
+                            None
+                        }
+                    } else {
+                        let mut out = OrderedMap::with_capacity(input_obj.fields.len());
+                        for (fname, fdef) in &input_obj.fields {
+                            match obj.get_str(fname) {
+                                None => match resolve_default(&input_obj.name, fname) {
+                                    Ok(Some(default_val)) => {
+                                        out.push_unique(fname.clone(), default_val);
+                                    }
+                                    Ok(None) => {
+                                        if fdef.ty.is_non_null() {
+                                            errors.push(format!(
+                                                "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
+                                                fdef.ty
+                                            ));
+                                        }
+                                    }
+                                    Err(msg) => errors.push(msg),
+                                },
+                                Some(val) => {
+                                    match coerce_input_value_inner(
+                                        schema,
+                                        val,
+                                        &fdef.ty,
+                                        CoercePath::Field(&path, fname),
+                                        resolve_default,
+                                    ) {
+                                        Ok(coerced) => {
+                                            out.push_unique(fname.clone(), coerced);
+                                        }
+                                        Err(mut e) => errors.append(&mut e),
+                                    }
+                                }
+                            }
+                        }
+                        if errors.is_empty() { Some(out) } else { None }
+                    };
                     if input_obj.is_one_of {
                         if obj.len() != 1 {
                             errors.push(format!(
@@ -439,7 +487,9 @@ where
                         }
                     }
                     if errors.is_empty() {
-                        Ok(Value::Object(out))
+                        Ok(Value::Object(
+                            coerced_map.expect("populated when errors.is_empty()"),
+                        ))
                     } else {
                         Err(errors)
                     }

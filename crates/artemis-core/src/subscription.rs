@@ -1409,17 +1409,35 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
 /// `schema` is anything that dereferences to a [`Schema`]: `&Schema` (the
 /// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
 /// is `'static` and can be moved to another task).
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn subscribe<'s, S>(schema: S, mut request: ExecutionRequest) -> SubscribeResult<'s>
+#[allow(clippy::result_large_err)]
+pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let event_timeout = request.timeout;
-    let timer = request.timer.clone();
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        return subscribe_timed(schema, request, budget).await;
+    }
+    let mut no_cancel = None;
+    subscribe_inner(schema, request, None, None, None, &mut no_cancel).await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::result_large_err)]
+fn subscribe_timed<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+    budget: TimeoutBudget,
+) -> BoxFuture<'s, SubscribeResult<'s>>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    Box::pin(async move {
         if budget.is_expired() {
             return Err(request_timeout_response());
         }
+        let event_timeout = request.timeout;
+        let timer = request.timer.clone();
         let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
         request.data.insert(cancellation);
         let setup_timer = timer.clone();
@@ -1433,7 +1451,7 @@ where
             &mut cancel_slot,
         );
         let result = TimeoutFuture::new(setup, budget, setup_timer).await;
-        return match result {
+        match result {
             Ok(Ok(stream)) => {
                 if let Some(mut guard) = cancel_slot {
                     if guard.is_cancelled() {
@@ -1460,10 +1478,8 @@ where
                 }
                 Err(request_timeout_response())
             }
-        };
-    }
-    let mut no_cancel = None;
-    subscribe_inner(schema, request, None, event_timeout, timer, &mut no_cancel).await
+        }
+    })
 }
 
 #[allow(clippy::result_large_err, clippy::too_many_lines)]

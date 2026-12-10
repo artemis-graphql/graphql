@@ -30,7 +30,7 @@ use crate::introspection::{
     resolve_introspection_field,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
-use crate::map::OrderedMap;
+use crate::map::{OrderedMap, fast_str_eq};
 use crate::resolver::{
     BorrowedPathSeg, BoxFuture, FieldEntry, FieldEntryKind, FieldResolver, OwnedFieldNodes,
     OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolvedLookup,
@@ -39,7 +39,8 @@ use crate::resolver::{
 };
 use crate::subscription::EventScope;
 use crate::timeout::{
-    CancelGuard, Cancellation, TimeoutFuture, Timer, request_timeout_response, resolve_timeout,
+    CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
+    resolve_timeout,
 };
 use crate::types::{
     EnumType, FieldDef, ObjectType, ScalarType, Schema, TypeDef, TypeRef, is_introspection_type,
@@ -937,7 +938,7 @@ impl ExecutionResponse {
     /// assert_eq!(frame, r#"{"payload":{"errors":[{"message":"nope"}]}}"#);
     /// ```
     pub fn write_json(&self, out: &mut String) {
-        self.write_json_to(JsonSink::new(out));
+        crate::value::with_json_sink(out, |sink| self.write_json_to(sink));
     }
 
     /// Emit this response as compact UTF-8 JSON chunks passed to `write`
@@ -954,10 +955,20 @@ impl ExecutionResponse {
     /// assert_eq!(bytes, br#"data: {"errors":[{"message":"nope"}]}"#);
     /// ```
     pub fn write_json_bytes(&self, write: impl FnMut(&[u8])) {
-        self.write_json_to(JsonSink::new(crate::value::FnOut(write)));
+        crate::value::with_json_sink(crate::value::FnOut(write), |sink| self.write_json_to(sink));
     }
 
-    fn write_json_to<O: crate::value::JsonOut>(&self, mut sink: JsonSink<O>) {
+    fn write_json_to<O: crate::value::JsonOut>(&self, sink: &mut JsonSink<'_, O>) {
+        if self.errors.is_empty() && self.incremental.is_none() && self.extensions.is_empty() {
+            if let Some(data) = &self.data {
+                sink.push_str("{\"data\":");
+                sink.write_value(data);
+                sink.push_ascii(b'}');
+            } else {
+                sink.push_str("{}");
+            }
+            return;
+        }
         sink.push_ascii(b'{');
         let mut first = true;
         if !self.errors.is_empty() {
@@ -967,7 +978,7 @@ impl ExecutionResponse {
                 if i > 0 {
                     sink.push_ascii(b',');
                 }
-                err.write_json_into(&mut sink);
+                err.write_json_into(sink);
             }
             sink.push_ascii(b']');
         }
@@ -980,7 +991,7 @@ impl ExecutionResponse {
             sink.write_value(data);
         }
         if let Some(parts) = &self.incremental {
-            parts.write_json(&mut sink, first);
+            parts.write_json(sink, first);
             first = false;
         }
         if !self.extensions.is_empty() {
@@ -988,7 +999,7 @@ impl ExecutionResponse {
                 sink.push_ascii(b',');
             }
             sink.push_str("\"extensions\":{");
-            for (i, (k, v)) in self.extensions.as_slice().iter().enumerate() {
+            for (i, (k, v)) in self.extensions.iter().enumerate() {
                 if i > 0 {
                     sink.push_ascii(b',');
                 }
@@ -998,7 +1009,6 @@ impl ExecutionResponse {
             sink.push_ascii(b'}');
         }
         sink.push_ascii(b'}');
-        sink.finish();
     }
 }
 
@@ -1532,6 +1542,48 @@ impl<'a> ActivePathBuf<'a> {
     fn from_path_node(node: PathNode<'_, 'a>) -> Self {
         let saved = node.to_saved();
         Self::from_saved(&saved)
+    }
+
+    /// Update this buffer in place to match `saved`, reusing existing `String`
+    /// allocations when the field-name segments match (e.g. sibling list items
+    /// differing only in their index segment).
+    fn set_from_saved(&mut self, saved: &SavedPath<'a>) {
+        let slice = saved.as_slice();
+        if self.borrowed.len() == slice.len() {
+            let mut all_fields_match = true;
+            for (cur, &want) in self.borrowed.iter().zip(slice.iter()) {
+                match (cur, want) {
+                    (BorrowedPathSeg::Field(a), BorrowedPathSeg::Field(b)) if *a == b => {}
+                    (BorrowedPathSeg::Index(_), BorrowedPathSeg::Index(_)) => {}
+                    _ => {
+                        all_fields_match = false;
+                        break;
+                    }
+                }
+            }
+            if all_fields_match {
+                for (i, &want) in slice.iter().enumerate() {
+                    if let BorrowedPathSeg::Index(idx) = want {
+                        self.segments[i] = PathSegment::Index(idx);
+                        self.borrowed[i] = BorrowedPathSeg::Index(idx);
+                    }
+                }
+                return;
+            }
+        }
+        while let Some(seg) = self.segments.pop() {
+            if let PathSegment::Field(mut s) = seg {
+                s.clear();
+                self.spare_strings.push(s);
+            }
+        }
+        self.borrowed.clear();
+        for &seg in slice {
+            match seg {
+                BorrowedPathSeg::Field(name) => self.push_field(name),
+                BorrowedPathSeg::Index(idx) => self.push_index(idx),
+            }
+        }
     }
 
     #[inline]
@@ -2201,26 +2253,180 @@ fn start_execute_instrumented(
 }
 
 /// Parse, validate, and execute a GraphQL [`ExecutionRequest`] against a [`Schema`].
+#[allow(clippy::too_many_lines)]
 pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        return execute_timed(schema, request, budget).await;
+    }
+    let (states, masks) = if request.has_instrumentations() {
+        let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
+        if masks.active.intersects(
+            InstrumentationPhases::REQUEST
+                .union(InstrumentationPhases::EXECUTE)
+                .union(InstrumentationPhases::FIELD),
+        ) {
+            match start_execute_instrumented(schema, request, masks) {
+                StartExecute::Uninstrumented(req) => {
+                    request = req;
+                    (None, PhaseMasks::EMPTY)
+                }
+                StartExecute::ParseValidateOnly(req, states, masks) => {
+                    request = req;
+                    (Some(states), masks)
+                }
+                StartExecute::ShortCircuit(response) => return response,
+                StartExecute::Instrumented(fut) => return fut.await,
+            }
+        } else {
+            (None, masks)
+        }
+    } else {
+        (None, PhaseMasks::EMPTY)
+    };
+
+    let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
+    let (doc, validated_by) = match parse_request(schema, &request, states_ref, masks) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    if let Some(cancel) = request.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
+    let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
+    let insts = if has_validate {
+        request.effective_instrumentations()
+    } else {
+        &[]
+    };
+    let prepared = match prepare_operation_parts(
+        schema,
+        &doc,
+        doc.as_arc(),
+        Some(&request.query),
+        request.operation_name.as_deref(),
+        &request.variables,
+        &request.extensions,
+        &request.data,
+        insts,
+        request.validate,
+        request.max_depth,
+        request.allowed_operations,
+        validated_by,
+        states_ref,
+        has_validate,
+        masks.validate,
+    ) {
+        Ok(prepared) => prepared,
+        Err(response) => return response,
+    };
+    drop(states);
+    if prepared.operation.operation_type == ast::OperationType::Subscription {
+        return ExecutionResponse::from_errors(vec![GraphQLError::new(SUBSCRIPTION_NEEDS_STREAM)]);
+    }
+    let root_type = schema
+        .root_type(prepared.operation.operation_type)
+        .expect("prepare_operation checked the root type");
+    let ctx = ExecCtx {
+        schema,
+        source: Some(&request.query),
+        operation: prepared.operation,
+        fragments: &prepared.fragments,
+        variables: &prepared.variables,
+        data: &request.data,
+        root_field_local: None,
+        extensions: &request.extensions,
+        request_resolvers: request.resolvers.as_deref(),
+        instrumentations: &[],
+        request_states: &EMPTY_REQUEST_STATES,
+        field_mask: 0,
+        field_cb_mask: 0,
+        has_field_hooks: false,
+        has_field_callbacks: false,
+        has_field_wrappers: false,
+        execution_id: ExecutionId::NONE,
+        errors: ErrorSink::new(Some(&request.query)),
+        cancellation: request.data.get::<Cancellation>(),
+    };
+    if let Some(cancel) = ctx.cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
+    let serial = prepared.operation.operation_type == ast::OperationType::Mutation;
+    let data_result = {
+        let mut path = ExecPath::Lazy(PathNode::Root);
+        let step = execute_selection_set_step(
+            &ctx,
+            root_type,
+            ValueInput::Borrowed(&request.root_value),
+            &[&prepared.operation.selection_set],
+            &mut path,
+            &request.local_context,
+            serial,
+        );
+        match step {
+            StepResult::Ready(res) => res,
+            StepResult::Pending(exec_fut) => {
+                if let Some(dispatcher) = request.dispatcher.as_ref() {
+                    DispatchDriver::new(exec_fut, Arc::clone(dispatcher))
+                        .with_cancellation(ctx.cancellation.cloned())
+                        .await
+                } else {
+                    exec_fut.await
+                }
+            }
+        }
+    };
+    if let Some(cancel) = ctx.cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
+    let data = match data_result {
+        Ok(val) => Some(val),
+        Err(NullBubble) => Some(Value::Null),
+    };
+    ExecutionResponse {
+        data,
+        errors: ctx.errors.into_errors(),
+        extensions: OrderedMap::new(),
+        incremental: None,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn execute_timed(
+    schema: &Schema,
+    mut request: ExecutionRequest,
+    budget: TimeoutBudget,
+) -> BoxFuture<'_, ExecutionResponse> {
+    Box::pin(async move {
         if budget.is_expired() {
             return request_timeout_response();
         }
         let timer = request.timer.take();
         let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
         request.data.insert(cancellation);
-        return TimeoutFuture::with_cancel_guard(
+        TimeoutFuture::with_cancel_guard(
             execute_inner(schema, request),
             budget,
             timer,
             cancel_guard,
         )
         .await
-        .unwrap_or_else(|_| request_timeout_response());
-    }
-    execute_inner(schema, request).await
+        .unwrap_or_else(|_| request_timeout_response())
+    })
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
 async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
     let (states, masks) = if request.has_instrumentations() {
         let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
@@ -2293,24 +2499,74 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
-    let env = OperationEnv::uninstrumented(&request);
-    execute_operation_body(
+    let ctx = ExecCtx {
         schema,
-        Some(&request.query),
-        prepared.operation,
-        root_type,
-        &prepared.fragments,
-        &prepared.variables,
-        &env,
-        ValueInput::Borrowed(&request.root_value),
-        ExecutionId::NONE,
-        false,
-        false,
-        false,
-        0,
-        0,
-    )
-    .await
+        source: Some(&request.query),
+        operation: prepared.operation,
+        fragments: &prepared.fragments,
+        variables: &prepared.variables,
+        data: &request.data,
+        root_field_local: None,
+        extensions: &request.extensions,
+        request_resolvers: request.resolvers.as_deref(),
+        instrumentations: &[],
+        request_states: &EMPTY_REQUEST_STATES,
+        field_mask: 0,
+        field_cb_mask: 0,
+        has_field_hooks: false,
+        has_field_callbacks: false,
+        has_field_wrappers: false,
+        execution_id: ExecutionId::NONE,
+        errors: ErrorSink::new(Some(&request.query)),
+        cancellation: request.data.get::<Cancellation>(),
+    };
+    if let Some(cancel) = ctx.cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
+    let serial = prepared.operation.operation_type == ast::OperationType::Mutation;
+    let data_result = {
+        let mut path = ExecPath::Lazy(PathNode::Root);
+        let step = execute_selection_set_step(
+            &ctx,
+            root_type,
+            ValueInput::Borrowed(&request.root_value),
+            &[&prepared.operation.selection_set],
+            &mut path,
+            &request.local_context,
+            serial,
+        );
+        match step {
+            StepResult::Ready(res) => res,
+            StepResult::Pending(exec_fut) => {
+                if let Some(dispatcher) = request.dispatcher.as_ref() {
+                    DispatchDriver::new(exec_fut, Arc::clone(dispatcher))
+                        .with_cancellation(ctx.cancellation.cloned())
+                        .await
+                } else {
+                    exec_fut.await
+                }
+            }
+        }
+    };
+    if let Some(cancel) = ctx.cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return request_timeout_response();
+    }
+    let data = match data_result {
+        Ok(val) => Some(val),
+        Err(NullBubble) => Some(Value::Null),
+    };
+    ExecutionResponse {
+        data,
+        errors: ctx.errors.into_errors(),
+        extensions: OrderedMap::new(),
+        incremental: None,
+    }
 }
 
 #[cold]
@@ -2508,6 +2764,20 @@ pub async fn execute_document(
     request: &ExecutionRequest,
 ) -> ExecutionResponse {
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        return execute_document_timed(schema, document, request, budget).await;
+    }
+    execute_document_inner(schema, document, request).await
+}
+
+#[cold]
+#[inline(never)]
+fn execute_document_timed<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    request: &'a ExecutionRequest,
+    budget: TimeoutBudget,
+) -> BoxFuture<'a, ExecutionResponse> {
+    Box::pin(async move {
         if budget.is_expired() {
             return request_timeout_response();
         }
@@ -2534,16 +2804,15 @@ pub async fn execute_document(
             timer: None,
         };
         timed_req.data.insert(cancellation);
-        return TimeoutFuture::with_cancel_guard(
+        TimeoutFuture::with_cancel_guard(
             async move { execute_document_inner(schema, document, &timed_req).await },
             budget,
             request.timer.clone(),
             cancel_guard,
         )
         .await
-        .unwrap_or_else(|_| request_timeout_response());
-    }
-    execute_document_inner(schema, document, request).await
+        .unwrap_or_else(|_| request_timeout_response())
+    })
 }
 
 async fn execute_document_inner(
@@ -3843,7 +4112,24 @@ fn collect_compiled_fields<'a>(
     object_type: &'a ObjectType,
     selection_sets: &[&'a ast::SelectionSet],
 ) -> Vec<CollectedField<'a>> {
-    let est = selection_sets.first().map_or(0, |ss| ss.selections.len());
+    let est = selection_sets.first().map_or(0, |ss| {
+        let mut count = 0usize;
+        for sel in &ss.selections {
+            match sel {
+                ast::Selection::Field(_) => count += 1,
+                ast::Selection::InlineFragment(inf) => {
+                    count += inf.selection_set.selections.len();
+                }
+                ast::Selection::FragmentSpread(fs) => {
+                    count += ctx
+                        .fragments
+                        .get(fs.fragment_name.as_str())
+                        .map_or(1, |f| f.selection_set.selections.len());
+                }
+            }
+        }
+        count
+    });
     let mut out: Vec<CollectedField<'a>> = Vec::with_capacity(est);
     let mut index: Option<HashMap<&'a str, usize>> = None;
     let mut visited_frags = VisitedFrags::Empty;
@@ -5019,38 +5305,16 @@ impl<'a> OwnedCollectedField<'a> {
     }
 }
 
-/// Inline short-string equality avoiding libc `memcmp` PLT calls for
-/// GraphQL field and enum names (`<= 8` bytes cover almost all identifiers).
-#[inline]
-fn fast_str_eq(a: &str, b: &str) -> bool {
-    let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    let len = ab.len();
-    if len != bb.len() {
-        return false;
-    }
-    if len <= 8 {
-        if len >= 4 {
-            let a0 = u32::from_ne_bytes([ab[0], ab[1], ab[2], ab[3]]);
-            let b0 = u32::from_ne_bytes([bb[0], bb[1], bb[2], bb[3]]);
-            let a1 = u32::from_ne_bytes([ab[len - 4], ab[len - 3], ab[len - 2], ab[len - 1]]);
-            let b1 = u32::from_ne_bytes([bb[len - 4], bb[len - 3], bb[len - 2], bb[len - 1]]);
-            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
-        }
-        if len >= 2 {
-            let a0 = u16::from_ne_bytes([ab[0], ab[1]]);
-            let b0 = u16::from_ne_bytes([bb[0], bb[1]]);
-            return a0 == b0 && ab[len - 1] == bb[len - 1];
-        }
-        return len == 0 || ab[0] == bb[0];
-    }
-    ab == bb
-}
-
 #[inline]
 fn is_valid_enum_fast(enum_ty: &EnumType, s: &str) -> bool {
     let slice = enum_ty.values.as_slice();
     if slice.len() <= 12 {
-        slice.iter().any(|(k, _)| fast_str_eq(k, s))
+        for (k, _) in slice {
+            if fast_str_eq(k, s) {
+                return true;
+            }
+        }
+        false
     } else {
         enum_ty.values.contains_key(s)
     }
@@ -5243,19 +5507,374 @@ fn execute_all_leaf_entries_in_place<'a>(
     bubbled
 }
 
+/// Read-only hint lookup across the full slice `raw` (entries are never swapped).
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn find_entry_with_hint_ro(
+    raw: &[(String, Value)],
+    idx: usize,
+    field_name: &str,
+    hints: &mut [usize],
+) -> Option<usize> {
+    let h = hints.get(idx).copied().unwrap_or(idx);
+    if h < raw.len() && fast_str_eq(&raw[h].0, field_name) {
+        return Some(h);
+    }
+    find_entry_miss_ro(raw, idx, field_name, hints)
+}
+
+#[cold]
+#[inline(never)]
+fn find_entry_miss_ro(
+    raw: &[(String, Value)],
+    idx: usize,
+    field_name: &str,
+    hints: &mut [usize],
+) -> Option<usize> {
+    let pos = raw.iter().position(|(k, _)| fast_str_eq(k, field_name))?;
+    if let Some(slot) = hints.get_mut(idx) {
+        *slot = pos;
+    }
+    Some(pos)
+}
+
+/// Outcome of validating a shared read-only all-leaf object against `collected`.
+enum SharedLeafPlan {
+    Narrow {
+        start: u32,
+        end: u32,
+    },
+    Project {
+        indices: [u8; crate::map::PROJECTED_INLINE_CAP],
+        len: u8,
+    },
+    Empty,
+    Fallback,
+}
+
+/// Validate a shared read-only slice in a tight loop without touching `Arc`
+/// refcounts. Returns a plan that mutates `parent_map` in place when all fields
+/// are unaliased, present, and valid leaves.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn plan_all_leaf_shared(
+    active: &[(String, Value)],
+    start: usize,
+    end: usize,
+    collected: &[CollectedField<'_>],
+    hints: &mut [usize],
+    any_alias: bool,
+) -> SharedLeafPlan {
+    let n = collected.len();
+    if n == 0 {
+        return SharedLeafPlan::Empty;
+    }
+    if any_alias {
+        return SharedLeafPlan::Fallback;
+    }
+    let mut indices = [0u8; crate::map::PROJECTED_INLINE_CAP];
+    let can_project = n <= crate::map::PROJECTED_INLINE_CAP && end <= 256;
+    let mut first_abs = 0usize;
+    let mut contiguous = n <= crate::map::INDEX_THRESHOLD;
+    let active_len = active.len();
+    let has_hints = hints.len() >= n;
+
+    for (idx, cf) in collected.iter().enumerate() {
+        let h = if has_hints { hints[idx] } else { idx };
+        let rel_pos = if h < active_len && fast_str_eq(&active[h].0, cf.field_name) {
+            h
+        } else if let Some(pos) = find_entry_miss_ro(active, idx, cf.field_name, hints) {
+            pos
+        } else {
+            return SharedLeafPlan::Fallback;
+        };
+        if !is_valid_leaf_fast(cf.leaf_kind, &active[rel_pos].1) {
+            return SharedLeafPlan::Fallback;
+        }
+        let abs_pos = start + rel_pos;
+        if idx == 0 {
+            first_abs = abs_pos;
+        } else if abs_pos != first_abs + idx {
+            contiguous = false;
+        }
+        if can_project {
+            indices[idx] = abs_pos as u8;
+        }
+    }
+
+    if contiguous {
+        SharedLeafPlan::Narrow {
+            start: first_abs as u32,
+            end: (first_abs + n) as u32,
+        }
+    } else if can_project {
+        SharedLeafPlan::Project {
+            indices,
+            len: n as u8,
+        }
+    } else {
+        SharedLeafPlan::Fallback
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn execute_all_leaf_shared_slow<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &mut OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+) -> bool {
+    let Some((data, start, end)) = parent_map.as_shared_slice() else {
+        return parent_map.mutate_entries_unique(|raw| {
+            execute_all_leaf_entries_in_place(ctx, object_type, raw, collected, hints, path)
+        });
+    };
+    let active = &data[start..end];
+    let mut out = Vec::with_capacity(collected.len());
+    let mut bubbled = false;
+    for (idx, cf) in collected.iter().enumerate() {
+        if let Some(rel_pos) = find_entry_with_hint_ro(active, idx, cf.field_name, hints) {
+            let mut val = active[rel_pos].1.clone();
+            if !is_valid_leaf_fast(cf.leaf_kind, &val)
+                && finish_leaf_slow(ctx, object_type, cf, path, &mut val)
+            {
+                bubbled = true;
+            }
+            if !bubbled {
+                let key = if cf.is_aliased {
+                    cf.response_name.to_owned()
+                } else {
+                    active[rel_pos].0.clone()
+                };
+                out.push((key, val));
+            }
+        } else {
+            if cf.non_null {
+                push_non_null_error_for_field(ctx, object_type, cf, path);
+                bubbled = true;
+            }
+            if !bubbled {
+                out.push((cf.response_name.to_owned(), Value::Null));
+            }
+        }
+    }
+    if !bubbled {
+        *parent_map = OrderedMap::from_unique_entries(out);
+    }
+    bubbled
+}
+
+#[cold]
+#[inline(never)]
+fn finish_unique_shared_missing_slow<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    active: &mut [(String, Value)],
+    missing_idx: usize,
+    collected: &[CollectedField<'a>],
+    path: &mut ExecPath<'_, '_, 'a>,
+    mut bubbled: bool,
+) -> Option<OrderedMap<String, Value>> {
+    let n = collected.len();
+    let mut out = if bubbled {
+        Vec::new()
+    } else {
+        let mut v = Vec::with_capacity(n);
+        for entry in &mut active[..missing_idx] {
+            v.push(std::mem::replace(entry, (String::new(), Value::Null)));
+        }
+        v
+    };
+
+    let cf_missing = &collected[missing_idx];
+    if cf_missing.non_null {
+        push_non_null_error_for_field(ctx, object_type, cf_missing, path);
+        bubbled = true;
+    }
+    if !bubbled {
+        out.push((cf_missing.response_name.to_owned(), Value::Null));
+    }
+
+    let mut rem_start = missing_idx;
+    for cf in &collected[missing_idx + 1..] {
+        if let Some(rel) = active[rem_start..]
+            .iter()
+            .position(|(k, _)| fast_str_eq(k, cf.field_name))
+        {
+            let pos = rem_start + rel;
+            let (mut k, mut v) = std::mem::replace(&mut active[pos], (String::new(), Value::Null));
+            if pos != rem_start {
+                active.swap(rem_start, pos);
+            }
+            rem_start += 1;
+            if !is_valid_leaf_fast(cf.leaf_kind, &v)
+                && finish_leaf_slow(ctx, object_type, cf, path, &mut v)
+            {
+                bubbled = true;
+            }
+            if !bubbled {
+                if cf.is_aliased {
+                    k.clear();
+                    k.push_str(cf.response_name);
+                }
+                out.push((k, v));
+            }
+        } else {
+            if cf.non_null {
+                push_non_null_error_for_field(ctx, object_type, cf, path);
+                bubbled = true;
+            }
+            if !bubbled {
+                out.push((cf.response_name.to_owned(), Value::Null));
+            }
+        }
+    }
+
+    (!bubbled).then(|| OrderedMap::from_unique_entries(out))
+}
+
+/// Complete all-leaf default fields directly on `parent_map`, using in-place
+/// compaction for uniquely-owned maps (`Linear` or uniquely-owned `SharedSlice`)
+/// and zero-allocation, zero-refcount-churn slicing/projection for shared maps.
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+fn execute_all_leaf_map_in_place<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &mut OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    any_alias: bool,
+) -> bool {
+    match parent_map.leaf_access_mut() {
+        crate::map::LeafMapAccess::ReadOnlyShared { data, start, end } => {
+            match plan_all_leaf_shared(&data[start..end], start, end, collected, hints, any_alias) {
+                SharedLeafPlan::Narrow {
+                    start: new_start,
+                    end: new_end,
+                } => {
+                    parent_map.narrow_shared_slice(new_start, new_end);
+                    false
+                }
+                SharedLeafPlan::Project { indices, len } => {
+                    parent_map.convert_shared_to_projected(indices, len);
+                    false
+                }
+                SharedLeafPlan::Empty => {
+                    *parent_map = OrderedMap::new();
+                    false
+                }
+                SharedLeafPlan::Fallback => execute_all_leaf_shared_slow(
+                    ctx,
+                    object_type,
+                    parent_map,
+                    collected,
+                    hints,
+                    path,
+                ),
+            }
+        }
+        crate::map::LeafMapAccess::Owned(raw) => {
+            if raw.len() <= crate::map::INDEX_THRESHOLD
+                && collected.len() <= crate::map::INDEX_THRESHOLD
+            {
+                return execute_all_leaf_entries_in_place(
+                    ctx,
+                    object_type,
+                    raw,
+                    collected,
+                    hints,
+                    path,
+                );
+            }
+            parent_map.mutate_entries_unique(|raw| {
+                execute_all_leaf_entries_in_place(ctx, object_type, raw, collected, hints, path)
+            })
+        }
+        crate::map::LeafMapAccess::UniqueShared { slice, start, end } => {
+            let active = &mut slice[start as usize..*end as usize];
+            let n = collected.len();
+            if n <= active.len() {
+                let mut bubbled = false;
+                let mut replaced: Option<Option<OrderedMap<String, Value>>> = None;
+                for (idx, cf) in collected.iter().enumerate() {
+                    if let Some(pos) = find_entry_with_hint(active, idx, cf.field_name, hints) {
+                        if pos != idx {
+                            active.swap(idx, pos);
+                        }
+                        if cf.is_aliased {
+                            active[idx].0.clear();
+                            active[idx].0.push_str(cf.response_name);
+                        }
+                        if !is_valid_leaf_fast(cf.leaf_kind, &active[idx].1)
+                            && finish_leaf_slow(ctx, object_type, cf, path, &mut active[idx].1)
+                        {
+                            bubbled = true;
+                        }
+                    } else {
+                        replaced = Some(finish_unique_shared_missing_slow(
+                            ctx,
+                            object_type,
+                            active,
+                            idx,
+                            collected,
+                            path,
+                            bubbled,
+                        ));
+                        break;
+                    }
+                }
+                if let Some(maybe_map) = replaced {
+                    if let Some(map) = maybe_map {
+                        *parent_map = map;
+                        return false;
+                    }
+                    return true;
+                }
+                if !bubbled {
+                    for entry in &mut active[n..] {
+                        entry.0 = String::new();
+                        entry.1 = Value::Null;
+                    }
+                    *end = start + n as u32;
+                }
+                return bubbled;
+            }
+            parent_map.mutate_entries_unique(|raw| {
+                execute_all_leaf_entries_in_place(ctx, object_type, raw, collected, hints, path)
+            })
+        }
+        crate::map::LeafMapAccess::Other => parent_map.mutate_entries_unique(|raw| {
+            execute_all_leaf_entries_in_place(ctx, object_type, raw, collected, hints, path)
+        }),
+    }
+}
+
 fn execute_all_leaf_fields_owned<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
-    parent_map: OrderedMap<String, Value>,
+    mut parent_map: OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
 ) -> Result<Value, NullBubble> {
-    let mut raw = parent_map.into_entries();
-    if execute_all_leaf_entries_in_place(ctx, object_type, &mut raw, collected, hints, path) {
+    let any_alias = collected.iter().any(|cf| cf.is_aliased);
+    if execute_all_leaf_map_in_place(
+        ctx,
+        object_type,
+        &mut parent_map,
+        collected,
+        hints,
+        path,
+        any_alias,
+    ) {
         return Err(NullBubble);
     }
-    Ok(Value::Object(OrderedMap::from_unique_entries(raw)))
+    Ok(Value::Object(parent_map))
 }
 
 /// Out-of-line dispatch for owned [`Value::Typed`] parents so the recursive
@@ -5552,15 +6171,136 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
 fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
-    parent_map: OrderedMap<String, Value>,
+    mut parent_map: OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let has_inst = ctx.has_field_callbacks;
-    let mut raw = parent_map.into_entries();
+    if parent_map
+        .as_shared_slice()
+        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1)
+    {
+        let parent_val = Value::Object(parent_map);
+        return execute_compiled_fields_borrowed(
+            ctx,
+            object_type,
+            &parent_val,
+            collected,
+            path,
+            local,
+            false,
+        );
+    }
+
+    // In-place compaction on uniquely-owned `SharedSlice` (`strong_count == 1`)
+    // when no extra entries need pushing, avoiding a `Vec` allocation and clones.
+    if let Some((slice, start, end)) = parent_map.try_unique_shared_mut() {
+        let active = &mut slice[start as usize..*end as usize];
+        let n = collected.len();
+        if n <= active.len()
+            && (!HAS_TYPENAME || !collected.iter().any(|cf| cf.is_introspection))
+            && collected
+                .iter()
+                .all(|cf| active.iter().any(|(k, _)| fast_str_eq(k, cf.field_name)))
+        {
+            let mut bubbled = false;
+            let mut pending = PendingFutures::None;
+            for (idx, cf) in collected.iter().enumerate() {
+                let pos = find_entry_with_hint(active, idx, cf.field_name, hints)
+                    .expect("all fields verified present");
+                if pos != idx {
+                    active.swap(idx, pos);
+                }
+                if cf.is_aliased {
+                    active[idx].0.clear();
+                    active[idx].0.push_str(cf.response_name);
+                }
+                if !has_inst && !matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                    if !is_valid_leaf_fast(cf.leaf_kind, &active[idx].1)
+                        && finish_leaf_slow(ctx, object_type, cf, path, &mut active[idx].1)
+                    {
+                        bubbled = true;
+                    }
+                    continue;
+                }
+                let field_def = cf.field_def.expect("AllDefault guarantees field_def");
+                let raw_val = std::mem::replace(&mut active[idx].1, Value::Null);
+                let step = path.with_field(cf.response_name, |field_path| {
+                    let inst_states = if has_inst {
+                        let p = field_path.as_cow();
+                        let mut inst_ctx = FieldInstrumentationContext {
+                            execution_id: ctx.execution_id,
+                            parent_type: object_type,
+                            field_def,
+                            response_name: cf.response_name,
+                            path: p.as_ref(),
+                            has_custom_resolver: false,
+                            data: ctx.data,
+                            local_context: local,
+                            extensions: ctx.extensions,
+                            request_state: None,
+                        };
+                        InstStates::start(
+                            ctx.instrumentations,
+                            ctx.field_cb_mask,
+                            ctx.request_states,
+                            &mut inst_ctx,
+                        )
+                    } else {
+                        InstStates::None
+                    };
+                    let local_tree = RootFieldLocal::for_default_field(
+                        ctx.root_field_local,
+                        cf.field_name,
+                        || field_path.field_depth(),
+                    );
+                    finish_resolved_value_step(
+                        ctx,
+                        object_type,
+                        field_def,
+                        cf,
+                        field_path,
+                        local,
+                        inst_states,
+                        Ok((ValueInput::Owned(raw_val), local_tree)),
+                    )
+                });
+                match step {
+                    StepResult::Ready(FieldOutcome::Value(val)) => {
+                        active[idx].1 = val;
+                    }
+                    StepResult::Ready(FieldOutcome::Omit) => {}
+                    StepResult::Ready(FieldOutcome::NullBubble) => {
+                        bubbled = true;
+                    }
+                    StepResult::Pending(fut) => {
+                        pending.push(idx, fut);
+                    }
+                }
+            }
+            for entry in &mut active[n..] {
+                entry.0 = String::new();
+                entry.1 = Value::Null;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *end = start + n as u32;
+            }
+            if matches!(pending, PendingFutures::None) {
+                return StepResult::Ready(if bubbled {
+                    Err(NullBubble)
+                } else {
+                    Ok(Value::Object(parent_map))
+                });
+            }
+            return finalize_pending_futures(parent_map, bubbled, pending);
+        }
+    }
+
     let n = collected.len();
+    let mut raw = parent_map.into_entries_moving(n, || Value::Null);
     let mut bubbled = false;
     let mut pending = PendingFutures::None;
 
@@ -5764,7 +6504,8 @@ fn complete_detached_field_step<'a>(
     ctx: &'a ExecCtx<'a>,
     meta: &PendingListDetached<'a>,
     resolved: Result<ResolvedValue, crate::error::FieldError>,
-) -> StepResult<'a, FieldOutcome> {
+    shared_path_buf: &mut Option<ActivePathBuf<'a>>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
     let field_node = meta.field_nodes.first();
     let field_name = &meta.field_def.name;
     match resolved {
@@ -5773,9 +6514,9 @@ fn complete_detached_field_step<'a>(
                 field_err.into_graphql_error(ctx.location(field_node.span), meta.path.to_vec());
             ctx.push_error(gql_err);
             StepResult::Ready(if meta.field_def.ty.is_non_null() {
-                FieldOutcome::NullBubble
+                Err(NullBubble)
             } else {
-                FieldOutcome::Value(Value::Null)
+                Ok(Value::Null)
             })
         }
         Ok(ResolvedValue {
@@ -5793,27 +6534,42 @@ fn complete_detached_field_step<'a>(
                             field_node.span,
                             meta.path.to_vec(),
                         );
-                        return StepResult::Ready(FieldOutcome::NullBubble);
+                        return StepResult::Ready(Err(NullBubble));
                     }
-                    return StepResult::Ready(FieldOutcome::Value(Value::Null));
+                    return StepResult::Ready(Ok(Value::Null));
                 }
                 return StepResult::Ready(match serialize_leaf_value_owned(type_def, raw_value) {
-                    Ok(v) => FieldOutcome::Value(v),
+                    Ok(v) => Ok(v),
                     Err(err) => {
                         let gql_err = err
                             .into_graphql_error(ctx.location(field_node.span), meta.path.to_vec());
                         ctx.push_error(gql_err);
                         if meta.field_def.ty.is_non_null() {
-                            FieldOutcome::NullBubble
+                            Err(NullBubble)
                         } else {
-                            FieldOutcome::Value(Value::Null)
+                            Ok(Value::Null)
                         }
                     }
                 });
             }
 
-            let mut exec_path = ExecPath::Lazy(PathNode::Saved(meta.path.as_slice()));
-            match complete_value_step(
+            let use_active = meta
+                .child_selection
+                .as_deref()
+                .is_some_and(|c| c.has_custom);
+            let mut exec_path = if use_active {
+                let buf = match shared_path_buf.as_mut() {
+                    Some(buf) => {
+                        buf.set_from_saved(&meta.path);
+                        buf
+                    }
+                    None => shared_path_buf.insert(ActivePathBuf::from_saved(&meta.path)),
+                };
+                ExecPath::Active(buf)
+            } else {
+                ExecPath::Lazy(PathNode::Saved(meta.path.as_slice()))
+            };
+            complete_value_step(
                 ctx,
                 &meta.field_def.ty,
                 &meta.parent_type.name,
@@ -5825,16 +6581,7 @@ fn complete_detached_field_step<'a>(
                 &meta.local_context,
                 local_tree,
                 ValueInput::Owned(raw_value),
-            ) {
-                StepResult::Ready(Ok(val)) => StepResult::Ready(FieldOutcome::Value(val)),
-                StepResult::Ready(Err(NullBubble)) => StepResult::Ready(FieldOutcome::NullBubble),
-                StepResult::Pending(fut) => StepResult::Pending(Box::pin(async move {
-                    match fut.await {
-                        Ok(val) => FieldOutcome::Value(val),
-                        Err(NullBubble) => FieldOutcome::NullBubble,
-                    }
-                })),
-            }
+            )
         }
     }
 }
@@ -5872,6 +6619,205 @@ fn execute_compiled_fields_hybrid_owned<'a>(
             PendingObjectFields::OneDetached(slot_idx),
             Some(pending),
         ),
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn execute_compiled_fields_hybrid_shared_phase2<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    mut custom_results: HybridResults<'a>,
+    mut single_detached: Option<PendingDetachedField<'a>>,
+    phase1_bubbled: bool,
+) -> HybridStep<'a> {
+    let active = parent_map
+        .try_as_slice()
+        .expect("shared hybrid phase2 only called on SharedSlice");
+    let mut out: Vec<(String, Value)> = Vec::with_capacity(collected.len());
+    let mut bubbled = phase1_bubbled;
+    let mut pending = PendingObjectFields::None;
+    let mut pending_detached: Option<PendingDetachedField<'a>> = None;
+
+    for (idx, cf) in collected.iter().enumerate() {
+        if cf.resolver.is_some() {
+            let val = match custom_results.take(idx) {
+                HybridSlot::Ready(FieldOutcome::Value(v)) => v,
+                HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
+                HybridSlot::Ready(FieldOutcome::NullBubble) => {
+                    bubbled = true;
+                    Value::Null
+                }
+                HybridSlot::PendingDetached => {
+                    let pd = single_detached
+                        .take()
+                        .expect("PendingDetached always populates single_detached");
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_detached(ctx, slot_idx, pd, &mut pending_detached);
+                    Value::Null
+                }
+                HybridSlot::PendingFuture(fut) => {
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                    Value::Null
+                }
+            };
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            out.push((key, val));
+        } else if cf.is_introspection {
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            let val = if bubbled {
+                Value::Null
+            } else {
+                Value::String(object_type.name.clone())
+            };
+            out.push((key, val));
+        } else if let Some(rel_pos) = find_entry_with_hint_ro(active, idx, cf.field_name, hints) {
+            let (entry_key, entry_val) = &active[rel_pos];
+            if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                let field_def = cf
+                    .field_def
+                    .expect("HybridCustomAndDefault guarantees field_def");
+                let step = path.with_field(cf.response_name, |field_path| {
+                    let local_tree = RootFieldLocal::for_default_field(
+                        ctx.root_field_local,
+                        cf.field_name,
+                        || field_path.field_depth(),
+                    );
+                    finish_resolved_value_step(
+                        ctx,
+                        object_type,
+                        field_def,
+                        cf,
+                        field_path,
+                        local,
+                        InstStates::None,
+                        Ok((ValueInput::Borrowed(entry_val), local_tree)),
+                    )
+                });
+                let val = match step {
+                    StepResult::Ready(FieldOutcome::Value(val)) => val,
+                    StepResult::Ready(FieldOutcome::Omit) => Value::Null,
+                    StepResult::Ready(FieldOutcome::NullBubble) => {
+                        bubbled = true;
+                        Value::Null
+                    }
+                    StepResult::Pending(fut) => {
+                        let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                        pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                        Value::Null
+                    }
+                };
+                let key = if bubbled {
+                    String::new()
+                } else if cf.is_aliased {
+                    cf.response_name.to_owned()
+                } else {
+                    entry_key.clone()
+                };
+                out.push((key, val));
+            } else {
+                let mut val = entry_val.clone();
+                if !is_valid_leaf_fast(cf.leaf_kind, &val)
+                    && finish_leaf_slow(ctx, object_type, cf, path, &mut val)
+                {
+                    bubbled = true;
+                }
+                let key = if bubbled {
+                    String::new()
+                } else if cf.is_aliased {
+                    cf.response_name.to_owned()
+                } else {
+                    entry_key.clone()
+                };
+                out.push((key, val));
+            }
+        } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+            let field_def = cf
+                .field_def
+                .expect("HybridCustomAndDefault guarantees field_def");
+            let step = path.with_field(cf.response_name, |field_path| {
+                let local_tree =
+                    RootFieldLocal::for_default_field(ctx.root_field_local, cf.field_name, || {
+                        field_path.field_depth()
+                    });
+                finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    InstStates::None,
+                    Ok((ValueInput::Borrowed(&NULL_VALUE), local_tree)),
+                )
+            });
+            let val = match step {
+                StepResult::Ready(FieldOutcome::Value(val)) => val,
+                StepResult::Ready(FieldOutcome::Omit) => Value::Null,
+                StepResult::Ready(FieldOutcome::NullBubble) => {
+                    bubbled = true;
+                    Value::Null
+                }
+                StepResult::Pending(fut) => {
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                    Value::Null
+                }
+            };
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            out.push((key, val));
+        } else {
+            if cf.non_null {
+                push_non_null_error_for_field(ctx, object_type, cf, path);
+                bubbled = true;
+            }
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            out.push((key, Value::Null));
+        }
+    }
+
+    if matches!(pending, PendingObjectFields::None) {
+        return HybridStep::Ready(if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Object(OrderedMap::from_unique_entries(out)))
+        });
+    }
+    let result_map = OrderedMap::from_unique_entries(out);
+    if let PendingObjectFields::OneDetached(slot_idx) = pending {
+        let pending = pending_detached.expect("OneDetached always populates pending_detached");
+        return HybridStep::OneDetached {
+            result_map,
+            bubbled,
+            slot_idx,
+            pending,
+        };
+    }
+    match finalize_pending_object_results(ctx, result_map, bubbled, pending, pending_detached) {
+        StepResult::Ready(r) => HybridStep::Ready(r),
+        StepResult::Pending(fut) => HybridStep::Pending(fut),
     }
 }
 
@@ -6011,15 +6957,188 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
         custom_results.push(idx, slot);
     }
 
-    // Phase 2: nothing borrows `parent_val` anymore; compact `parent_map` in place.
-    let Value::Object(parent_map) = parent_val else {
+    // Phase 2: nothing borrows `parent_val` anymore; compact `parent_map` in place
+    // (or clone only the selected default fields when `parent_map` is shared).
+    let Value::Object(mut parent_map) = parent_val else {
         unreachable!("parent_val was constructed from Value::Object");
     };
-    let mut raw = parent_map.into_entries();
     let n = collected.len();
     let last_default_idx = collected
         .iter()
         .rposition(|cf| cf.resolver.is_none() && !cf.is_introspection);
+
+    if parent_map
+        .as_shared_slice()
+        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1)
+    {
+        return execute_compiled_fields_hybrid_shared_phase2(
+            ctx,
+            object_type,
+            &parent_map,
+            collected,
+            hints,
+            path,
+            local,
+            custom_results,
+            single_detached,
+            phase1_bubbled,
+        );
+    }
+
+    if let Some((slice, start, end)) = parent_map.try_unique_shared_mut() {
+        let active = &mut slice[start as usize..*end as usize];
+        let can_compact_in_place = n <= active.len()
+            && collected.iter().enumerate().all(|(idx, cf)| {
+                if cf.resolver.is_some() || cf.is_introspection {
+                    last_default_idx.is_none_or(|last| idx > last)
+                } else {
+                    true
+                }
+            });
+        if can_compact_in_place {
+            let mut bubbled = phase1_bubbled;
+            let mut pending = PendingObjectFields::None;
+            let mut pending_detached: Option<PendingDetachedField<'a>> = None;
+            let mut all_defaults_present = true;
+            // Verify default fields exist before mutating custom slots.
+            for cf in collected {
+                if cf.resolver.is_none()
+                    && !cf.is_introspection
+                    && !active.iter().any(|(k, _)| fast_str_eq(k, cf.field_name))
+                {
+                    all_defaults_present = false;
+                    break;
+                }
+            }
+            if all_defaults_present {
+                for (idx, cf) in collected.iter().enumerate() {
+                    if cf.resolver.is_some() {
+                        let val = match custom_results.take(idx) {
+                            HybridSlot::Ready(FieldOutcome::Value(v)) => v,
+                            HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
+                            HybridSlot::Ready(FieldOutcome::NullBubble) => {
+                                bubbled = true;
+                                Value::Null
+                            }
+                            HybridSlot::PendingDetached => {
+                                let pd = single_detached
+                                    .take()
+                                    .expect("PendingDetached always populates single_detached");
+                                let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                                pending.push_detached(ctx, slot_idx, pd, &mut pending_detached);
+                                Value::Null
+                            }
+                            HybridSlot::PendingFuture(fut) => {
+                                let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                                pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                                Value::Null
+                            }
+                        };
+                        if !bubbled {
+                            reuse_spare_key_in_place(active, idx, cf.response_name);
+                        }
+                        active[idx].1 = val;
+                    } else if cf.is_introspection {
+                        if !bubbled {
+                            let keep = active[idx].0 == "__typename"
+                                && matches!(&active[idx].1, Value::String(s) if *s == object_type.name);
+                            reuse_spare_key_in_place(active, idx, cf.response_name);
+                            if !keep {
+                                active[idx].1 = Value::String(object_type.name.clone());
+                            }
+                        }
+                    } else {
+                        let pos = find_entry_with_hint(active, idx, cf.field_name, hints)
+                            .expect("all_defaults_present verified");
+                        if pos != idx {
+                            active.swap(idx, pos);
+                        }
+                        if !bubbled && cf.is_aliased {
+                            active[idx].0.clear();
+                            active[idx].0.push_str(cf.response_name);
+                        }
+                        if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                            let field_def = cf
+                                .field_def
+                                .expect("HybridCustomAndDefault guarantees field_def");
+                            let raw_val = std::mem::replace(&mut active[idx].1, Value::Null);
+                            let step = path.with_field(cf.response_name, |field_path| {
+                                let local_tree = RootFieldLocal::for_default_field(
+                                    ctx.root_field_local,
+                                    cf.field_name,
+                                    || field_path.field_depth(),
+                                );
+                                finish_resolved_value_step(
+                                    ctx,
+                                    object_type,
+                                    field_def,
+                                    cf,
+                                    field_path,
+                                    local,
+                                    InstStates::None,
+                                    Ok((ValueInput::Owned(raw_val), local_tree)),
+                                )
+                            });
+                            match step {
+                                StepResult::Ready(FieldOutcome::Value(val)) => {
+                                    active[idx].1 = val;
+                                }
+                                StepResult::Ready(FieldOutcome::Omit) => {}
+                                StepResult::Ready(FieldOutcome::NullBubble) => {
+                                    bubbled = true;
+                                }
+                                StepResult::Pending(fut) => {
+                                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                                }
+                            }
+                        } else if !is_valid_leaf_fast(cf.leaf_kind, &active[idx].1)
+                            && finish_leaf_slow(ctx, object_type, cf, path, &mut active[idx].1)
+                        {
+                            bubbled = true;
+                        }
+                    }
+                }
+                for entry in &mut active[n..] {
+                    entry.0 = String::new();
+                    entry.1 = Value::Null;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *end = start + n as u32;
+                }
+                if matches!(pending, PendingObjectFields::None) {
+                    return HybridStep::Ready(if bubbled {
+                        Err(NullBubble)
+                    } else {
+                        Ok(Value::Object(parent_map))
+                    });
+                }
+                if let PendingObjectFields::OneDetached(slot_idx) = pending {
+                    let pending =
+                        pending_detached.expect("OneDetached always populates pending_detached");
+                    return HybridStep::OneDetached {
+                        result_map: parent_map,
+                        bubbled,
+                        slot_idx,
+                        pending,
+                    };
+                }
+                return match finalize_pending_object_results(
+                    ctx,
+                    parent_map,
+                    bubbled,
+                    pending,
+                    pending_detached,
+                ) {
+                    StepResult::Ready(r) => HybridStep::Ready(r),
+                    StepResult::Pending(fut) => HybridStep::Pending(fut),
+                };
+            }
+        }
+    }
+
+    let mut raw = parent_map.into_entries_moving(n, || Value::Null);
 
     let mut bubbled = phase1_bubbled;
     let mut pending = PendingObjectFields::None;
@@ -6892,7 +8011,7 @@ fn execute_field_step<'a>(
 
     // 3. Default property resolver (zero-clone borrowed lookup!).
     let value_input = match parent_value {
-        Value::Object(map) => ValueInput::Borrowed(map.get(field_name).unwrap_or(&NULL_VALUE)),
+        Value::Object(map) => ValueInput::Borrowed(map.get_str(field_name).unwrap_or(&NULL_VALUE)),
         Value::Typed(obj) => typed_default_field(obj.as_ref(), field_name),
         _ => ValueInput::Borrowed(&NULL_VALUE),
     };
@@ -8989,8 +10108,10 @@ fn complete_list_step<'a>(
                 && let ValueInput::Owned(Value::List(mut items)) = result
             {
                 let mut bubbled = false;
+                let any_alias = collected.iter().any(|cf| cf.is_aliased);
+                let has_cancel = ctx.cancellation.is_some();
                 for (idx, slot) in items.iter_mut().enumerate() {
-                    if idx.trailing_zeros() >= 6 && ctx.is_cancelled() {
+                    if has_cancel && idx.trailing_zeros() >= 6 && ctx.is_cancelled() {
                         return StepResult::Ready(Err(NullBubble));
                     }
                     if let Value::Typed(parent_arc) = slot {
@@ -9011,11 +10132,9 @@ fn complete_list_step<'a>(
                     }
                     if let Value::Object(parent_map) = slot {
                         let item_bubbled = loop_path.with_index(idx, |item_path| {
-                            parent_map.mutate_entries_unique(|raw| {
-                                execute_all_leaf_entries_in_place(
-                                    ctx, item_obj, raw, collected, hints, item_path,
-                                )
-                            })
+                            execute_all_leaf_map_in_place(
+                                ctx, item_obj, parent_map, collected, hints, item_path, any_alias,
+                            )
                         });
                         if item_bubbled {
                             *slot = Value::Null;
@@ -9920,12 +11039,14 @@ fn finalize_list_detached<'a>(
             det_out.unwrap()
         };
 
+        let total_detached = detached_meta.len();
         let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
-        let mut child_futs: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
+        let mut child_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
+        let mut shared_path_buf: Option<ActivePathBuf<'a>> = None;
 
-        for (mut meta, res) in detached_meta.drain(..).zip(resolved) {
-            match complete_detached_field_step(ctx, &meta, res) {
-                StepResult::Ready(FieldOutcome::Value(val)) => {
+        for (i, (mut meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
+            match complete_detached_field_step(ctx, &meta, res, &mut shared_path_buf) {
+                StepResult::Ready(Ok(val)) => {
                     if meta.bubbled {
                         if item_non_null {
                             bubbled = true;
@@ -9935,26 +11056,22 @@ fn finalize_list_detached<'a>(
                         items[meta.list_idx] = Value::Object(meta.result_map);
                     }
                 }
-                StepResult::Ready(FieldOutcome::Omit) => {
-                    if meta.bubbled {
-                        if item_non_null {
-                            bubbled = true;
-                        }
-                    } else {
-                        items[meta.list_idx] = Value::Object(meta.result_map);
-                    }
-                }
-                StepResult::Ready(FieldOutcome::NullBubble) => {
+                StepResult::Ready(Err(NullBubble)) => {
                     if item_non_null {
                         bubbled = true;
                     }
                 }
                 StepResult::Pending(fut) => {
+                    if child_futs.is_empty() && total_detached - i > 1 {
+                        child_meta.reserve(total_detached - i);
+                        child_futs.reserve(total_detached - i);
+                    }
                     child_meta.push((meta.list_idx, meta.result_map, meta.bubbled, meta.slot_idx));
                     child_futs.push(fut);
                 }
             }
         }
+        drop(shared_path_buf);
 
         if !child_futs.is_empty() {
             let child_outcomes = JoinAll::new(child_futs).await;
@@ -9962,7 +11079,7 @@ fn finalize_list_detached<'a>(
                 child_meta.into_iter().zip(child_outcomes)
             {
                 match outcome {
-                    FieldOutcome::Value(val) => {
+                    Ok(val) => {
                         if item_bubbled {
                             if item_non_null {
                                 bubbled = true;
@@ -9972,16 +11089,7 @@ fn finalize_list_detached<'a>(
                             items[list_idx] = Value::Object(result_map);
                         }
                     }
-                    FieldOutcome::Omit => {
-                        if item_bubbled {
-                            if item_non_null {
-                                bubbled = true;
-                            }
-                        } else {
-                            items[list_idx] = Value::Object(result_map);
-                        }
-                    }
-                    FieldOutcome::NullBubble => {
+                    Err(NullBubble) => {
                         if item_non_null {
                             bubbled = true;
                         }
@@ -11569,12 +12677,16 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
         },
         PendingStreamItems::OneDetached { fut, mut meta } => {
             let res = fut.await;
-            let outcome = match complete_detached_field_step(ctx, &meta, res) {
+            let mut no_buf = None;
+            let outcome = match complete_detached_field_step(ctx, &meta, res, &mut no_buf) {
                 StepResult::Ready(o) => o,
-                StepResult::Pending(child_fut) => child_fut.await,
+                StepResult::Pending(child_fut) => {
+                    drop(no_buf);
+                    child_fut.await
+                }
             };
             match outcome {
-                FieldOutcome::Value(val) => {
+                Ok(val) => {
                     if meta.bubbled {
                         if fail_on_bubble {
                             fail_rel =
@@ -11587,19 +12699,7 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                         raw[meta.list_idx] = Value::Object(meta.result_map);
                     }
                 }
-                FieldOutcome::Omit => {
-                    if meta.bubbled {
-                        if fail_on_bubble {
-                            fail_rel =
-                                Some(fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)));
-                        } else {
-                            raw[meta.list_idx] = Value::Null;
-                        }
-                    } else {
-                        raw[meta.list_idx] = Value::Object(meta.result_map);
-                    }
-                }
-                FieldOutcome::NullBubble => {
+                Err(NullBubble) => {
                     if fail_on_bubble {
                         fail_rel =
                             Some(fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)));
@@ -11657,12 +12757,14 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                 det_out.unwrap()
             };
 
+            let total_detached = detached_meta.len();
             let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
-            let mut child_futs: Vec<BoxFuture<'_, FieldOutcome>> = Vec::new();
+            let mut child_futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = Vec::new();
+            let mut shared_path_buf: Option<ActivePathBuf<'_>> = None;
 
-            for (mut meta, res) in detached_meta.drain(..).zip(resolved) {
-                match complete_detached_field_step(ctx, &meta, res) {
-                    StepResult::Ready(FieldOutcome::Value(val)) => {
+            for (i, (mut meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
+                match complete_detached_field_step(ctx, &meta, res, &mut shared_path_buf) {
+                    StepResult::Ready(Ok(val)) => {
                         if meta.bubbled {
                             if fail_on_bubble {
                                 fail_rel = Some(
@@ -11676,20 +12778,7 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                             raw[meta.list_idx] = Value::Object(meta.result_map);
                         }
                     }
-                    StepResult::Ready(FieldOutcome::Omit) => {
-                        if meta.bubbled {
-                            if fail_on_bubble {
-                                fail_rel = Some(
-                                    fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)),
-                                );
-                            } else {
-                                raw[meta.list_idx] = Value::Null;
-                            }
-                        } else {
-                            raw[meta.list_idx] = Value::Object(meta.result_map);
-                        }
-                    }
-                    StepResult::Ready(FieldOutcome::NullBubble) => {
+                    StepResult::Ready(Err(NullBubble)) => {
                         if fail_on_bubble {
                             fail_rel =
                                 Some(fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)));
@@ -11698,6 +12787,10 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                         }
                     }
                     StepResult::Pending(child_fut) => {
+                        if child_futs.is_empty() && total_detached - i > 1 {
+                            child_meta.reserve(total_detached - i);
+                            child_futs.reserve(total_detached - i);
+                        }
                         child_meta.push((
                             meta.list_idx,
                             meta.result_map,
@@ -11708,6 +12801,7 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                     }
                 }
             }
+            drop(shared_path_buf);
 
             if !child_futs.is_empty() {
                 let child_outcomes = JoinAll::new(child_futs).await;
@@ -11715,7 +12809,7 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                     child_meta.into_iter().zip(child_outcomes)
                 {
                     match outcome {
-                        FieldOutcome::Value(val) => {
+                        Ok(val) => {
                             if item_bubbled {
                                 if fail_on_bubble {
                                     fail_rel =
@@ -11728,19 +12822,7 @@ async fn await_stream_items_pending(pending: StreamItemsPending<'_>) -> StreamIt
                                 raw[list_idx] = Value::Object(result_map);
                             }
                         }
-                        FieldOutcome::Omit => {
-                            if item_bubbled {
-                                if fail_on_bubble {
-                                    fail_rel =
-                                        Some(fail_rel.map_or(list_idx, |cur| cur.min(list_idx)));
-                                } else {
-                                    raw[list_idx] = Value::Null;
-                                }
-                            } else {
-                                raw[list_idx] = Value::Object(result_map);
-                            }
-                        }
-                        FieldOutcome::NullBubble => {
+                        Err(NullBubble) => {
                             if fail_on_bubble {
                                 fail_rel = Some(fail_rel.map_or(list_idx, |cur| cur.min(list_idx)));
                             } else {

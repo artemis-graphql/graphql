@@ -169,17 +169,31 @@ impl RequestData {
     }
 
     /// Retrieve a reference to a stored value of type `T`.
+    #[inline]
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.entries
-            .get(&TypeId::of::<T>())
-            .and_then(|arc| arc.downcast_ref::<T>())
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.get_any(TypeId::of::<T>())?.downcast_ref::<T>()
+    }
+
+    #[inline(never)]
+    fn get_any(&self, id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
+        self.entries.get(&id).map(Arc::as_ref)
     }
 
     /// Retrieve a cloned `Arc<T>` for a stored value of type `T`.
+    #[inline]
     pub fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.entries
-            .get(&TypeId::of::<T>())
-            .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.get_any_arc(TypeId::of::<T>())?.downcast::<T>().ok()
+    }
+
+    #[inline(never)]
+    fn get_any_arc(&self, id: TypeId) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.entries.get(&id).cloned()
     }
 
     /// Remove and return a stored value of type `T`, if present.

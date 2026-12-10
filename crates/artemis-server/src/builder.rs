@@ -2500,7 +2500,7 @@ fn apply_wirings(
     let query = schema.query_type_name().to_owned();
     let subscription = schema.subscription_type_name().map(str::to_owned);
     let mut updates = Vec::new();
-    for (type_name, def) in schema.types().iter() {
+    for (type_name, def) in schema.types() {
         let TypeDef::Object(object) = def else {
             continue;
         };
