@@ -382,33 +382,156 @@ pub struct ObjectField {
     pub span: Span,
 }
 
-/// A GraphQL type reference (`Named`, `[Type]`, `Type!`).
+/// A GraphQL type reference (`Named`, `Named!`, `[Type]`, `[Type]!`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
-    /// A named type (`String`, `User`).
+    /// A nullable named type (`String`, `User`).
     Named(Name),
-    /// A list type (`[T]`).
+    /// A non-null named type (`String!`, `User!`), stored inline without heap allocation.
+    NonNullNamed {
+        /// Underlying named type.
+        name: Name,
+        /// Source span through `!`.
+        span: Span,
+    },
+    /// A nullable list type (`[T]`).
     List {
         /// Element type.
         inner: Box<Type>,
         /// Source span from `[` through `]`.
         span: Span,
     },
-    /// A non-null type (`T!`). The inner type is always `Named` or `List`.
-    NonNull {
-        /// Underlying nullable type.
+    /// A non-null list type (`[T]!`).
+    NonNullList {
+        /// Element type inside `[...]`.
         inner: Box<Type>,
-        /// Source span through `!`.
+        /// Source span from `[` through `!`.
         span: Span,
     },
 }
 
+const _: () = assert!(
+    std::mem::size_of::<Type>() <= std::mem::size_of::<Name>() + std::mem::size_of::<Span>()
+);
+
+/// Borrowed view of a [`Type`] with its top-level non-null marker (`!`) stripped.
+///
+/// Returned by [`Type::as_nullable`]. Implements [`fmt::Display`] to format the
+/// nullable form (`String`, `[T]`, `[T!]`) without allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullableType<'a> {
+    /// A named type (`String`, `User`).
+    Named(&'a Name),
+    /// A list type (`[T]`), borrowing its element type.
+    List(&'a Type),
+}
+
+impl fmt::Display for NullableType<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(name) => f.write_str(name.as_str()),
+            Self::List(inner) => write!(f, "[{inner}]"),
+        }
+    }
+}
+
 impl Type {
+    /// Wrap a nullable type in a non-null wrapper (`T!`).
+    ///
+    /// Idempotent: if `inner` is already non-null, it is returned unchanged with
+    /// its original span.
+    ///
+    /// ```
+    /// # use artemis_parser::{Name, Span, Type};
+    /// let ty = Type::non_null(Type::Named(Name::new("ID", Span::new(0, 2))), Span::new(0, 3));
+    /// assert_eq!(ty.to_string(), "ID!");
+    /// ```
+    #[inline]
+    pub fn non_null(inner: Self, span: Span) -> Self {
+        match inner {
+            Self::Named(name) => Self::NonNullNamed { name, span },
+            Self::List { inner, .. } => Self::NonNullList { inner, span },
+            already @ (Self::NonNullNamed { .. } | Self::NonNullList { .. }) => already,
+        }
+    }
+
+    /// Return `true` if this type is non-null at the top level (`T!` or `[T]!`).
+    ///
+    /// ```
+    /// # use artemis_parser::parse_type;
+    /// assert!(parse_type("String!").unwrap().is_non_null());
+    /// ```
+    #[inline]
+    pub const fn is_non_null(&self) -> bool {
+        matches!(self, Self::NonNullNamed { .. } | Self::NonNullList { .. })
+    }
+
+    /// Return `true` if this type is a list at the top level (`[T]` or `[T]!`),
+    /// ignoring top-level nullability.
+    ///
+    /// ```
+    /// # use artemis_parser::parse_type;
+    /// assert!(parse_type("[String]!").unwrap().is_list());
+    /// ```
+    #[inline]
+    pub const fn is_list(&self) -> bool {
+        matches!(self, Self::List { .. } | Self::NonNullList { .. })
+    }
+
+    /// Return the innermost named type, unwrapping any list and non-null layers.
+    ///
+    /// ```
+    /// # use artemis_parser::parse_type;
+    /// assert_eq!(parse_type("[[String!]!]!").unwrap().type_name().as_str(), "String");
+    /// ```
+    #[inline]
+    pub fn type_name(&self) -> &Name {
+        let mut current = self;
+        loop {
+            match current {
+                Self::Named(name) | Self::NonNullNamed { name, .. } => return name,
+                Self::List { inner, .. } | Self::NonNullList { inner, .. } => current = inner,
+            }
+        }
+    }
+
+    /// Return the element type if this type is a list (`[T]` or `[T]!`), or
+    /// `None` for a named type.
+    ///
+    /// ```
+    /// # use artemis_parser::parse_type;
+    /// assert_eq!(parse_type("[String!]!").unwrap().list_item().unwrap().to_string(), "String!");
+    /// ```
+    #[inline]
+    pub fn list_item(&self) -> Option<&Self> {
+        match self {
+            Self::List { inner, .. } | Self::NonNullList { inner, .. } => Some(inner),
+            Self::Named(_) | Self::NonNullNamed { .. } => None,
+        }
+    }
+
+    /// Borrow this type with its top-level non-null marker (`!`) stripped.
+    ///
+    /// ```
+    /// # use artemis_parser::parse_type;
+    /// assert_eq!(parse_type("[String!]!").unwrap().as_nullable().to_string(), "[String!]");
+    /// ```
+    #[inline]
+    pub fn as_nullable(&self) -> NullableType<'_> {
+        match self {
+            Self::Named(name) | Self::NonNullNamed { name, .. } => NullableType::Named(name),
+            Self::List { inner, .. } | Self::NonNullList { inner, .. } => NullableType::List(inner),
+        }
+    }
+
     /// Return the source span of this type reference.
+    #[inline]
     pub const fn span(&self) -> Span {
         match self {
             Self::Named(n) => n.span,
-            Self::List { span, .. } | Self::NonNull { span, .. } => *span,
+            Self::NonNullNamed { span, .. }
+            | Self::List { span, .. }
+            | Self::NonNullList { span, .. } => *span,
         }
     }
 }
@@ -985,5 +1108,102 @@ impl SchemaCoordinate {
             | Self::Directive { span, .. }
             | Self::DirectiveArgument { span, .. } => *span,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Name, NullableType, Span, Type};
+    use crate::parse_type;
+
+    #[test]
+    fn type_accessors_all_variants() {
+        let named = parse_type("String").unwrap();
+        assert!(!named.is_non_null());
+        assert!(!named.is_list());
+        assert_eq!(named.type_name().as_str(), "String");
+        assert_eq!(named.type_name().span, Span::new(0, 6));
+        assert!(named.list_item().is_none());
+        assert!(matches!(named.as_nullable(), NullableType::Named(n) if n.as_str() == "String"));
+        assert_eq!(named.as_nullable().to_string(), "String");
+
+        let nn_named = parse_type("String!").unwrap();
+        assert!(nn_named.is_non_null());
+        assert!(!nn_named.is_list());
+        assert_eq!(nn_named.type_name().as_str(), "String");
+        assert_eq!(nn_named.type_name().span, Span::new(0, 6));
+        assert_eq!(nn_named.span(), Span::new(0, 7));
+        assert!(nn_named.list_item().is_none());
+        assert!(matches!(nn_named.as_nullable(), NullableType::Named(n) if n.as_str() == "String"));
+        assert_eq!(nn_named.as_nullable().to_string(), "String");
+
+        let list = parse_type("[Int!]").unwrap();
+        assert!(!list.is_non_null());
+        assert!(list.is_list());
+        assert_eq!(list.type_name().as_str(), "Int");
+        assert_eq!(list.type_name().span, Span::new(1, 4));
+        assert_eq!(list.list_item().unwrap().to_string(), "Int!");
+        assert!(matches!(list.as_nullable(), NullableType::List(inner) if inner.is_non_null()));
+        assert_eq!(list.as_nullable().to_string(), "[Int!]");
+
+        let nn_list = parse_type("[Int]!").unwrap();
+        assert!(nn_list.is_non_null());
+        assert!(nn_list.is_list());
+        assert_eq!(nn_list.type_name().as_str(), "Int");
+        assert_eq!(nn_list.type_name().span, Span::new(1, 4));
+        assert_eq!(nn_list.span(), Span::new(0, 6));
+        assert_eq!(nn_list.list_item().unwrap().to_string(), "Int");
+        assert!(matches!(nn_list.as_nullable(), NullableType::List(inner) if !inner.is_non_null()));
+        assert_eq!(nn_list.as_nullable().to_string(), "[Int]");
+    }
+
+    #[test]
+    fn type_accessors_nested() {
+        let nested = parse_type("[[T!]]!").unwrap();
+        assert!(nested.is_non_null());
+        assert!(nested.is_list());
+        assert_eq!(nested.type_name().as_str(), "T");
+        assert_eq!(nested.type_name().span, Span::new(2, 3));
+        assert_eq!(nested.as_nullable().to_string(), "[[T!]]");
+
+        let middle = nested.list_item().expect("outer list item");
+        assert!(!middle.is_non_null());
+        assert!(middle.is_list());
+        assert_eq!(middle.to_string(), "[T!]");
+        assert_eq!(middle.as_nullable().to_string(), "[T!]");
+        assert_eq!(middle.type_name().as_str(), "T");
+
+        let leaf = middle.list_item().expect("inner list item");
+        assert!(leaf.is_non_null());
+        assert!(!leaf.is_list());
+        assert!(leaf.list_item().is_none());
+        assert_eq!(leaf.to_string(), "T!");
+        assert_eq!(leaf.as_nullable().to_string(), "T");
+        assert_eq!(leaf.type_name().as_str(), "T");
+    }
+
+    #[test]
+    fn type_non_null_is_idempotent_and_preserves_span() {
+        let named_span = Span::new(10, 14);
+        let first_span = Span::new(10, 15);
+        let second_span = Span::new(99, 100);
+
+        let named = Type::Named(Name::new("User", named_span));
+        let nn = Type::non_null(named, first_span);
+        assert_eq!(nn.span(), first_span);
+        let double_nn = Type::non_null(nn.clone(), second_span);
+        assert_eq!(double_nn, nn);
+        assert_eq!(double_nn.span(), first_span);
+
+        let list = Type::List {
+            inner: Box::new(Type::Named(Name::new("User", named_span))),
+            span: Span::new(9, 15),
+        };
+        let list_first_span = Span::new(9, 16);
+        let nn_list = Type::non_null(list, list_first_span);
+        assert_eq!(nn_list.span(), list_first_span);
+        let double_nn_list = Type::non_null(nn_list.clone(), second_span);
+        assert_eq!(double_nn_list, nn_list);
+        assert_eq!(double_nn_list.span(), list_first_span);
     }
 }

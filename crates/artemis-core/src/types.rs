@@ -39,21 +39,32 @@ impl TypeRef {
 
     /// Convert an AST [`ast::Type`] into a [`TypeRef`].
     pub fn from_ast(ty: &ast::Type) -> Self {
-        match ty {
-            ast::Type::Named(n) => Self::Named(n.as_str().to_owned()),
-            ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast(inner))),
-            ast::Type::NonNull { inner, .. } => Self::NonNull(Box::new(Self::from_ast(inner))),
+        let base = match ty.as_nullable() {
+            ast::NullableType::Named(n) => Self::Named(n.as_str().to_owned()),
+            ast::NullableType::List(inner) => Self::List(Box::new(Self::from_ast(inner))),
+        };
+        if ty.is_non_null() {
+            Self::NonNull(Box::new(base))
+        } else {
+            base
         }
     }
 
     /// Convert an owned AST [`ast::Type`] into a [`TypeRef`] without cloning type names.
     pub(crate) fn from_ast_owned(ty: ast::Type) -> Self {
-        match ty {
-            ast::Type::Named(n) => Self::Named(String::from(n.value)),
-            ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast_owned(*inner))),
-            ast::Type::NonNull { inner, .. } => {
-                Self::NonNull(Box::new(Self::from_ast_owned(*inner)))
+        let non_null = ty.is_non_null();
+        let base = match ty {
+            ast::Type::Named(n) | ast::Type::NonNullNamed { name: n, .. } => {
+                Self::Named(String::from(n.value))
             }
+            ast::Type::List { inner, .. } | ast::Type::NonNullList { inner, .. } => {
+                Self::List(Box::new(Self::from_ast_owned(*inner)))
+            }
+        };
+        if non_null {
+            Self::NonNull(Box::new(base))
+        } else {
+            base
         }
     }
 

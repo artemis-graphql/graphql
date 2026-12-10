@@ -3,7 +3,7 @@
 
 use artemis_parser::{
     Definition, DirectiveLocationKind, Lexer, OperationType, ParseErrorKind, ParseOptions,
-    Selection, SourceLocation, TokenKind, Type, TypeDefinition, TypeExtension, ValueKind, parse,
+    Selection, SourceLocation, Span, TokenKind, TypeDefinition, TypeExtension, ValueKind, parse,
     parse_const_value, parse_executable, parse_type, parse_type_system, parse_value,
     parse_with_options,
 };
@@ -612,14 +612,24 @@ fn mode_enforcement_executable_vs_type_system() {
 fn parse_standalone_type_and_value_helpers() {
     let ty = parse_type("[[String!]!]!").expect("valid nested type");
     assert_eq!(ty.to_string(), "[[String!]!]!");
-    match ty {
-        Type::NonNull { inner, .. } => match *inner {
-            Type::List { .. } => {}
-            other => panic!("expected List inside NonNull, got {other:?}"),
-        },
-        other => panic!("expected NonNull, got {other:?}"),
-    }
+    assert!(ty.is_non_null());
+    assert!(
+        ty.list_item()
+            .is_some_and(|inner| inner.is_non_null() && inner.is_list())
+    );
+    assert_eq!(ty.type_name().as_str(), "String");
     assert!(parse_type("String! extra").is_err());
+
+    // Double non-null diagnostics keep exact order and spans for both named and list types.
+    let err_named = parse_type("Int!!").unwrap_err();
+    assert_eq!(err_named.len(), 1);
+    assert_eq!(err_named[0].kind, ParseErrorKind::InvalidSyntax);
+    assert_eq!(err_named[0].span, Span::new(4, 5));
+
+    let err_list = parse_type("[Int]!!").unwrap_err();
+    assert_eq!(err_list.len(), 1);
+    assert_eq!(err_list[0].kind, ParseErrorKind::InvalidSyntax);
+    assert_eq!(err_list[0].span, Span::new(6, 7));
 
     let v = parse_value("{ a: $x, b: [1, 2.5, true, null, FOO] }").expect("valid value");
     assert_eq!(v.to_string(), "{ a: $x, b: [1, 2.5, true, null, FOO] }");
@@ -760,7 +770,7 @@ fn truncated_prefixes_never_panic_or_hang() {
 
 #[test]
 fn from_str_and_conversion_helpers() {
-    use artemis_parser::{ParseDirectiveLocationKindError, ParseOperationTypeError, Span};
+    use artemis_parser::{ParseDirectiveLocationKindError, ParseOperationTypeError};
 
     for op in [
         OperationType::Query,
