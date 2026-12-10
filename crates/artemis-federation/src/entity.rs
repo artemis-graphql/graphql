@@ -14,7 +14,7 @@ use artemis_core::{
     Schema, Value,
 };
 
-use crate::transform::{EntityKind, SubgraphMetadata};
+use crate::metadata::{EntityKind, SubgraphMetadata};
 
 /// Fast lookup for `"__typename"`, which is almost always the first key in
 /// federation representations and resolved entity objects.
@@ -48,7 +48,7 @@ impl Representation {
     }
 
     /// The representation's `__typename`.
-    pub fn typename(&self) -> &str {
+    pub fn type_name(&self) -> &str {
         get_typename(&self.fields)
             .and_then(Value::as_str)
             .unwrap_or_default()
@@ -99,7 +99,7 @@ pub struct EntityContext<'a> {
 
 impl<'a> EntityContext<'a> {
     /// Look up request-scoped data by type.
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.data.get::<T>()
     }
 
@@ -109,7 +109,7 @@ impl<'a> EntityContext<'a> {
     }
 
     /// Look up a subtree-scoped local context value by type.
-    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.local_context.get::<T>()
     }
 
@@ -164,7 +164,7 @@ pub trait EntityResolver: Send + Sync {
     }
 
     /// Optional zero-allocation synchronous fast path for per-representation
-    /// resolvers (such as [`FnEntityResolver`], [`ScopedFnEntityResolver`],
+    /// resolvers (such as [`SyncEntityResolver`], [`SyncScopedEntityResolver`],
     /// and [`RepresentationEntityResolver`]).
     ///
     /// Returning `Ok(item)` resolves the representation directly without
@@ -258,9 +258,9 @@ impl EntityResolver for Arc<dyn EntityResolver> {
 }
 
 /// Adapter: a synchronous per-representation closure as an [`EntityResolver`].
-pub struct FnEntityResolver<F>(pub F);
+pub struct SyncEntityResolver<F>(pub F);
 
-impl<F> EntityResolver for FnEntityResolver<F>
+impl<F> EntityResolver for SyncEntityResolver<F>
 where
     F: Fn(EntityContext<'_>, Representation) -> Result<Value, FieldError> + Send + Sync,
 {
@@ -307,9 +307,9 @@ where
 /// Adapter: a synchronous per-representation closure returning
 /// [`ResolvedValue`] (with optional per-entity local context) as an
 /// [`EntityResolver`].
-pub struct ScopedFnEntityResolver<F>(pub F);
+pub struct SyncScopedEntityResolver<F>(pub F);
 
-impl<F> EntityResolver for ScopedFnEntityResolver<F>
+impl<F> EntityResolver for SyncScopedEntityResolver<F>
 where
     F: Fn(EntityContext<'_>, Representation) -> Result<ResolvedValue, FieldError> + Send + Sync,
 {
@@ -354,9 +354,9 @@ where
 }
 
 /// Adapter: an async batch closure as an [`EntityResolver`].
-pub struct BatchFnEntityResolver<F>(pub F);
+pub struct AsyncBatchEntityResolver<F>(pub F);
 
-impl<F, Fut> EntityResolver for BatchFnEntityResolver<F>
+impl<F, Fut> EntityResolver for AsyncBatchEntityResolver<F>
 where
     F: Fn(EntityContext<'_>, Vec<Representation>) -> Fut + Send + Sync,
     Fut: Future<Output = EntityBatchResult> + Send + 'static,
@@ -439,7 +439,7 @@ impl EntityResolverRegistry {
 
     /// Register `resolver` (owned, `Arc<R>`, or `Arc<dyn EntityResolver>`) for
     /// entity type `type_name` (replacing any previous one).
-    pub fn register(
+    pub fn register_impl(
         &mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
@@ -450,23 +450,23 @@ impl EntityResolverRegistry {
     }
 
     /// Register a synchronous per-representation closure.
-    pub fn register_fn<F>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
+    pub fn register_sync<F>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
     where
         F: Fn(EntityContext<'_>, Representation) -> Result<Value, FieldError>
             + Send
             + Sync
             + 'static,
     {
-        self.register(type_name, FnEntityResolver(f))
+        self.register_impl(type_name, SyncEntityResolver(f))
     }
 
     /// Register an async batch closure.
-    pub fn register_batch_fn<F, Fut>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
+    pub fn register_async_batch<F, Fut>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
     where
         F: Fn(EntityContext<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = EntityBatchResult> + Send + 'static,
     {
-        self.register(type_name, BatchFnEntityResolver(f))
+        self.register_impl(type_name, AsyncBatchEntityResolver(f))
     }
 
     /// The resolver for `type_name`.
@@ -2163,9 +2163,9 @@ mod tests {
         let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
         let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
 
-        reg.register("Owned", RepresentationEntityResolver)
-            .register("Concrete", Arc::clone(&concrete))
-            .register("Dyn", Arc::clone(&dyn_arc));
+        reg.register_impl("Owned", RepresentationEntityResolver)
+            .register_impl("Concrete", Arc::clone(&concrete))
+            .register_impl("Dyn", Arc::clone(&dyn_arc));
 
         assert_eq!(
             Arc::as_ptr(reg.get("Concrete").unwrap()).cast::<()>(),

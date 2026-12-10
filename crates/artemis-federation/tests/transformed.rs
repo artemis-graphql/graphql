@@ -1,7 +1,7 @@
 //! `SubgraphBuilder::add_transformed`: building from an already transformed
 //! subgraph is equivalent to building from its SDL.
 
-use artemis_federation::{ErrorCode, SubgraphBuilder, transform_sdl};
+use artemis_federation::{DiagnosticCode, SubgraphBuilder, TransformedSubgraph};
 
 const SDL: &str = r#"
 extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@external", "@requires"])
@@ -14,12 +14,12 @@ extend type Review @key(fields: "id") { id: ID! }
 fn building_from_a_transformed_subgraph_matches_building_from_sdl() {
     let from_sdl = SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .expect("builds from SDL");
     let from_transformed = SubgraphBuilder::new()
-        .add_transformed(transform_sdl(SDL).expect("transforms"))
-        .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
+        .add_transformed(TransformedSubgraph::from_sdl(SDL).expect("transforms"))
+        .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .expect("builds from the transform");
     assert_eq!(from_sdl.sdl(), from_transformed.sdl());
@@ -38,12 +38,12 @@ fn building_from_a_transformed_subgraph_matches_building_from_sdl() {
 #[test]
 fn sdl_added_next_to_a_transformed_subgraph_fails_the_build() {
     let err = SubgraphBuilder::new()
-        .add_transformed(transform_sdl(SDL).expect("transforms"))
+        .add_transformed(TransformedSubgraph::from_sdl(SDL).expect("transforms"))
         .add_sdl("type Extra { id: ID }")
         .build()
         .expect_err("mixed sources are rejected");
-    assert!(err.has_code(ErrorCode::ConflictingSchemaSource));
-    assert!(!err.has_code(ErrorCode::InvalidGraphQL));
+    assert!(err.has(DiagnosticCode::ConflictingSchemaSource));
+    assert!(!err.has(DiagnosticCode::InvalidGraphQL));
     assert_eq!(
         err.diagnostics[0].code.as_str(),
         "CONFLICTING_SCHEMA_SOURCE"
@@ -58,10 +58,10 @@ fn sdl_added_next_to_a_transformed_subgraph_fails_the_build() {
         .into_result()
         .expect("parses");
     let ast_err = SubgraphBuilder::new()
-        .add_transformed(transform_sdl(SDL).expect("transforms"))
+        .add_transformed(TransformedSubgraph::from_sdl(SDL).expect("transforms"))
         .add_ast(extra_ast)
         .build()
         .expect_err("mixed ast and transformed sources are rejected");
-    assert!(ast_err.has_code(ErrorCode::ConflictingSchemaSource));
-    assert!(!ast_err.has_code(ErrorCode::InvalidGraphQL));
+    assert!(ast_err.has(DiagnosticCode::ConflictingSchemaSource));
+    assert!(!ast_err.has(DiagnosticCode::InvalidGraphQL));
 }

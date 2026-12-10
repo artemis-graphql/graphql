@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_core::{BoxFuture, FieldError, PathSegment, ResolvedValue, Value};
 use artemis_federation::{
-    EntityBatchResult, EntityContext, EntityResolver, ErrorCode, FederationError, Representation,
-    RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+    DiagnosticCode, EntityBatchResult, EntityContext, EntityResolver, FederationError,
+    Representation, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
 };
 use common::{reps, run};
 
 fn build(sdl: &str) -> Result<Subgraph, FederationError> {
     SubgraphBuilder::new()
         .add_sdl(sdl)
-        .entity_resolver("P", RepresentationEntityResolver)
+        .entity_resolver_impl("P", RepresentationEntityResolver)
         .build()
 }
 
@@ -29,7 +29,7 @@ fn assert_link_usage_error(sdl: &str, needle: &str) {
         ),
         Err(err) => {
             assert!(
-                err.has_code(ErrorCode::InvalidLinkDirectiveUsage),
+                err.has(DiagnosticCode::InvalidLinkDirectiveUsage),
                 "unexpected errors: {err}"
             );
             assert!(err.to_string().contains(needle), "{err}");
@@ -117,7 +117,7 @@ fn consistently_renamed_link_directive_still_works() {
         "#,
     )
     .expect("valid subgraph");
-    assert!(s.metadata().spec.is_fed2());
+    assert!(s.metadata().spec.is_v2());
     assert_eq!(s.metadata().spec.link_directive_name(), "lk");
     assert!(s.metadata().entity("P").is_some());
 }
@@ -151,10 +151,10 @@ fn returns_a_user() -> Value {
 fn entity_subgraph() -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(ENTITY_SDL)
-        .entity_resolver_fn("P", |_, _| Ok(returns_a_user()))
-        .entity_resolver_fn("Node", |_, _| Ok(returns_a_user()))
-        .entity_resolver("U", RepresentationEntityResolver)
-        .entity_resolver("N1", RepresentationEntityResolver)
+        .sync_entity_resolver("P", |_, _| Ok(returns_a_user()))
+        .sync_entity_resolver("Node", |_, _| Ok(returns_a_user()))
+        .entity_resolver_impl("U", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
         .build()
         .expect("valid subgraph")
 }
@@ -275,10 +275,10 @@ fn is_sync_per_item_with_err_resolve_entity_sync_falls_back_without_panicking() 
     });
     let subgraph = SubgraphBuilder::new()
         .add_sdl(ENTITY_SDL)
-        .entity_resolver("P", Arc::clone(&p_resolver))
-        .entity_resolver("U", Arc::clone(&u_resolver))
-        .entity_resolver("Node", RepresentationEntityResolver)
-        .entity_resolver("N1", RepresentationEntityResolver)
+        .entity_resolver_impl("P", Arc::clone(&p_resolver))
+        .entity_resolver_impl("U", Arc::clone(&u_resolver))
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
         .build()
         .expect("valid subgraph");
 
@@ -351,10 +351,10 @@ fn partial_sync_per_item_fallback_resolves_each_item_once() {
     });
     let subgraph = SubgraphBuilder::new()
         .add_sdl(ENTITY_SDL)
-        .entity_resolver("P", Arc::clone(&p_resolver))
-        .entity_resolver("U", RepresentationEntityResolver)
-        .entity_resolver("Node", RepresentationEntityResolver)
-        .entity_resolver("N1", RepresentationEntityResolver)
+        .entity_resolver_impl("P", Arc::clone(&p_resolver))
+        .entity_resolver_impl("U", RepresentationEntityResolver)
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
         .build()
         .expect("valid subgraph");
 
@@ -441,10 +441,10 @@ fn sync_per_item_resolver_is_not_bypassed_in_mixed_batches() {
     });
     let subgraph = SubgraphBuilder::new()
         .add_sdl(ENTITY_SDL)
-        .entity_resolver("P", Arc::clone(&p_resolver))
-        .entity_resolver("U", AsyncOnly)
-        .entity_resolver("Node", RepresentationEntityResolver)
-        .entity_resolver("N1", RepresentationEntityResolver)
+        .entity_resolver_impl("P", Arc::clone(&p_resolver))
+        .entity_resolver_impl("U", AsyncOnly)
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
         .build()
         .expect("valid subgraph");
 
@@ -522,10 +522,10 @@ fn mixed_and_all_sync_partial_fallbacks_preserve_order_and_never_double_resolve(
     });
     let subgraph = SubgraphBuilder::new()
         .add_sdl(ENTITY_SDL)
-        .entity_resolver("P", Arc::clone(&p_partial))
-        .entity_resolver("U", Arc::clone(&u_sync_batch))
-        .entity_resolver("Node", AsyncOnly)
-        .entity_resolver("N1", RepresentationEntityResolver)
+        .entity_resolver_impl("P", Arc::clone(&p_partial))
+        .entity_resolver_impl("U", Arc::clone(&u_sync_batch))
+        .entity_resolver_impl("Node", AsyncOnly)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
         .build()
         .expect("valid subgraph");
 

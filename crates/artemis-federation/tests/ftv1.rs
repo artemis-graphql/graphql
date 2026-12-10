@@ -11,8 +11,8 @@ use artemis_core::{
     subscribe, subscription,
 };
 use artemis_federation::{
-    FEDERATED_TRACING_EXTENSION_KEY, FederatedTraceRequest, FederatedTracingInstrumentation,
-    FederatedTracingOptions, SubgraphBuilder,
+    FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingOptions,
+    FederatedTracingRequest, SubgraphBuilder,
 };
 use base64::Engine as _;
 use prost::Message as _;
@@ -115,8 +115,8 @@ fn find_index(node: &ProtoNode, index: u32) -> &ProtoNode {
         .unwrap_or_else(|| panic!("missing index child `{index}` in {node:?}"))
 }
 
-fn ftv1_headers() -> FederatedTraceRequest {
-    FederatedTraceRequest::Ftv1
+fn ftv1_headers() -> FederatedTracingRequest {
+    FederatedTracingRequest::Ftv1
 }
 
 fn test_subgraph() -> artemis_federation::Subgraph {
@@ -213,7 +213,7 @@ fn test_subgraph() -> artemis_federation::Subgraph {
         .sync_resolver("BoomHolder", "requiredFail", |_| {
             Err(FieldError::new("non-null exploded"))
         })
-        .entity_resolver_fn("Product", |_ctx, rep| {
+        .sync_entity_resolver("Product", |_ctx, rep| {
             let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
             if upc == "bad" {
                 return Err(FieldError::new("product lookup failed")
@@ -542,18 +542,18 @@ async fn absent_or_mismatched_header_emits_no_trace_and_marker_activates_trace()
     );
 
     // `from_header_value` rejects unknown values and trims surrounding whitespace.
-    assert_eq!(FederatedTraceRequest::from_header_value("ftv2"), None);
-    assert_eq!(FederatedTraceRequest::from_header_value("FTV1"), None);
+    assert_eq!(FederatedTracingRequest::from_header_value("ftv2"), None);
+    assert_eq!(FederatedTracingRequest::from_header_value("FTV1"), None);
     assert_eq!(
-        FederatedTraceRequest::from_header_value(" ftv1 "),
-        Some(FederatedTraceRequest::Ftv1)
+        FederatedTracingRequest::from_header_value(" ftv1 "),
+        Some(FederatedTracingRequest::Ftv1)
     );
 
-    // Typed context value `FederatedTraceRequest::Ftv1` -> activates trace.
+    // Typed context value `FederatedTracingRequest::Ftv1` -> activates trace.
     let marked = execute(
         subgraph.schema(),
         ExecutionRequest::new(r#"{ user(id: "1") { name } }"#)
-            .data(FederatedTraceRequest::Ftv1)
+            .data(FederatedTracingRequest::Ftv1)
             .instrumentation(tracer),
     )
     .await;

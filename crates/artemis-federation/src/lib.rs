@@ -10,7 +10,7 @@
 //! - adds the federation directive and scalar definitions of the linked
 //!   version ([`spec`]), plus `_Any`, `_Service`, `_Entity` (only when there
 //!   are resolvable entities — `@key(resolvable: false)` types are excluded),
-//!   `Query._service`, and `Query._entities` ([`transform`](mod@transform));
+//!   `Query._service`, and `Query._entities` ([`transform`]);
 //! - validates `@key`, `@requires` and `@provides` field sets against the
 //!   schema ([`FieldSet`]), unknown directives, and `@composeDirective`;
 //! - routes `_entities` representations by `__typename` to per-type
@@ -33,7 +33,7 @@
 //!         type Query { me: User }
 //!         type User @key(fields: "id") { id: ID! name: String }
 //!     "#)
-//!     .entity_resolver_fn("User", |_ctx, rep| {
+//!     .sync_entity_resolver("User", |_ctx, rep| {
 //!         let id = rep.get("id").cloned().unwrap_or(Value::Null);
 //!         Ok(Value::object([("id", id), ("name", Value::from("Ada"))]))
 //!     })
@@ -61,6 +61,7 @@ pub mod entity;
 pub mod error;
 pub mod field_set;
 pub mod link;
+pub mod metadata;
 pub mod spec;
 pub mod subgraph;
 pub mod tracing;
@@ -68,21 +69,19 @@ pub mod transform;
 mod validate;
 
 pub use entity::{
-    AnyCoercer, BatchFnEntityResolver, EntityBatchResult, EntityContext, EntityResolver,
-    EntityResolverRegistry, FnEntityResolver, Representation, RepresentationEntityResolver,
-    ScopedFnEntityResolver, coerce_any,
+    AnyCoercer, AsyncBatchEntityResolver, EntityBatchResult, EntityContext, EntityResolver,
+    EntityResolverRegistry, Representation, RepresentationEntityResolver, SyncEntityResolver,
+    SyncScopedEntityResolver, coerce_any,
 };
-pub use error::{Diagnostic, ErrorCode, FederationError};
+pub use error::{Diagnostic, DiagnosticCode, FederationError};
 pub use field_set::{FieldSet, FieldSetSelection, FieldSetUsage};
 pub use link::{Link, LinkImport, LinkPurpose, LinkUrl, Links, Version};
+pub use metadata::{EntityKey, EntityKind, EntityType, SubgraphMetadata};
 pub use spec::{FederationDirective, FederationSpec, FederationType};
 pub use subgraph::{Subgraph, SubgraphBuilder};
 pub use tracing::{
     ErrorTransformFn, FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME,
-    FEDERATED_TRACING_HEADER_VALUE, FederatedTraceRequest, FederatedTracingErrors,
-    FederatedTracingInstrumentation, FederatedTracingOptions, ShouldTraceFn,
+    FEDERATED_TRACING_HEADER_VALUE, FederatedTracingErrorPolicy, FederatedTracingInstrumentation,
+    FederatedTracingOptions, FederatedTracingRequest, ShouldTraceFn,
 };
-pub use transform::{
-    EntityKey, EntityKind, EntityType, SubgraphMetadata, TransformedSubgraph, transform,
-    transform_sdl,
-};
+pub use transform::TransformedSubgraph;

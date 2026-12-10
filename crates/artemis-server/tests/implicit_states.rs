@@ -423,7 +423,7 @@ fn federated_tracing_true_preserves_custom_options() {
         .expect("server builds");
     assert!(server.has_federated_tracing());
 
-    // Without `FederatedTraceRequest::Ftv1` in request data, default options do
+    // Without `FederatedTracingRequest::Ftv1` in request data, default options do
     // not emit `extensions.ftv1`; the custom `should_trace(|_| true)` predicate
     // must still be active.
     let resp = block_on(server.execute(Request::new("{ a }")));

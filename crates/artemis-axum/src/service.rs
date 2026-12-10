@@ -22,7 +22,7 @@ use http::{HeaderMap, HeaderValue, Method};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 
 use crate::extract::{
-    GetParams, body_event, decode_get, early_rejection, federated_trace_request, finish_decoding,
+    GetParams, body_event, decode_get, early_rejection, federated_tracing_request, finish_decoding,
     query_event,
 };
 use crate::hook::{ContextOutput, marker};
@@ -978,7 +978,7 @@ fn attach_federated_trace(
     request: Request,
 ) -> Request {
     if config.server.has_federated_tracing()
-        && let Some(trace) = federated_trace_request(headers)
+        && let Some(trace) = federated_tracing_request(headers)
     {
         return request.data(trace);
     }

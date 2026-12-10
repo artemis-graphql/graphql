@@ -149,7 +149,7 @@ impl Startup {
                 b = b.sync_resolver(t.as_str(), f.as_str(), |_| Ok(Value::Null));
             }
             for e in &self.entities {
-                b = b.entity_resolver(e.as_str(), RepresentationEntityResolver);
+                b = b.entity_resolver_impl(e.as_str(), RepresentationEntityResolver);
             }
             b.build().expect("subgraph builds").into_schema()
         } else {
@@ -1113,11 +1113,11 @@ fn products_core() -> Schema {
                 _ => Value::Null,
             })
         })
-        .entity_resolver_fn("Product", |_ctx, rep| Ok(product(rep)))
-        .entity_resolver_fn("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("Inventory", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("Product", |_ctx, rep| Ok(product(rep)))
+        .sync_entity_resolver("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("Inventory", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .unwrap()
         .into_schema()

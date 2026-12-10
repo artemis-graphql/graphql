@@ -155,8 +155,8 @@ pub use artemis_core::{
 };
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
-    FederatedTraceRequest, FederatedTracingErrors, FederatedTracingInstrumentation,
-    FederatedTracingOptions, Representation,
+    FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,
+    FederatedTracingRequest, Representation,
 };
 pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};

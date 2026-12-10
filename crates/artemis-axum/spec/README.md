@@ -221,7 +221,7 @@ streaming transports. "§" is the
   persisted GET reaches execution and a browser navigation still gets the
   page.
 - Federated tracing header (PRs #54, #58): no machine. `GraphQL` attaches
-  `FederatedTraceRequest::Ftv1` before the context hook (so the hook sees
+  `FederatedTracingRequest::Ftv1` before the context hook (so the hook sees
   it and may replace it) when the server has federated tracing on and the
   first `apollo-federation-include-trace` value, trimmed, is `ftv1`; other
   values, or `ftv1` in a later repeated header, attach nothing. SSE
@@ -230,7 +230,7 @@ streaming transports. "§" is the
   extraction (exposed via `GraphQLRequest::federated_trace` for `into_parts`
   callers) and `GraphQLRequest::execute` attaches it when the server has
   federated tracing on; WebSocket attaches nothing, and
-  `federated_trace_request(&headers)` remains available for handlers that do
+  `federated_tracing_request(&headers)` remains available for handlers that do
   not use `GraphQLRequest::execute`. Checked by reading; `tests/ftv1.rs`
   covers both the service and extractor paths.
 - [`Negotiation.tla`](Negotiation.tla) is the decision table for the

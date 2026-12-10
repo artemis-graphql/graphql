@@ -585,7 +585,7 @@ impl Entities {
 
     #[entity(Doc)]
     fn doc(rep: Representation, path: String) -> Value {
-        assert_eq!(rep.typename(), "Doc");
+        assert_eq!(rep.type_name(), "Doc");
         Value::object([
             ("path", Value::from(path.as_str())),
             ("bytes", Value::Int(i64::try_from(path.len()).unwrap())),
