@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use artemis_core::{GraphQLError, OrderedMap, RequestData, Value};
 use artemis_server::{
-    Request, Response as GraphQLResponse, ResponseStream, persisted_query_not_supported_response,
+    Request, Response as GraphQLResponseBody, ResponseStream,
+    persisted_query_not_supported_response,
 };
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use bytes::BytesMut;
@@ -34,7 +35,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 
 use super::lifecycle::{Action, CloseKind, Event, OpEvent, OpStage, Phase};
 use super::message::{self, ClientMessage, Invalid, OperationFrames};
-use super::{Config, ConnectionData, ConnectionInit, ConnectionRejected, InitHook};
+use super::{Config, ConnectionData, ConnectionInit, ConnectionRejection, InitHook};
 use crate::params::Params;
 
 /// Control replies (`pong`, `connection_ack`, refusals) queued before the
@@ -56,13 +57,13 @@ const ID_INDEX_THRESHOLD: usize = 8;
 /// The outcome of the connection init hook.
 enum HookOutcome {
     Accepted(ConnectionData),
-    Rejected(ConnectionRejected),
+    Rejected(ConnectionRejection),
     Panicked,
 }
 
 type HookFuture = Pin<Box<dyn Future<Output = HookOutcome> + Send>>;
 type SubscribeFuture =
-    Pin<Box<dyn Future<Output = Result<ResponseStream, GraphQLResponse>> + Send>>;
+    Pin<Box<dyn Future<Output = Result<ResponseStream, GraphQLResponseBody>> + Send>>;
 
 /// Shared wakeup state between the connection task, the socket's read waker,
 /// and per-operation wakers (when more than one operation is active).
@@ -186,7 +187,7 @@ impl Wake for OpWaker {
 
 /// Where an operation's execution sits.
 enum OpState {
-    /// Context hook failed or panicked synchronously; send this error frame
+    /// Operation hook failed or panicked synchronously; send this error frame
     /// once the socket is ready.
     ImmediateError(Box<[GraphQLError]>),
     /// Running `Server::subscribe(request)`; boxed so the large setup future
@@ -583,7 +584,7 @@ struct KeepAliveState {
 
 /// Active connection state held only while [`Phase::Ready`].
 struct ReadyState {
-    /// Upgrade request parts kept only when a per-operation context hook is configured.
+    /// Upgrade request parts kept only when a per-operation hook is configured.
     parts: Option<Arc<Parts>>,
     /// The data the init hook attached to every operation.
     data: RequestData,
@@ -1313,8 +1314,8 @@ where
             HookOutcome::Accepted(ConnectionData { data, ack }) => {
                 let (next_phase, action) = Phase::Initialising.on(Event::HookAccepted);
                 debug_assert_eq!((next_phase, action), (Phase::Ready, Action::Ack));
-                // Release upgrade parts now if there is no per-operation context hook.
-                let parts = if self.config.context.is_some() {
+                // Release upgrade parts now if there is no per-operation hook.
+                let parts = if self.config.on_operation.is_some() {
                     parts
                 } else {
                     None
@@ -1352,11 +1353,11 @@ where
                 debug_assert_eq!(
                     (next_phase, action),
                     (
-                        Phase::Closing(CloseKind::Internal),
-                        Action::Close(CloseKind::Internal)
+                        Phase::Closing(CloseKind::InternalServerError),
+                        Action::Close(CloseKind::InternalServerError)
                     )
                 );
-                self.enter_closing(CloseKind::Internal, None);
+                self.enter_closing(CloseKind::InternalServerError, None);
             }
         }
     }
@@ -1368,8 +1369,8 @@ where
         };
         let mut request = params.into_request();
         request.data = ready.data.clone();
-        let state = if let Some(hook) = &self.config.context {
-            let parts = ready.parts.as_ref().expect("parts kept for context hook");
+        let state = if let Some(hook) = &self.config.on_operation {
+            let parts = ready.parts.as_ref().expect("parts kept for operation hook");
             match std::panic::catch_unwind(AssertUnwindSafe(|| hook(parts, request))) {
                 Ok(Ok(hooked)) => subscribe(&self.config, hooked),
                 Ok(Err(mut errors)) => {
@@ -1389,7 +1390,7 @@ where
     }
 }
 
-/// Subscribe `request` (after the context hook): a persisted request the
+/// Subscribe `request` (after the operation hook): a persisted request the
 /// server cannot resolve is answered with `PERSISTED_QUERY_NOT_SUPPORTED`, as
 /// over HTTP (`params::unsupported_persisted`).
 fn subscribe(config: &Config, mut request: Request) -> OpState {
@@ -1519,7 +1520,7 @@ const fn should_self_wake(
     !needs_flush || read_pending
 }
 
-fn outcome_of(result: Result<ConnectionData, ConnectionRejected>) -> HookOutcome {
+fn outcome_of(result: Result<ConnectionData, ConnectionRejection>) -> HookOutcome {
     match result {
         Ok(data) => HookOutcome::Accepted(data),
         Err(rejected) => HookOutcome::Rejected(rejected),

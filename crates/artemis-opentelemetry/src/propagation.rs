@@ -276,7 +276,7 @@ pub fn extract_context_with(
 }
 
 /// Extract a [`ParentTraceContext`] from HTTP request headers (for example in
-/// `artemis_axum::GraphQL::context` or `GraphQLWs::context`) using the global
+/// `artemis_axum::GraphQL::context` or `GraphQLWs::on_operation`) using the global
 /// [`TextMapPropagator`], falling back to [`W3cTraceContextPropagator`].
 ///
 /// Returns `None` when no valid trace context header (such as W3C

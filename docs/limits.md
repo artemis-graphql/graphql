@@ -96,7 +96,7 @@ around the limit by moving the page size into a variable.
 
 Request bodies and variables are decoded by `artemis_core::json`, which
 limits nesting to `json::DEFAULT_MAX_NESTING` (128). A context hook
-(`GraphQL::context`, `GraphQLWs::context`) can reject any request before it
+(`GraphQL::context`, `GraphQLWs::on_operation`) can reject any request before it
 executes, for example a query that is too long.
 
 ## Request timeouts and work abortion

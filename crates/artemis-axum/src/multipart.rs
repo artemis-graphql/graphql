@@ -1,7 +1,6 @@
 //! Incremental delivery over HTTP: the `multipart/mixed` response body a
 //! [`crate::GraphQL`] request negotiated with `Accept: multipart/mixed` is
-//! answered with, and its lifecycle ([`PartStage`], [`PartEvent`],
-//! [`part_transition`]).
+//! answered with, and its lifecycle ([`Stage`], [`Event`], [`transition`]).
 //!
 //! The format is the GraphQL-over-HTTP incremental delivery RFC's
 //! (`rfcs/IncrementalDelivery.md` in `graphql/graphql-over-http`, as
@@ -69,7 +68,7 @@ const CLOSE: &[u8] = b"\r\n-----\r\n";
 
 /// Where a multipart response body is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PartStage {
+pub(crate) enum Stage {
     /// Writing one part per payload.
     Streaming,
     /// The close delimiter was written; the body ends. Terminal.
@@ -81,7 +80,7 @@ pub(crate) enum PartStage {
 
 /// What the body observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PartEvent {
+pub(crate) enum Event {
     /// The response stream yielded a payload.
     Payload,
     /// The response stream ended (or panicked, after a last part carrying
@@ -95,7 +94,7 @@ pub(crate) enum PartEvent {
 
 /// What the body writes on a transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PartWrite {
+pub(crate) enum Write {
     Nothing,
     /// A part with the payload.
     Part,
@@ -105,19 +104,26 @@ pub(crate) enum PartWrite {
 
 /// The multipart body's transition table; `None` for pairs that cannot
 /// happen.
-pub(crate) const fn part_transition(
-    stage: PartStage,
-    event: PartEvent,
-) -> Option<(PartStage, PartWrite)> {
-    use PartEvent as E;
-    use PartStage as S;
+pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Write)> {
+    use Event as E;
+    use Stage as S;
     Some(match (stage, event) {
-        (S::Streaming, E::Payload) => (S::Streaming, PartWrite::Part),
-        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, PartWrite::Close),
-        (S::Streaming, E::Dropped) => (S::Aborted, PartWrite::Nothing),
-        (S::Done, E::Dropped) => (S::Done, PartWrite::Nothing),
+        (S::Streaming, E::Payload) => (S::Streaming, Write::Part),
+        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, Write::Close),
+        (S::Streaming, E::Dropped) => (S::Aborted, Write::Nothing),
+        (S::Done, E::Dropped) => (S::Done, Write::Nothing),
         _ => return None,
     })
+}
+
+impl Stage {
+    #[track_caller]
+    fn on(self, event: Event) -> (Self, Write) {
+        match transition(self, event) {
+            Some(next) => next,
+            None => unreachable!("no multipart transition from {self:?} on {event:?}"),
+        }
+    }
 }
 
 /// Minimum slab size reserved when a consumer retains previous parts in flight
@@ -155,7 +161,7 @@ fn part_into(
 }
 
 struct MultipartBody {
-    stage: PartStage,
+    stage: Stage,
     parts_emitted: u8,
     frame_hint: u32,
     stream: ResponseStream,
@@ -164,14 +170,12 @@ struct MultipartBody {
 }
 
 impl MultipartBody {
-    fn on(&mut self, event: PartEvent, response: Option<&GraphQLResponseBody>) -> Option<Bytes> {
-        let Some((stage, write)) = part_transition(self.stage, event) else {
-            unreachable!("no multipart transition from {:?} on {event:?}", self.stage)
-        };
+    fn on(&mut self, event: Event, response: Option<&GraphQLResponseBody>) -> Option<Bytes> {
+        let (stage, write) = self.stage.on(event);
         self.stage = stage;
         match write {
-            PartWrite::Nothing => None,
-            PartWrite::Part => response.map(|r| {
+            Write::Nothing => None,
+            Write::Part => response.map(|r| {
                 part_into(
                     &mut self.buf,
                     &mut self.frame_hint,
@@ -179,7 +183,7 @@ impl MultipartBody {
                     r,
                 )
             }),
-            PartWrite::Close => {
+            Write::Close => {
                 self.stream = ResponseStream::finished();
                 self.shutdown = None;
                 self.buf = BytesMut::new();
@@ -215,7 +219,7 @@ impl http_body::Body for MultipartBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let this = &mut *self;
-        if this.stage != PartStage::Streaming {
+        if this.stage != Stage::Streaming {
             return Poll::Ready(None);
         }
         // The shutdown signal first, as the event stream does: a response
@@ -225,25 +229,25 @@ impl http_body::Body for MultipartBody {
             .as_mut()
             .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready())
         {
-            let data = this.on(PartEvent::Shutdown, None);
+            let data = this.on(Event::Shutdown, None);
             return Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))));
         }
         let data = match this.poll_payload(cx) {
-            Poll::Ready(Some(payload)) => this.on(PartEvent::Payload, Some(&payload)),
-            Poll::Ready(None) => this.on(PartEvent::Ended, None),
+            Poll::Ready(Some(payload)) => this.on(Event::Payload, Some(&payload)),
+            Poll::Ready(None) => this.on(Event::Ended, None),
             Poll::Pending => return Poll::Pending,
         };
         Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.stage != PartStage::Streaming
+        self.stage != Stage::Streaming
     }
 }
 
 impl Drop for MultipartBody {
     fn drop(&mut self) {
-        if let Some((stage, _)) = part_transition(self.stage, PartEvent::Dropped) {
+        if let Some((stage, _)) = transition(self.stage, Event::Dropped) {
             self.stage = stage;
         }
     }
@@ -253,7 +257,7 @@ impl Drop for MultipartBody {
 /// `shutdown`.
 pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown>) -> Response {
     let body = MultipartBody {
-        stage: PartStage::Streaming,
+        stage: Stage::Streaming,
         parts_emitted: 0,
         frame_hint: 0,
         stream,
@@ -275,36 +279,30 @@ pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown
 mod tests {
     use super::*;
 
-    /// Pins every pair of the 3 × 4 `(PartStage, PartEvent)` transition table
+    /// Pins every pair of the 3 × 4 `(Stage, Event)` transition table
     /// to `spec/MultipartBody.tla`.
     #[test]
     fn transition_table_is_pinned() {
-        let stages = [PartStage::Streaming, PartStage::Done, PartStage::Aborted];
+        let stages = [Stage::Streaming, Stage::Done, Stage::Aborted];
         let events = [
-            PartEvent::Payload,
-            PartEvent::Ended,
-            PartEvent::Shutdown,
-            PartEvent::Dropped,
+            Event::Payload,
+            Event::Ended,
+            Event::Shutdown,
+            Event::Dropped,
         ];
         for stage in stages {
             for event in events {
                 let expected = match (stage, event) {
-                    (PartStage::Streaming, PartEvent::Payload) => {
-                        Some((PartStage::Streaming, PartWrite::Part))
+                    (Stage::Streaming, Event::Payload) => Some((Stage::Streaming, Write::Part)),
+                    (Stage::Streaming, Event::Ended | Event::Shutdown) => {
+                        Some((Stage::Done, Write::Close))
                     }
-                    (PartStage::Streaming, PartEvent::Ended | PartEvent::Shutdown) => {
-                        Some((PartStage::Done, PartWrite::Close))
-                    }
-                    (PartStage::Streaming, PartEvent::Dropped) => {
-                        Some((PartStage::Aborted, PartWrite::Nothing))
-                    }
-                    (PartStage::Done, PartEvent::Dropped) => {
-                        Some((PartStage::Done, PartWrite::Nothing))
-                    }
+                    (Stage::Streaming, Event::Dropped) => Some((Stage::Aborted, Write::Nothing)),
+                    (Stage::Done, Event::Dropped) => Some((Stage::Done, Write::Nothing)),
                     _ => None,
                 };
                 assert_eq!(
-                    part_transition(stage, event),
+                    transition(stage, event),
                     expected,
                     "mismatch for ({stage:?}, {event:?})"
                 );

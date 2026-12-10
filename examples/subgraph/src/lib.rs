@@ -33,7 +33,7 @@ mod inventory;
 
 use std::sync::Arc;
 
-use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejected, GraphQLWs};
+use artemis_axum::ws::{ConnectionData, ConnectionInit, ConnectionRejection, GraphQLWs};
 use artemis_axum::{GraphQL, Shutdown};
 use artemis_schema_first::SimpleObject;
 use artemis_server::{Error, Id, Request, Server, Value, codes, stream};
@@ -144,7 +144,7 @@ pub fn viewer_from_headers(
 /// (browsers cannot set headers on a WebSocket); an empty or non-string id
 /// is refused (`4403`).
 #[allow(clippy::needless_pass_by_value)]
-pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, ConnectionRejection> {
     let header = init
         .parts()
         .headers
@@ -158,7 +158,7 @@ pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, Connecti
     };
     match id.map(str::trim) {
         Some(id) if !id.is_empty() => Ok(ConnectionData::new().data(Viewer { id: Id::from(id) })),
-        _ => Err(ConnectionRejected::new(format!("invalid {USER_HEADER}"))),
+        _ => Err(ConnectionRejection::new(format!("invalid {USER_HEADER}"))),
     }
 }
 
