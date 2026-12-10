@@ -65,7 +65,7 @@ impl TypeRef {
 
     /// The innermost named type.
     pub fn named(&self) -> &str {
-        ast_type_named(&self.0)
+        self.0.named_type().as_str()
     }
 
     /// Whether the type is non-null at the top level.
@@ -76,43 +76,13 @@ impl TypeRef {
     /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
     /// list.
     pub(crate) fn list_item_ast(&self) -> Option<&ast::Type> {
-        ast_type_list_item(&self.0)
-    }
-}
-
-fn ast_type_named(ty: &ast::Type) -> &str {
-    match ty {
-        ast::Type::Named(n) | ast::Type::NonNullNamed { name: n, .. } => n.as_str(),
-        ast::Type::List { inner, .. } | ast::Type::NonNullList { inner, .. } => {
-            ast_type_named(inner)
-        }
-    }
-}
-
-pub(crate) fn ast_type_list_item(ty: &ast::Type) -> Option<&ast::Type> {
-    match ty {
-        ast::Type::List { inner, .. } | ast::Type::NonNullList { inner, .. } => Some(inner),
-        ast::Type::Named(_) | ast::Type::NonNullNamed { .. } => None,
-    }
-}
-
-/// Format an `artemis_parser::Type` in standard GraphQL SDL syntax.
-pub(crate) struct DisplayAstType<'a>(pub(crate) &'a ast::Type);
-
-impl fmt::Display for DisplayAstType<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            ast::Type::Named(n) => f.write_str(n.as_str()),
-            ast::Type::NonNullNamed { name, .. } => write!(f, "{}!", name.as_str()),
-            ast::Type::List { inner, .. } => write!(f, "[{}]", DisplayAstType(inner)),
-            ast::Type::NonNullList { inner, .. } => write!(f, "[{}]!", DisplayAstType(inner)),
-        }
+        self.0.list_item()
     }
 }
 
 impl fmt::Display for TypeRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        DisplayAstType(&self.0).fmt(f)
+        self.0.fmt(f)
     }
 }
 

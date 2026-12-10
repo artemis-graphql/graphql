@@ -6,7 +6,7 @@
 
 use artemis_parser as ast;
 
-use crate::sdl::{DisplayAstType, Kind, SchemaIndex, TypeRef};
+use crate::sdl::{Kind, SchemaIndex, TypeRef};
 use crate::types::{ScalarKind, Shape};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,20 +23,14 @@ pub(crate) fn output(index: &SchemaIndex, ty: &TypeRef, shape: &Shape) -> Result
 
 /// Same as [`output`] over a borrowed `artemis_parser::Type` (for list items).
 pub(crate) fn output_ast(index: &SchemaIndex, ty: &ast::Type, shape: &Shape) -> Result<(), String> {
-    match (ty, shape) {
+    match (ty.is_non_null(), shape) {
         (_, Shape::Any | Shape::Unknown) => Ok(()),
-        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, Shape::Option(_)) => {
-            Err(format!(
-                "the field is non-null (`{}`) and the Rust type is an `Option`: return the \
-                 value itself, or make the field nullable in the SDL",
-                DisplayAstType(ty)
-            ))
-        }
-        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, _) => {
-            base(index, ty, shape, Direction::Output)
-        }
-        (_, Shape::Option(inner)) => base(index, ty, inner, Direction::Output),
-        _ => base(index, ty, shape, Direction::Output),
+        (true, Shape::Option(_)) => Err(format!(
+            "the field is non-null (`{ty}`) and the Rust type is an `Option`: return the \
+             value itself, or make the field nullable in the SDL",
+        )),
+        (false, Shape::Option(inner)) => base(index, ty.as_nullable(), inner, Direction::Output),
+        _ => base(index, ty.as_nullable(), shape, Direction::Output),
     }
 }
 
@@ -58,49 +52,42 @@ fn input_ast(
     shape: &Shape,
     has_default: bool,
 ) -> Result<(), String> {
-    match (ty, shape) {
+    match (ty.is_non_null() || has_default, shape) {
         (_, Shape::Any | Shape::Unknown) => Ok(()),
         // An `Option` for a non-null argument is pointless but harmless.
-        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, Shape::Option(s)) => {
-            base(index, ty, s, Direction::Input)
-        }
-        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, _) => {
-            base(index, ty, shape, Direction::Input)
-        }
-        (_, Shape::Option(s)) => base(index, ty, s, Direction::Input),
-        _ if has_default => base(index, ty, shape, Direction::Input),
-        _ => Err(format!(
-            "it is nullable (`{}`), so the Rust type must be an `Option` (or the SDL type \
+        (_, Shape::Option(s)) => base(index, ty.as_nullable(), s, Direction::Input),
+        (true, _) => base(index, ty.as_nullable(), shape, Direction::Input),
+        (false, _) => Err(format!(
+            "it is nullable (`{ty}`), so the Rust type must be an `Option` (or the SDL type \
              non-null, or given a default value)",
-            DisplayAstType(ty)
         )),
     }
 }
 
 /// `ty` without its top-level `!`, against `shape` without its top-level
 /// `Option`.
-fn base(index: &SchemaIndex, ty: &ast::Type, shape: &Shape, dir: Direction) -> Result<(), String> {
+fn base(
+    index: &SchemaIndex,
+    ty: ast::NullableType<'_>,
+    shape: &Shape,
+    dir: Direction,
+) -> Result<(), String> {
     match (ty, shape) {
-        (_, Shape::Any | Shape::Unknown)
-        | (ast::Type::Named(_) | ast::Type::NonNullNamed { .. }, Shape::Option(_)) => Ok(()),
-        (
-            ast::Type::List { inner: item, .. } | ast::Type::NonNullList { inner: item, .. },
-            Shape::List(s),
-        ) => match dir {
+        (_, Shape::Any | Shape::Unknown) | (ast::NullableType::Named(_), Shape::Option(_)) => {
+            Ok(())
+        }
+        (ast::NullableType::List(item), Shape::List(s)) => match dir {
             Direction::Output => output_ast(index, item, s),
             Direction::Input => input_ast(index, item, s, false),
         }
         .map_err(|e| format!("list item: {e}")),
-        (ast::Type::List { inner: item, .. } | ast::Type::NonNullList { inner: item, .. }, _) => {
-            Err(format!(
-                "the SDL type `[{}]` is a list and the Rust type is not a `Vec`",
-                DisplayAstType(item)
-            ))
-        }
-        (ast::Type::Named(name) | ast::Type::NonNullNamed { name, .. }, Shape::List(_)) => Err(
-            format!("the SDL type `{name}` is not a list and the Rust type is a `Vec`"),
-        ),
-        (ast::Type::Named(name) | ast::Type::NonNullNamed { name, .. }, Shape::Scalar(kind)) => {
+        (ast::NullableType::List(_), _) => Err(format!(
+            "the SDL type `{ty}` is a list and the Rust type is not a `Vec`"
+        )),
+        (ast::NullableType::Named(_), Shape::List(_)) => Err(format!(
+            "the SDL type `{ty}` is not a list and the Rust type is a `Vec`"
+        )),
+        (ast::NullableType::Named(name), Shape::Scalar(kind)) => {
             scalar(index, name.as_str(), *kind, dir)
         }
     }

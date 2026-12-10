@@ -19,7 +19,7 @@ use crate::forms::{
 };
 use crate::func::{self, Func, Gen, ReceiverMode, Role, Site, StrippedHelper};
 use crate::names::{did_you_mean, to_camel_case_owned};
-use crate::sdl::{DisplayAstType, FieldInfo, Kind, Loaded, Root, Schema, SchemaSource, TypeInfo};
+use crate::sdl::{FieldInfo, Kind, Loaded, Root, Schema, SchemaSource, TypeInfo};
 use crate::types::{Shape, unwrap_named};
 
 /// Which attribute a function carries.
@@ -875,11 +875,7 @@ fn check_items(
     if let Err(e) = check::output_ast(&schema.index, item_ty, &Shape::of(item)) {
         errors.spanned(
             item,
-            format!(
-                "the items of `{coord}: {}` are `{}`: {e}",
-                field.ty,
-                DisplayAstType(item_ty)
-            ),
+            format!("the items of `{coord}: {}` are `{item_ty}`: {e}", field.ty),
         );
     }
 }

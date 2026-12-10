@@ -188,21 +188,15 @@ fn write_value(out: &mut String, val: &ast::Value) {
 }
 
 fn write_type(out: &mut String, ty: &ast::Type) {
-    match ty {
-        ast::Type::Named(name) => out.push_str(name.as_str()),
-        ast::Type::NonNullNamed { name, .. } => {
-            out.push_str(name.as_str());
-            out.push('!');
-        }
-        ast::Type::List { inner, .. } => {
+    match ty.as_nullable() {
+        ast::NullableType::Named(name) => out.push_str(name.as_str()),
+        ast::NullableType::List(inner) => {
             out.push('[');
             write_type(out, inner);
             out.push(']');
         }
-        ast::Type::NonNullList { inner, .. } => {
-            out.push('[');
-            write_type(out, inner);
-            out.push_str("]!");
-        }
+    }
+    if ty.is_non_null() {
+        out.push('!');
     }
 }
