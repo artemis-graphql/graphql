@@ -20,7 +20,7 @@ impl BatchLoader for ProductLoader {
     type Value = Product;
     type Error = Infallible;
 
-    async fn load(&self, _keys: &[String]) -> Result<HashMap<String, Product>, Infallible> {
+    async fn load_batch(&self, _keys: &[String]) -> Result<HashMap<String, Product>, Infallible> {
         Ok(HashMap::new())
     }
 }

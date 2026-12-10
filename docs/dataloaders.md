@@ -8,8 +8,9 @@ yielded, so an N+1 query becomes one batch per level.
 
 ## Registering a loader
 
-Implement `BatchLoader` and register it once. Every request gets fresh
-loaders, so caches and batches are never shared between requests:
+Implement `BatchLoader` and register it once. Every request scope gets fresh
+loaders (`DataLoader` instances), so caches and batches are never shared between
+requests:
 
 ```rust
 use std::collections::HashMap;
@@ -29,7 +30,7 @@ impl BatchLoader for AuthorLoader {
     type Value = String;
     type Error = std::convert::Infallible;
 
-    fn load(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, String>, Self::Error>> + Send {
+    fn load_batch(&self, ids: &[i64]) -> impl Future<Output = Result<HashMap<i64, String>, Self::Error>> + Send {
         self.0.fetch_add(1, Ordering::SeqCst); // count batches
         std::future::ready(Ok(ids.iter().map(|&id| (id, format!("Author {id}"))).collect()))
     }
@@ -60,11 +61,11 @@ Tester::new(server).execute_blocking("{ books { author } }").assert_ok();
 assert_eq!(batches.load(Ordering::SeqCst), 1);
 ```
 
-- `loader` registers a cloneable loader. `loader_with_config`
+- `loader` registers a cloneable batch loader. `loader_with_config`
   also sets a `LoaderConfig` (maximum batch size, caching). `loader_factory` and
   `loader_factory_named` take a factory. `loader_factory_with_context` builds the loader
   from request data, for example the caller's credentials.
-- `ctx.loader::<L>()` gets this request's loader.
+- `ctx.loader::<L>()` gets this request scope's loader.
 - `entity_loader::<L>("Product", "sku")` serves federation `_entities`
   through a loader by naming the `@key` field (with `entity_loader_with_key`
   for compound keys or custom projections), so `_entities` and ordinary
@@ -89,7 +90,7 @@ impl BatchLoader for Squares {
     type Value = u64;
     type Error = std::convert::Infallible;
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, Self::Error>> + Send {
+    fn load_batch(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, Self::Error>> + Send {
         std::future::ready(Ok(keys.iter().map(|&k| (k, k * k)).collect()))
     }
 }
@@ -123,13 +124,15 @@ async fn futures_join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output
 ```
 
 The crate docs of `artemis-dataloader` cover priming, clearing, `load_many`,
-`dispatch_all`, the loader registry, and the batch and waiter lifecycles
-(model-checked, see [specs](specs.md)).
+`dispatch_all`, and the standalone `LoaderRegistry`. The batch, key-cache,
+chunked-dispatch, and waiter lifecycles live in `artemis-dataloader`'s internal
+`lifecycle` module and TLA+ `spec/` directory (model-checked, see
+[specs](specs.md)).
 
 ## A known sharp edge
 
-A `DataLoader` that is not in the request's registry is never dispatched
+A `DataLoader` that is not in the request scope is never dispatched
 by the executor, so a load on it waits forever. Get loaders with
 `ctx.loader`, not from a `DataLoader` created elsewhere. This is documented
-behaviour (`ProbeForeignLoaderStuck` in the dataloader's specs). It is not
+behaviour (`ProbeForeignLoaderStuck` in `artemis-server`'s specs). It is not
 treated as a bug.

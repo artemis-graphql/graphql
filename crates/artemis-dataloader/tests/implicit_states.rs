@@ -66,7 +66,10 @@ impl BatchLoader for GatedLoader {
     type Value = u64;
     type Error = String;
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
         Gated {
             gate: Arc::clone(&self.gate),
             waker: Arc::clone(&self.waker),
@@ -77,8 +80,7 @@ impl BatchLoader for GatedLoader {
 
 fn chunked_loader() -> (DataLoader<GatedLoader>, GatedLoader) {
     let backend = GatedLoader::default();
-    let loader =
-        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(1));
+    let loader = DataLoader::with_config(backend.clone(), LoaderConfig::new().max_batch_size(1));
     // A non-empty cache sends `load_many` down the `SingleIndexed` path.
     loader.prime(99, 990);
     (loader, backend)
@@ -177,7 +179,10 @@ impl BatchLoader for Identity {
     type Value = u64;
     type Error = String;
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
         std::future::ready(Ok(keys.iter().map(|&k| (k, k)).collect()))
     }
 }
@@ -206,7 +211,7 @@ fn expect_abort_panic<F: Future + Unpin>(fut: &mut F, waker: &Waker) {
 #[test]
 fn dropping_a_loader_with_queued_keys_aborts_its_waiters() {
     for caching in [true, false] {
-        let loader = DataLoader::with_config(Identity, LoaderConfig::new().with_caching(caching));
+        let loader = DataLoader::with_config(Identity, LoaderConfig::new().caching(caching));
         let wake = Arc::new(CountingWake::default());
         let waker = Waker::from(Arc::clone(&wake));
 
@@ -312,7 +317,10 @@ impl BatchLoader for ScriptedChunkLoader {
     type Value = u64;
     type Error = String;
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
         let key = keys[0];
         let outcome = self.outcomes[usize::try_from(key).unwrap()];
         ScriptedChunkFuture { key, outcome }
@@ -338,7 +346,7 @@ fn chunked_dispatch_group1_pending_then_panic_preserves_succeeded_group0() {
     let backend = ScriptedChunkLoader {
         outcomes: Arc::new(vec![SOk, SOk, SOk, SOk, SOk, Pending, Panic]),
     };
-    let loader = DataLoader::with_config(backend, LoaderConfig::new().with_max_batch_size(1));
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
     let noop = Waker::noop();
 
     let mut futs: Vec<_> = (0..7).map(|k| loader.load(k)).collect();
@@ -378,7 +386,7 @@ fn chunked_dispatch_group1_err_then_panic_preserves_succeeded_group0() {
     let backend = ScriptedChunkLoader {
         outcomes: Arc::new(vec![SOk, SOk, SOk, SOk, SErr, Panic]),
     };
-    let loader = DataLoader::with_config(backend, LoaderConfig::new().with_max_batch_size(1));
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
     let noop = Waker::noop();
 
     let mut futs: Vec<_> = (0..6).map(|k| loader.load(k)).collect();
@@ -418,7 +426,7 @@ fn chunked_dispatch_three_groups_transitions_once_without_reinit() {
     let backend = ScriptedChunkLoader {
         outcomes: Arc::new(vec![SOk, SOk, SOk, SOk, SErr, SOk, SOk, SOk, SOk]),
     };
-    let loader = DataLoader::with_config(backend, LoaderConfig::new().with_max_batch_size(1));
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
     let noop = Waker::noop();
 
     let mut futs: Vec<_> = (0..9).map(|k| loader.load(k)).collect();
@@ -474,7 +482,7 @@ impl BatchLoader for TrackedLoader {
     type Value = Arc<()>;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[u64],
     ) -> impl Future<Output = Result<HashMap<u64, Arc<()>>, String>> + Send {
@@ -498,7 +506,7 @@ fn load_many_and_ordered_cached_error_drops_prior_hits_immediately() {
         fail_key: 20,
         gate: Arc::new(AtomicBool::new(true)),
     };
-    let loader = DataLoader::with_config(backend, LoaderConfig::new().with_cache_errors(true));
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().cache_errors(true));
     let noop = Waker::noop();
 
     // Populate a cached error for key 20.

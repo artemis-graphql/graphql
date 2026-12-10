@@ -124,7 +124,8 @@ impl Future for ResolveFuture<'_> {
 }
 
 /// Request-scoped heterogeneous context container (e.g. auth claims, DB pool,
-/// `LoaderRegistry`), indexed by concrete Rust [`TypeId`].
+/// standalone `artemis_dataloader::LoaderRegistry`), indexed by concrete Rust
+/// [`TypeId`].
 #[derive(Default, Clone)]
 pub struct RequestData {
     entries: OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>,

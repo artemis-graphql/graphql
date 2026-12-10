@@ -148,7 +148,7 @@ impl BatchLoader for NameLoader {
     type Value = String;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         ids: &[String],
     ) -> impl Future<Output = Result<HashMap<String, String>, Self::Error>> + Send {

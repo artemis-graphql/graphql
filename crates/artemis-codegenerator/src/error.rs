@@ -2,6 +2,7 @@
 //! location and, where something can be configured, what to configure.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// Where a [`Diagnostic`] points: an SDL source and a 1-based line and
 /// column, or the build configuration.
@@ -29,8 +30,8 @@ pub enum Location {
     },
     /// An SDL source as a whole (a file that cannot be read).
     Source(String),
-    /// The [`Config`](crate::Config) (an option naming something the
-    /// schema does not have).
+    /// The generator or [`Config`](crate::Config) (for example, an invalid
+    /// or conflicting option, or missing build-script environment).
     Config,
     /// The output (a file that cannot be written).
     Output(String),
@@ -122,15 +123,35 @@ impl fmt::Display for Diagnostic {
 ///      (`artemis_server::Value` passes any value through)\n"
 /// );
 /// ```
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CodegenError {
     /// Every problem found.
     pub diagnostics: Vec<Diagnostic>,
+    source: Option<Arc<std::io::Error>>,
 }
+
+impl PartialEq for CodegenError {
+    fn eq(&self, other: &Self) -> bool {
+        self.diagnostics == other.diagnostics
+            && self.source.as_ref().map(|e| e.kind()) == other.source.as_ref().map(|e| e.kind())
+    }
+}
+
+impl Eq for CodegenError {}
 
 impl CodegenError {
     pub(crate) fn new(diagnostics: Vec<Diagnostic>) -> Self {
-        Self { diagnostics }
+        Self {
+            diagnostics,
+            source: None,
+        }
+    }
+
+    pub(crate) fn with_source(diagnostics: Vec<Diagnostic>, source: std::io::Error) -> Self {
+        Self {
+            diagnostics,
+            source: Some(Arc::new(source)),
+        }
     }
 }
 
@@ -155,4 +176,10 @@ impl fmt::Debug for CodegenError {
     }
 }
 
-impl std::error::Error for CodegenError {}
+impl std::error::Error for CodegenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}

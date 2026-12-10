@@ -49,6 +49,25 @@ pub const GRAPHQL_DOCUMENT: &str = "graphql.document";
 /// Standard error classification attribute (`docs/general/recording-errors.md`).
 pub const ERROR_TYPE: &str = "error.type";
 
+/// `error.type` value recorded on failed `graphql.parse` spans.
+pub const ERROR_TYPE_PARSE: &str = "graphql.parse";
+
+/// `error.type` value recorded on failed `graphql.validate` spans.
+pub const ERROR_TYPE_VALIDATE: &str = "graphql.validate";
+
+/// `error.type` value recorded on failed `graphql.subscribe` spans.
+pub const ERROR_TYPE_SUBSCRIBE: &str = "graphql.subscribe";
+
+/// `error.type` value recorded on failed `graphql.execute` /
+/// `graphql.subscription.event` spans.
+pub const ERROR_TYPE_EXECUTE: &str = "graphql.execute";
+
+/// `error.type` value recorded on failed field spans.
+pub const ERROR_TYPE_FIELD: &str = "graphql.field";
+
+/// `error.type` value recorded on failed root request spans.
+pub const ERROR_TYPE_REQUEST: &str = "graphql.error";
+
 /// Fallback request span name when `graphql.operation.type` is not available
 /// (for example on a parse failure).
 pub const SPAN_REQUEST_FALLBACK: &str = "GraphQL Operation";

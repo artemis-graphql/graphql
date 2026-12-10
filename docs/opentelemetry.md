@@ -86,8 +86,10 @@ Choose a filter when you want resolver-level spans:
 
 - `FieldSpans::Resolvers`: only fields backed by a custom registered resolver
   (skips default property lookups and introspection).
-- `FieldSpans::MaxDepth(n)`: all fields up to selection depth `n`.
-- `FieldSpans::ResolversMaxDepth(n)`: custom-resolved fields up to depth `n`.
+- `FieldSpans::MaxDepth(n)`: all fields up to selection depth `n` (`0` behaves
+  like `FieldSpans::Off`).
+- `FieldSpans::ResolversMaxDepth(n)`: custom-resolved fields up to depth `n`
+  (`0` behaves like `FieldSpans::Off`).
 - `FieldSpans::All`: every resolved field.
 - `FieldSpans::Filter(...)`: arbitrary `FieldSpanFilter` predicate on a
   `FieldSpanCandidate` (`parent_type`, `field_def`, `has_custom_resolver`,
@@ -96,7 +98,9 @@ Choose a filter when you want resolver-level spans:
 ### Errors and cancellation
 
 Parse, validation, subscribe, execution, and field errors set the span status
-to `Error`, set `error.type`, and record `graphql.error` events (with
+to `Error`, set `error.type` (`graphql.parse`, `graphql.validate`,
+`graphql.subscribe`, `graphql.execute`, `graphql.field`, and `graphql.error` on
+the root request span), and record `graphql.error` events (with
 `exception.message`, `graphql.error.path`, and `graphql.error.code` when
 present). Dropping an in-flight query, subscription stream, or async field
 future (even one that was never polled), or a panic unwinding through a
