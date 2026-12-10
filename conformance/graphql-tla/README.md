@@ -15,7 +15,7 @@ The kit needs Node 22 or later. `@0no-co/graphql-tla` `0.1.0` is pinned in
 `package.json` and `package-lock.json` (with integrity hashes) and installed
 with `npm ci`.
 
-Run all five areas in strict mode with one command:
+Run all six areas in strict mode with one command:
 
 ```bash
 ./conformance/graphql-tla/run.sh
@@ -40,25 +40,29 @@ build artifact on failure.
 
 ## Current results
 
-All five areas pass with `--strict` against `@0no-co/graphql-tla@0.1.0`
+All six areas pass with `--strict` against `@0no-co/graphql-tla@0.1.0`
 (September 2026 profile):
 
 | Area | Result | Notes |
 |---|---|---|
-| `execution` | 6016 / 6016 | 36 subscription streams; 87 negative controls |
+| `execution` | 6016 / 6016 | 36 subscription streams; `parentValue` tested (42,038 cases); 87 negative controls |
 | `validate` | 3357 / 3357 | 31 rules; 13 unspecified not graded; 15 negative controls |
 | `parse` | 2832 / 2832 | 15 lone-surrogate vectors not graded; 10 negative controls |
 | `schema` | 501 / 501 | 62 / 62 checks; 4 unspecified not graded; 1015 negative controls |
 | `introspect` | 71 / 71 | September 2026 profile; 353 negative controls |
+| `coerce` | 2225 / 2225 | `absent-vs-null`, `nested-fields`, `subscription-source`, `request-extensions`; 19 lone-surrogate vectors not graded; 37,919 negative controls |
 
 ## How the adapter maps the protocol
 
 - **Execution.** For each schema the adapter builds a `Server` from the SDL
   and registers one resolver on every field of every object type. The
-  resolver finds its execution in the request data, reports `call`, and
-  waits on a oneshot channel that the kit's `settle` completes. Objects are
-  `Value::object` with a `__typename`, so abstract types resolve through
-  Artemis's default type resolution.
+  resolver finds its execution in the request data, reports `call` (with the
+  `parent` token read from `ctx.parent_field_value` when `parent-values` is
+  active), and waits on a oneshot channel that the kit's `settle` completes.
+  Root values are passed via `Request::root_value`, subscription events carry
+  the event's token, and resolved objects are `Value::object` with
+  `__typename` (so abstract types resolve through Artemis's default type
+  resolution) and the object's token.
 - **Scheduling.** Everything runs on one thread, on a small executor in
   `src/main.rs`. Only a message from the kit can wake a task, so once no
   task is woken the engine is blocked on the kit and the adapter says
@@ -73,16 +77,24 @@ All five areas pass with `--strict` against `@0no-co/graphql-tla@0.1.0`
 - **Schema, validate, introspect.** A `Server` built from the SDL with no
   resolvers and `Requirements::none()`. `validate` runs
   `artemis_core::validation::validate` on its schema.
+- **Coerce.** A `Server` built from the SDL with resolvers on every object
+  field that record `path` and `ctx.args()` (returning `"ok"`, `{}` or
+  `[{}, {}]` by return type) and subscription source resolvers that record
+  `sourceCalls` and either yield one event or return an error. Requests pass
+  raw `variables` and `extensions` parsed by `artemis_core::json::parse`
+  through `Server::execute` or `Server::subscribe` (validating mode, with
+  `absent-vs-null`, `nested-fields`, `subscription-source` and
+  `request-extensions`).
 - **Crashes.** A panic while answering a vector is reported as `error`,
   which the kit counts as a crash.
 
 ## Not covered
 
-- **`parent-values`.** `artemis_server::Request` has no root value, so a
-  root field's resolver can't be given the kit's initial value. The
-  `parentValue` check is untested.
 - **`deferred-items`.** A list's items come with the list's `settle`.
 - **`error-propagation-off`, `fragment-arguments`.** Artemis has neither.
+- **`exact-numbers`.** `artemis_core::json` stores numbers as `i64` / `f64`,
+  so big JSON numbers are graded under `jsonNumbers`.
 - **Lone surrogates.** Artemis's JSON parser refuses them, so the adapter
   answers those vectors with `unsupported` and they are not graded.
-- **The `coerce` and `coordinate` areas.** Not implemented yet.
+- **The `coordinate` area.** `artemis-parser` parses schema coordinates, but
+  `artemis-core` has no coordinate resolution API yet.
