@@ -12357,7 +12357,7 @@ fn execute_root_type_introspection<'a>(
         };
 
     let target_def = if let Some(name) = fast_name {
-        ctx.schema.type_def(name)
+        ctx.schema.introspectable_type_def(name)
     } else {
         let args = match coerce_argument_values(
             ctx.schema,
@@ -12380,7 +12380,7 @@ fn execute_root_type_introspection<'a>(
         };
         args.get("name")
             .and_then(Value::as_str)
-            .and_then(|n| ctx.schema.type_def(n))
+            .and_then(|n| ctx.schema.introspectable_type_def(n))
     };
 
     let Some(td) = target_def else {
@@ -12527,9 +12527,8 @@ fn precompile_include_deprecated<'a>(
     {
         match &field_node.arguments[0].value.kind {
             ast::ValueKind::Boolean(b) => return IncludeDeprecatedPlan::Static(*b),
-            ast::ValueKind::Null => return IncludeDeprecatedPlan::Static(false),
             ast::ValueKind::Variable(v) => match ctx.variables.get(v.as_str()) {
-                None | Some(Value::Null) => return IncludeDeprecatedPlan::Static(false),
+                None => return IncludeDeprecatedPlan::Static(false),
                 Some(Value::Boolean(b)) => return IncludeDeprecatedPlan::Static(*b),
                 Some(_) => {}
             },
@@ -12674,10 +12673,11 @@ fn execute_introspection_plan_node<'a>(
                     child_set,
                     cf.is_non_null,
                     field_path,
-                    ctx.schema.types().len(),
+                    ctx.schema.introspectable_type_count(),
                     ctx.schema
                         .types()
                         .values()
+                        .filter(|td| ctx.schema.is_type_visible_to_introspection(td))
                         .map(IntrospectionTarget::NamedType),
                 )
             }
@@ -12746,16 +12746,26 @@ fn execute_introspection_plan_node<'a>(
                 let Some(child_set) = cf.child_plan else {
                     return Err(NullBubble);
                 };
+                let cap = if include_deprecated {
+                    ctx.schema.directives().len()
+                } else {
+                    ctx.schema
+                        .directives()
+                        .values()
+                        .filter(|d| d.deprecation.is_none())
+                        .count()
+                };
                 exec_intro_list(
                     ctx,
                     plan,
                     child_set,
                     cf.is_non_null,
                     field_path,
-                    ctx.schema.directives().len(),
+                    cap,
                     ctx.schema
                         .directives()
                         .values()
+                        .filter(|d| include_deprecated || d.deprecation.is_none())
                         .map(IntrospectionTarget::Directive),
                 )
             }
@@ -13114,6 +13124,16 @@ fn execute_introspection_plan_node<'a>(
                             .map(IntrospectionTarget::InputValue),
                     )
                 }
+            }
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveIsDeprecated) => {
+                Ok(Value::Boolean(def.deprecation.is_some()))
+            }
+            (IntrospectionTarget::Directive(def), IntroFieldOp::DirectiveDeprecationReason) => {
+                Ok(def
+                    .deprecation
+                    .as_ref()
+                    .and_then(|d| d.reason.as_ref())
+                    .map_or(Value::Null, |r| Value::String(r.clone())))
             }
 
             _ => Ok(Value::Null),
