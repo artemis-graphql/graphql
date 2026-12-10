@@ -95,7 +95,7 @@ impl BatchLoader for ProductLoader {
     type Value = Value;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         skus: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {

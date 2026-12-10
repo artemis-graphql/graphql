@@ -97,7 +97,7 @@ repository rather than run as published. Read them with this page in mind.
 - **Siblings are not cancelled when a null propagates.** Sibling fields that
   are still pending run to completion and report their own errors. Changing
   this would change responses, so #44 left it as is.
-- **A `DataLoader` outside the request's registry is never dispatched.** A
+- **A `DataLoader` outside the request scope is never dispatched.** A
   load on it waits forever. This is documented and accepted
   (`ProbeForeignLoaderStuck`, #19), and it also applies to a subscription's
   scope (#33).

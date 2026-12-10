@@ -240,7 +240,10 @@ where
         parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
     } else {
         (
-            ParsedDoc::Owned(parse_query_uninstrumented(&request.query)?),
+            ParsedDoc::Owned(parse_query_uninstrumented(
+                &request.query,
+                request.parse_options,
+            )?),
             None,
         )
     };

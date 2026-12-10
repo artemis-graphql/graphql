@@ -119,7 +119,7 @@ impl artemis_dataloader::BatchLoader for ProductLoader {
     type Key = ProductKey;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[ProductKey],
     ) -> impl Future<Output = Result<HashMap<ProductKey, Value>, Self::Error>> + Send {
@@ -459,7 +459,7 @@ impl artemis_dataloader::BatchLoader for IntIdLoader {
     type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
