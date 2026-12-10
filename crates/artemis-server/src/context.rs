@@ -1134,7 +1134,7 @@ impl<'a> EntityCtx<'a> {
     /// Like [`EntityCtx::local`], returning `None` when absent.
     #[inline]
     pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        self.inner.local::<T>()
+        self.inner.local_opt::<T>()
     }
 
     /// A subtree-scoped local context value as a shared `Arc<T>`.

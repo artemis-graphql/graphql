@@ -8,9 +8,10 @@ use std::hash::{BuildHasher, Hasher};
 use artemis_core::OrderedMap;
 use artemis_parser as ast;
 
-use crate::error::{Diagnostic, ErrorCode, FederationError};
+use crate::error::{Diagnostic, DiagnosticCode, FederationError};
 use crate::field_set::FieldSet;
 use crate::link::Links;
+use crate::metadata::{EntityKey, EntityKind, EntityType, SubgraphMetadata};
 use crate::spec::{FederationDirective, FederationSpec};
 
 /// Fast FNV-1a hasher for transient startup-only type-name sets (matching
@@ -48,86 +49,8 @@ impl Hasher for FnvHasher {
 /// Names the transform adds; user schemas must not define them.
 pub const RESERVED_TYPE_NAMES: [&str; 3] = ["_Service", "_Entity", "_Any"];
 
-/// Whether an entity is an object type or an interface (entity interfaces, fed v2.3+).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EntityKind {
-    /// An object type with `@key`.
-    Object,
-    /// An interface type with `@key`.
-    Interface,
-}
-
-/// One `@key` of an entity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EntityKey {
-    /// The parsed `fields:` selection.
-    pub fields: FieldSet,
-    /// `resolvable:` (defaults to `true`).
-    pub resolvable: bool,
-}
-
-/// An entity type: a type with at least one `@key`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EntityType {
-    /// Type name.
-    pub name: String,
-    /// Object or interface.
-    pub kind: EntityKind,
-    /// Keys in declaration order (definition first, then extensions).
-    pub keys: Vec<EntityKey>,
-    /// `true` if the type is an `@interfaceObject`.
-    pub is_interface_object: bool,
-}
-
-impl EntityType {
-    /// `true` if any key is resolvable, i.e. the router may send this
-    /// subgraph representations of this type through `_entities`.
-    pub fn is_resolvable(&self) -> bool {
-        self.keys.iter().any(|k| k.resolvable)
-    }
-}
-
-/// What the transform learned about the subgraph.
-#[derive(Debug, Clone)]
-pub struct SubgraphMetadata {
-    /// Federation version and element names.
-    pub spec: FederationSpec,
-    /// Every `@link` in the schema.
-    pub links: Links,
-    /// Entity types by name, in declaration order.
-    pub entities: OrderedMap<String, EntityType>,
-    /// Name of the query root type.
-    pub query_type: String,
-}
-
-impl SubgraphMetadata {
-    /// The entity type named `name`.
-    pub fn entity(&self, name: &str) -> Option<&EntityType> {
-        self.entities.get(name)
-    }
-
-    /// Object entity types with a resolvable key: the members of `_Entity`.
-    pub fn entity_union_members(&self) -> impl Iterator<Item = &EntityType> {
-        self.entities
-            .values()
-            .filter(|e| e.kind == EntityKind::Object && e.is_resolvable())
-    }
-
-    /// `true` if the schema has `_Entity` and `Query._entities`.
-    pub fn has_entities(&self) -> bool {
-        self.entity_union_members().next().is_some()
-    }
-
-    /// `true` if representations with this `__typename` may be routed to
-    /// an entity resolver (resolvable object entities and entity interfaces).
-    pub fn is_routable(&self, name: &str) -> bool {
-        self.entities
-            .get(name)
-            .is_some_and(EntityType::is_resolvable)
-    }
-}
-
-/// Result of [`transform`].
+/// A transformed subgraph schema: the executable document, `_service { sdl }`,
+/// and extracted [`SubgraphMetadata`].
 #[derive(Debug, Clone)]
 pub struct TransformedSubgraph {
     /// The executable schema document (user SDL plus federation additions).
@@ -138,20 +61,43 @@ pub struct TransformedSubgraph {
     pub metadata: SubgraphMetadata,
 }
 
-/// Parse and transform one SDL string. See [`transform`].
-pub fn transform_sdl(sdl: &str) -> Result<TransformedSubgraph, FederationError> {
-    let doc = parse_sdl(sdl)?;
-    transform(vec![doc])
+impl TransformedSubgraph {
+    /// Parse and transform one SDL string. See [`Self::from_documents`].
+    pub fn from_sdl(sdl: &str) -> Result<Self, FederationError> {
+        let doc = parse_sdl(sdl)?;
+        Self::from_documents(vec![doc])
+    }
+
+    /// Transform the user's subgraph SDL documents into an executable document.
+    ///
+    /// The transform:
+    /// 1. resolves `@link`s and the federation version (no federation link means
+    ///    a federation v1 subgraph);
+    /// 2. promotes `extend type T` without a base definition to a definition
+    ///    (subgraphs routinely extend types owned elsewhere, including `Query`);
+    /// 3. collects entities (`@key`, honouring `resolvable: false`);
+    /// 4. appends definitions for the link spec, the federation directives and
+    ///    scalars of the linked version (under their local names, skipping any
+    ///    the user defined), `_Any`, `_Service`, `_Entity` (only when there are
+    ///    resolvable object entities), `Query._service`, and `Query._entities`
+    ///    (only with `_Entity`).
+    ///
+    /// It does not validate field sets; that needs the built schema (see
+    /// [`crate::SubgraphBuilder::build`]).
+    #[allow(clippy::too_many_lines)]
+    pub fn from_documents(docs: Vec<ast::Document>) -> Result<Self, FederationError> {
+        transform_documents(docs)
+    }
 }
 
-/// Parse an SDL string, mapping syntax errors to [`ErrorCode::InvalidGraphQL`].
+/// Parse an SDL string, mapping syntax errors to [`DiagnosticCode::InvalidGraphQL`].
 pub fn parse_sdl(sdl: &str) -> Result<ast::Document, FederationError> {
     ast::parse_type_system(sdl).into_result().map_err(|errs| {
         FederationError::new(
             errs.into_iter()
                 .map(|e| {
                     Diagnostic::new(
-                        ErrorCode::InvalidGraphQL,
+                        DiagnosticCode::InvalidGraphQL,
                         format!("{} ({}:{})", e.message, e.location.line, e.location.column),
                     )
                 })
@@ -160,24 +106,8 @@ pub fn parse_sdl(sdl: &str) -> Result<ast::Document, FederationError> {
     })
 }
 
-/// Transform the user's subgraph SDL documents into an executable document.
-///
-/// The transform:
-/// 1. resolves `@link`s and the federation version (no federation link means
-///    a federation v1 subgraph);
-/// 2. promotes `extend type T` without a base definition to a definition
-///    (subgraphs routinely extend types owned elsewhere, including `Query`);
-/// 3. collects entities (`@key`, honouring `resolvable: false`);
-/// 4. appends definitions for the link spec, the federation directives and
-///    scalars of the linked version (under their local names, skipping any
-///    the user defined), `_Any`, `_Service`, `_Entity` (only when there are
-///    resolvable object entities), `Query._service`, and `Query._entities`
-///    (only with `_Entity`).
-///
-/// It does not validate field sets; that needs the built schema (see
-/// [`crate::SubgraphBuilder::build`]).
 #[allow(clippy::too_many_lines)]
-pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, FederationError> {
+fn transform_documents(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, FederationError> {
     let mut diagnostics = Vec::new();
 
     let sdl = if docs.len() == 1 {
@@ -267,7 +197,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         for reserved in RESERVED_TYPE_NAMES {
             if defined_types.contains(reserved) {
                 diagnostics.push(Diagnostic::new(
-                    ErrorCode::ReservedName,
+                    DiagnosticCode::ReservedName,
                     format!("Type \"{reserved}\" is reserved by the federation subgraph transform"),
                 ));
             }
@@ -298,7 +228,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
                 for f in fields {
                     if matches!(f.name.as_str(), "_service" | "_entities") {
                         diagnostics.push(Diagnostic::new(
-                            ErrorCode::ReservedName,
+                            DiagnosticCode::ReservedName,
                             format!(
                                 "Field \"{query_type_str}.{}\" is reserved by the federation subgraph transform",
                                 f.name.as_str()
@@ -322,7 +252,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
                                     name: owned_name,
                                     kind,
                                     keys: vec![key],
-                                    is_interface_object: false,
+                                    interface_object: false,
                                 },
                             );
                         }
@@ -331,7 +261,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
                 }
             }
             if is_interface_object && let Some(e) = entities.get_mut(name.as_str()) {
-                e.is_interface_object = true;
+                e.interface_object = true;
             }
         }
 
@@ -376,7 +306,7 @@ pub fn transform(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, Federa
         definitions[idx] = ast::Definition::Type(promote_extension(ext));
     }
 
-    let subgraph_def_count = if metadata.has_entities() { 4 } else { 3 };
+    let subgraph_def_count = if metadata.has_entity_union() { 4 } else { 3 };
     definitions.reserve(spec_def_count + subgraph_def_count);
     metadata
         .spec
@@ -444,9 +374,9 @@ fn push_subgraph_definitions_ast(
         },
     )));
 
-    let has_entities = metadata.has_entities();
-    let mut query_fields = Vec::with_capacity(if has_entities { 2 } else { 1 });
-    if has_entities {
+    let has_entity_union = metadata.has_entity_union();
+    let mut query_fields = Vec::with_capacity(if has_entity_union { 2 } else { 1 });
+    if has_entity_union {
         query_fields.push(ast::FieldDefinition {
             description: None,
             name: name("_entities"),
@@ -495,7 +425,7 @@ fn push_subgraph_definitions_ast(
         )));
     }
 
-    if has_entities {
+    if has_entity_union {
         let member_count = metadata.entity_union_members().count();
         let mut member_types = Vec::with_capacity(member_count);
         for e in metadata.entity_union_members() {
@@ -523,7 +453,7 @@ fn parse_key(dir: &ast::Directive, type_name: &str) -> Result<EntityKey, Diagnos
             ("resolvable", ast::ValueKind::Null) => {}
             (name, _) => {
                 return Err(Diagnostic::new(
-                    ErrorCode::InvalidDirectiveArgument,
+                    DiagnosticCode::InvalidDirectiveArgument,
                     format!(
                         "On type \"{type_name}\", invalid argument \"{name}\" for @{}",
                         dir.name.as_str()
@@ -534,7 +464,7 @@ fn parse_key(dir: &ast::Directive, type_name: &str) -> Result<EntityKey, Diagnos
     }
     let Some(fields) = fields else {
         return Err(Diagnostic::new(
-            ErrorCode::InvalidDirectiveArgument,
+            DiagnosticCode::InvalidDirectiveArgument,
             format!(
                 "On type \"{type_name}\", @{} is missing its required \"fields\" argument",
                 dir.name.as_str()
@@ -543,7 +473,7 @@ fn parse_key(dir: &ast::Directive, type_name: &str) -> Result<EntityKey, Diagnos
     };
     let fields = FieldSet::parse(fields).map_err(|msg| {
         Diagnostic::new(
-            ErrorCode::KeyInvalidFields,
+            DiagnosticCode::KeyInvalidFields,
             format!("On type \"{type_name}\", for @key(fields: \"{fields}\"): {msg}"),
         )
     })?;

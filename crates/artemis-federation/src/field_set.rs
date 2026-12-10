@@ -7,7 +7,7 @@ use std::fmt;
 use artemis_core::{FieldDef, OrderedMap, Schema, TypeDef, Value};
 use artemis_parser as ast;
 
-use crate::error::{Diagnostic, ErrorCode};
+use crate::error::{Diagnostic, DiagnosticCode};
 
 /// A parsed field set such as `"sku variation { id }"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +50,11 @@ pub enum FieldSetUsage {
 }
 
 impl FieldSetUsage {
-    const fn invalid_code(self) -> ErrorCode {
+    const fn invalid_code(self) -> DiagnosticCode {
         match self {
-            Self::Key => ErrorCode::KeyInvalidFields,
-            Self::Requires => ErrorCode::RequiresInvalidFields,
-            Self::Provides => ErrorCode::ProvidesInvalidFields,
+            Self::Key => DiagnosticCode::KeyInvalidFields,
+            Self::Requires => DiagnosticCode::RequiresInvalidFields,
+            Self::Provides => DiagnosticCode::ProvidesInvalidFields,
         }
     }
 
@@ -421,7 +421,7 @@ struct Validator<'a> {
 }
 
 impl Validator<'_> {
-    fn err(&self, out: &mut Vec<Diagnostic>, code: ErrorCode, msg: impl fmt::Display) {
+    fn err(&self, out: &mut Vec<Diagnostic>, code: DiagnosticCode, msg: impl fmt::Display) {
         out.push(Diagnostic::new(
             code,
             format!(
@@ -514,7 +514,7 @@ impl Validator<'_> {
         };
         if has_arguments {
             let code = match self.usage {
-                FieldSetUsage::Key => ErrorCode::KeyFieldsHasArgs,
+                FieldSetUsage::Key => DiagnosticCode::KeyFieldsHasArgs,
                 _ => invalid,
             };
             self.err(
@@ -528,7 +528,7 @@ impl Validator<'_> {
         } else if !field.arguments.is_empty() && self.usage == FieldSetUsage::Key {
             self.err(
                 out,
-                ErrorCode::KeyFieldsHasArgs,
+                DiagnosticCode::KeyFieldsHasArgs,
                 format_args!(
                     "field \"{}.{name}\" cannot be included because it has arguments",
                     parent.name()
@@ -537,8 +537,8 @@ impl Validator<'_> {
         }
         if depth == 0 && self.require_external && !(self.is_external)(parent, field) {
             let code = match self.usage {
-                FieldSetUsage::Requires => ErrorCode::RequiresFieldsMissingExternal,
-                FieldSetUsage::Provides => ErrorCode::ProvidesFieldsMissingExternal,
+                FieldSetUsage::Requires => DiagnosticCode::RequiresFieldsMissingExternal,
+                FieldSetUsage::Provides => DiagnosticCode::ProvidesFieldsMissingExternal,
                 FieldSetUsage::Key => invalid,
             };
             self.err(
@@ -558,7 +558,7 @@ impl Validator<'_> {
         if self.usage == FieldSetUsage::Key && target.is_abstract_type() {
             self.err(
                 out,
-                ErrorCode::KeyFieldsSelectInvalidType,
+                DiagnosticCode::KeyFieldsSelectInvalidType,
                 format_args!(
                     "field \"{}.{name}\" is a {} type which is not allowed in @key",
                     parent.name(),

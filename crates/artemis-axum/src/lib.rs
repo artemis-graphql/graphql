@@ -189,7 +189,7 @@ mod timer;
 #[cfg(feature = "ws")]
 pub mod ws;
 
-pub use extract::{GraphQLRequest, federated_trace_request};
+pub use extract::{GraphQLRequest, federated_tracing_request};
 pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};
 pub use hook::{ContextOutput, marker};
 pub use rejection::GraphQLRejection;

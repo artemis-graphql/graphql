@@ -26,7 +26,7 @@ pub fn products_subgraph() -> Subgraph {
                 _ => Value::Null,
             })
         })
-        .entity_resolver_fn("Product", |_ctx, rep| {
+        .sync_entity_resolver("Product", |_ctx, rep| {
             let mut fields = rep.into_fields();
             if !fields.contains_key("id") {
                 let id = fields
@@ -37,10 +37,10 @@ pub fn products_subgraph() -> Subgraph {
             }
             Ok(Value::Object(fields))
         })
-        .entity_resolver_fn("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("Inventory", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("Inventory", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .expect("products subgraph builds")
 }

@@ -23,7 +23,7 @@ use artemis_bench::corpora::federation::{BATCH_SIZES, ENTITIES_QUERY, EntityMix,
 use artemis_bench::corpora::graphql;
 use artemis_core::{ExecutionRequest, execute_document};
 use artemis_federation::{
-    FederatedTraceRequest, FederatedTracingInstrumentation, SubgraphBuilder, transform_sdl,
+    FederatedTracingInstrumentation, FederatedTracingRequest, SubgraphBuilder, TransformedSubgraph,
 };
 use artemis_parser::parse;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -37,7 +37,9 @@ fn bench_transform(c: &mut Criterion) {
     ] {
         group.throughput(Throughput::Bytes(sdl.len() as u64));
         group.bench_with_input(BenchmarkId::new("transform", name), sdl, |b, src| {
-            b.iter(|| black_box(transform_sdl(black_box(src)).expect("transforms")));
+            b.iter(|| {
+                black_box(TransformedSubgraph::from_sdl(black_box(src)).expect("transforms"))
+            });
         });
         group.bench_with_input(BenchmarkId::new("build", name), sdl, |b, src| {
             b.iter(|| {
@@ -135,7 +137,7 @@ fn bench_ftv1(c: &mut Criterion) {
     });
 
     let req_present = support::entities_request(100, EntityMix::MixedTypes)
-        .data(FederatedTraceRequest::Ftv1)
+        .data(FederatedTracingRequest::Ftv1)
         .shared_instrumentations(Arc::from(
             [tracer as Arc<dyn artemis_core::Instrumentation>],
         ));

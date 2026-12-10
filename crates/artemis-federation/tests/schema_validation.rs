@@ -5,7 +5,7 @@ mod common;
 
 use artemis_core::Value;
 use artemis_federation::{
-    ErrorCode, FederationError, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+    DiagnosticCode, FederationError, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
 };
 use common::{reps, run_ok};
 
@@ -15,7 +15,7 @@ fn build(sdl: &str) -> Result<Subgraph, FederationError> {
     SubgraphBuilder::new().add_sdl(sdl).build()
 }
 
-fn codes(sdl: &str) -> Vec<ErrorCode> {
+fn codes(sdl: &str) -> Vec<DiagnosticCode> {
     match build(sdl) {
         Ok(_) => Vec::new(),
         Err(e) => e.diagnostics.into_iter().map(|d| d.code).collect(),
@@ -28,19 +28,19 @@ fn key_field_sets_are_validated() {
         codes(&format!(
             "{FED} type Query {{ a: Int }} type T @key(fields: \"upc\") {{ id: ID! }}"
         )),
-        [ErrorCode::KeyInvalidFields]
+        [DiagnosticCode::KeyInvalidFields]
     );
     assert_eq!(
         codes(&format!(
             "{FED} type Query {{ a: Int }} type T @key(fields: \"f\") {{ f(x: Int): ID }}"
         )),
-        [ErrorCode::KeyFieldsHasArgs]
+        [DiagnosticCode::KeyFieldsHasArgs]
     );
     assert_eq!(
         codes(&format!(
             "{FED} type Query {{ a: Int }} type T @key(fields: \"u {{ __typename }}\") {{ u: U }} union U = Query"
         )),
-        [ErrorCode::KeyFieldsSelectInvalidType]
+        [DiagnosticCode::KeyFieldsSelectInvalidType]
     );
     // Keys on extensions and nested keys work.
     {
@@ -68,40 +68,40 @@ fn requires_and_provides_are_validated() {
 
     assert_eq!(
         codes(&ok.replace("price: Int @external", "price: Int")),
-        [ErrorCode::RequiresFieldsMissingExternal]
+        [DiagnosticCode::RequiresFieldsMissingExternal]
     );
     assert_eq!(
         codes(&ok.replace(
             "@requires(fields: \"price\")",
             "@requires(fields: \"cost\")"
         )),
-        [ErrorCode::RequiresInvalidFields]
+        [DiagnosticCode::RequiresInvalidFields]
     );
     assert_eq!(
         codes(&ok.replace("name: String @external", "name: String")),
-        [ErrorCode::ProvidesFieldsMissingExternal]
+        [DiagnosticCode::ProvidesFieldsMissingExternal]
     );
     assert_eq!(
         codes(&ok.replace("@provides(fields: \"name\")", "@provides(fields: \"nope\")")),
-        [ErrorCode::ProvidesInvalidFields]
+        [DiagnosticCode::ProvidesInvalidFields]
     );
     assert_eq!(
         codes(&ok.replace(
             "id: ID!\n          price",
             "id: ID! @provides(fields: \"x\")\n          price"
         )),
-        [ErrorCode::ProvidesOnNonObjectField]
+        [DiagnosticCode::ProvidesOnNonObjectField]
     );
     assert_eq!(
         codes(&ok.replace(
             "@requires(fields: \"price\")",
             "@requires(fields: \"price {\")"
         )),
-        [ErrorCode::RequiresInvalidFields]
+        [DiagnosticCode::RequiresInvalidFields]
     );
     assert_eq!(
         codes(&ok.replace("@requires(fields: \"price\")", "@requires(fields: 1)")),
-        [ErrorCode::InvalidDirectiveArgument]
+        [DiagnosticCode::InvalidDirectiveArgument]
     );
     // A type-level @external makes its fields external.
     {
@@ -123,7 +123,7 @@ fn unknown_directives_are_reported_with_import_hints() {
     assert!(
         err.diagnostics
             .iter()
-            .all(|d| d.code == ErrorCode::UnknownDirective)
+            .all(|d| d.code == DiagnosticCode::UnknownDirective)
     );
     let msg = &err.diagnostics[0].message;
     assert!(
@@ -162,7 +162,7 @@ fn compose_directive_rules() {
     for bad in ["custom", "@missing", "@local", "@key", "@deprecated"] {
         assert_eq!(
             codes(&base.replace("NAME", bad)),
-            [ErrorCode::DirectiveCompositionError],
+            [DiagnosticCode::DirectiveCompositionError],
             "{bad}"
         );
     }
@@ -174,25 +174,25 @@ fn link_errors() {
         codes(
             r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@interfaceObject"]) type Query { a: Int }"#
         ),
-        [ErrorCode::UnknownFederationImport]
+        [DiagnosticCode::UnknownFederationImport]
     );
     assert_eq!(
         codes(
             r#"extend schema @link(url: "https://specs.apollo.dev/federation/v3.0") type Query { a: Int }"#
         ),
-        [ErrorCode::UnknownFederationLinkVersion]
+        [DiagnosticCode::UnknownFederationLinkVersion]
     );
     assert_eq!(
         codes(r#"extend schema @link(url: "not a url") type Query { a: Int }"#),
-        [ErrorCode::InvalidLinkIdentifier]
+        [DiagnosticCode::InvalidLinkIdentifier]
     );
     assert_eq!(
         codes(
             r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: [{ name: "@key", as: "primaryKey" }]) type Query { a: Int }"#
         ),
-        [ErrorCode::InvalidLinkDirectiveUsage]
+        [DiagnosticCode::InvalidLinkDirectiveUsage]
     );
-    assert_eq!(codes("type Query {"), [ErrorCode::InvalidGraphQL]);
+    assert_eq!(codes("type Query {"), [DiagnosticCode::InvalidGraphQL]);
 }
 
 #[test]
@@ -202,13 +202,13 @@ fn entity_resolver_registration_is_checked() {
     );
     let err = SubgraphBuilder::new()
         .add_sdl(&sdl)
-        .entity_resolver("X", RepresentationEntityResolver)
-        .entity_resolver("S", RepresentationEntityResolver)
-        .entity_resolver("Missing", RepresentationEntityResolver)
+        .entity_resolver_impl("X", RepresentationEntityResolver)
+        .entity_resolver_impl("S", RepresentationEntityResolver)
+        .entity_resolver_impl("Missing", RepresentationEntityResolver)
         .build()
         .unwrap_err();
     assert_eq!(err.diagnostics.len(), 3);
-    assert!(err.has_code(ErrorCode::UnknownEntityType));
+    assert!(err.has(DiagnosticCode::UnknownEntityType));
 
     let err = SubgraphBuilder::new()
         .add_sdl(&sdl)
@@ -216,7 +216,10 @@ fn entity_resolver_registration_is_checked() {
         .build()
         .unwrap_err();
     assert_eq!(err.diagnostics.len(), 1);
-    assert_eq!(err.diagnostics[0].code, ErrorCode::MissingEntityResolver);
+    assert_eq!(
+        err.diagnostics[0].code,
+        DiagnosticCode::MissingEntityResolver
+    );
     assert!(err.diagnostics[0].message.contains("\"T\""));
 
     // Lenient by default.
@@ -226,18 +229,18 @@ fn entity_resolver_registration_is_checked() {
 #[test]
 fn core_schema_errors_are_reported() {
     let err = build(&format!("{FED} type Query {{ a: Missing }}")).unwrap_err();
-    assert!(err.has_code(ErrorCode::Schema));
+    assert!(err.has(DiagnosticCode::InvalidSchema));
 }
 
 #[test]
 fn reserved_names() {
     assert_eq!(
         codes("type Query { _entities: Int }"),
-        [ErrorCode::ReservedName]
+        [DiagnosticCode::ReservedName]
     );
     assert_eq!(
         codes("type Query { a: Int } scalar _Any"),
-        [ErrorCode::ReservedName]
+        [DiagnosticCode::ReservedName]
     );
 }
 
@@ -255,8 +258,8 @@ fn federation_v1_subgraph() {
             }
             "#,
         )
-        .entity_resolver("Product", RepresentationEntityResolver)
-        .entity_resolver("User", RepresentationEntityResolver)
+        .entity_resolver_impl("Product", RepresentationEntityResolver)
+        .entity_resolver_impl("User", RepresentationEntityResolver)
         .sync_resolver("User", "reviews", |ctx| {
             let name = common::field(ctx.parent, "username")
                 .and_then(Value::as_str)
@@ -266,7 +269,7 @@ fn federation_v1_subgraph() {
         .build()
         .unwrap();
     let meta = subgraph.metadata();
-    assert!(!meta.spec.is_fed2());
+    assert!(!meta.spec.is_v2());
     assert!(subgraph.schema().type_def("_FieldSet").is_some());
     assert!(
         subgraph
@@ -300,7 +303,7 @@ fn namespaced_and_renamed_imports_end_to_end() {
             }
             "#,
         )
-        .entity_resolver("T", RepresentationEntityResolver)
+        .entity_resolver_impl("T", RepresentationEntityResolver)
         .build()
         .unwrap_or_else(|e| panic!("{e}"));
     let schema = subgraph.schema();
@@ -310,7 +313,7 @@ fn namespaced_and_renamed_imports_end_to_end() {
     assert!(schema.type_def("Scope").is_some());
     assert!(schema.type_def("fed__FieldSet").is_some());
     assert!(schema.type_def("fed__Policy").is_none());
-    assert!(subgraph.metadata().has_entities());
+    assert!(subgraph.metadata().has_entity_union());
 }
 
 #[test]
@@ -319,10 +322,10 @@ fn multiple_sdl_documents() {
         .add_sdl(FED)
         .add_sdl("type Query { a: Int }")
         .add_sdl("type T @key(fields: \"id\") { id: ID! }")
-        .entity_resolver("T", RepresentationEntityResolver)
+        .entity_resolver_impl("T", RepresentationEntityResolver)
         .build()
         .unwrap();
-    assert!(subgraph.metadata().has_entities());
+    assert!(subgraph.metadata().has_entity_union());
     assert!(subgraph.sdl().contains("type T @key"));
     assert!(subgraph.sdl().contains("extend schema @link"));
 }
@@ -331,7 +334,7 @@ fn multiple_sdl_documents() {
 fn query_root_created_when_absent() {
     let subgraph = SubgraphBuilder::new()
         .add_sdl(&format!("{FED} type T @key(fields: \"id\") {{ id: ID! }}"))
-        .entity_resolver("T", RepresentationEntityResolver)
+        .entity_resolver_impl("T", RepresentationEntityResolver)
         .build()
         .unwrap();
     assert_eq!(subgraph.schema().query_type_name(), "Query");

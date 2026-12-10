@@ -609,7 +609,7 @@ async fn field_spans_filter_non_trivial_and_max_depth_and_record_document() {
 
 #[tokio::test]
 async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
-    use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, FederatedTraceRequest};
+    use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingRequest};
 
     const NESTED_SDL: &str = r"
         type Query {
@@ -660,7 +660,7 @@ async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
     let resp = server
         .execute(
             Request::new("{ groups { id nested { label computed } } }")
-                .data(FederatedTraceRequest::Ftv1),
+                .data(FederatedTracingRequest::Ftv1),
         )
         .await;
     assert!(resp.is_ok());

@@ -22,7 +22,7 @@ use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
     EntityResolver, FederatedTracingInstrumentation, FederatedTracingOptions, FederationDirective,
     FederationError, FieldSetSelection, Representation, RepresentationEntityResolver,
-    SubgraphBuilder, SubgraphMetadata, TransformedSubgraph, transform,
+    SubgraphBuilder, SubgraphMetadata, TransformedSubgraph,
 };
 use artemis_parser::{self as ast, OperationType};
 
@@ -1642,7 +1642,7 @@ impl ServerBuilder {
     /// Enable or disable Apollo federated inline tracing (`ftv1`, default
     /// `false`).
     ///
-    /// When enabled, requests carrying [`artemis_federation::FederatedTraceRequest::Ftv1`]
+    /// When enabled, requests carrying [`artemis_federation::FederatedTracingRequest::Ftv1`]
     /// in their request context return a base64-encoded protobuf `Trace` in
     /// `extensions.ftv1`. `artemis-axum`'s `GraphQL` service automatically
     /// translates the `apollo-federation-include-trace: ftv1` HTTP header into
@@ -1778,7 +1778,7 @@ impl ServerBuilder {
         // The transform consumes the documents: a subgraph that transforms
         // is built from its result, and one that does not builds nothing.
         let transformed: Option<TransformedSubgraph> = if stage == Stage::Subgraph {
-            match transform(std::mem::take(&mut docs)) {
+            match TransformedSubgraph::from_documents(std::mem::take(&mut docs)) {
                 Ok(t) => {
                     stage = advance(stage, BuildEvent::TransformSucceeded);
                     Some(t)
@@ -2195,7 +2195,7 @@ impl ServerBuilder {
                 });
                 for (reg, kept) in self.entities.into_iter().zip(keep_entities) {
                     if kept {
-                        sb = sb.entity_resolver(reg.type_name, reg.make.make(&shared));
+                        sb = sb.entity_resolver_impl(reg.type_name, reg.make.make(&shared));
                     }
                 }
                 match sb.build() {
@@ -2479,7 +2479,7 @@ fn advance(stage: Stage, event: BuildEvent) -> Stage {
 
 fn push_federation_diags(diags: &mut Vec<Diagnostic>, e: FederationError) {
     for d in e.diagnostics {
-        if d.code == artemis_federation::ErrorCode::Schema {
+        if d.code == artemis_federation::DiagnosticCode::InvalidSchema {
             diags.push(Diagnostic::new(DiagnosticCode::InvalidSchema, d.message));
         } else {
             diags.push(Diagnostic::new(
