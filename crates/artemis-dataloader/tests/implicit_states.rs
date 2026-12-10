@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker};
 
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderRegistry};
 
@@ -275,6 +275,395 @@ fn deduplicated_same_waker_wakes_once_and_survives_partial_drop() {
         );
         expect_abort_panic(&mut c, &waker);
     }
+}
+
+/// Build a `Waker` whose `clone` panics, used to test unwind safety in
+/// `Waiter::park`.
+#[allow(unsafe_code)]
+fn panicking_clone_waker() -> Waker {
+    fn clone_panic(_: *const ()) -> RawWaker {
+        panic!("boom in Waker::clone")
+    }
+    fn noop(_: *const ()) {}
+
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone_panic, noop, noop, noop);
+    // SAFETY: `VTABLE` never dereferences the null data pointer; `wake`,
+    // `wake_by_ref`, and `drop` are no-ops, and `clone` unwinds without
+    // touching memory.
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+}
+
+/// BW-3 (`CountMatchesHolders`, `ParkedWaiterPresent`, `EveryFutureFinishes`).
+///
+/// Trace (`spec/asis/BatchWaitersSharedParkAsIs.tla`): two futures park on the
+/// same shared waiter entry (`count = 2`). One re-parks with a different waker
+/// whose `Waker::clone` panics inside `insert_waiter`, then unwinds and drops.
+/// The old entry's count must not have been decremented before `insert_waiter`
+/// succeeded, or the drop decrements a second time, removes the shared entry,
+/// and leaves the sibling future never woken.
+#[test]
+fn panicking_waker_clone_on_shared_entry_repark_still_wakes_sibling() {
+    let bad_waker = panicking_clone_waker();
+
+    // Case 1: dispatch resolves the batch normally; sibling must be woken and finish.
+    {
+        let loader = DataLoader::new(Identity);
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut sibling = loader.load(1);
+        let mut unwinder = loader.load(2);
+        assert!(poll_once(&mut sibling, &waker).is_pending());
+        assert!(poll_once(&mut unwinder, &waker).is_pending());
+        assert_eq!(
+            Arc::strong_count(&wake),
+            3, // `wake` + `waker` + 1 shared clone in batch
+            "both futures should share one waiter entry"
+        );
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = poll_once(&mut unwinder, &bad_waker);
+        }));
+        assert!(
+            panicked.is_err(),
+            "re-park with panicking waker must unwind"
+        );
+        drop(unwinder);
+
+        assert_eq!(
+            Arc::strong_count(&wake),
+            3,
+            "dropping the unwound future must leave the shared entry alive for its sibling"
+        );
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert_eq!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(2)
+        );
+        assert_eq!(
+            wake.wakes.load(Ordering::SeqCst),
+            1,
+            "sibling future must still be woken after another holder unwound during re-park"
+        );
+        assert_eq!(poll_once(&mut sibling, &waker), Poll::Ready(Ok(Some(1))));
+    }
+
+    // Case 2: loader drop aborts the queued batch; sibling must still be woken.
+    {
+        let loader = DataLoader::new(Identity);
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut sibling = loader.load(1);
+        let mut unwinder = loader.load(2);
+        assert!(poll_once(&mut sibling, &waker).is_pending());
+        assert!(poll_once(&mut unwinder, &waker).is_pending());
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = poll_once(&mut unwinder, &bad_waker);
+        }));
+        assert!(panicked.is_err());
+        drop(unwinder);
+        drop(loader);
+
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        expect_abort_panic(&mut sibling, &waker);
+    }
+
+    // Case 3: unshared (`count == 1`) refresh-in-place unwinds in `clone_from`;
+    // the original waker and chunk remain intact and are still woken.
+    {
+        let loader = DataLoader::new(Identity);
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut fut = loader.load(1);
+        assert!(poll_once(&mut fut, &waker).is_pending());
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = poll_once(&mut fut, &bad_waker);
+        }));
+        assert!(panicked.is_err());
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert_eq!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(1)
+        );
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_once(&mut fut, &waker), Poll::Ready(Ok(Some(1))));
+    }
+}
+
+/// Waker migration on a shared waiter entry: splitting when `count > 1` keeps
+/// the original waker registered for the remaining sibling and registers the
+/// new waker; refreshing in place when `count == 1` drops the old waker.
+#[test]
+fn waker_change_on_shared_entry_splits_and_wakes_both_tasks() {
+    // Split on shared entry -> both tasks woken once.
+    {
+        let loader = DataLoader::new(Identity);
+        let counter1 = Arc::new(CountingWake::default());
+        let counter2 = Arc::new(CountingWake::default());
+        let waker1 = Waker::from(Arc::clone(&counter1));
+        let waker2 = Waker::from(Arc::clone(&counter2));
+
+        let mut a = loader.load(1);
+        let mut b = loader.load(2);
+        assert!(poll_once(&mut a, &waker1).is_pending());
+        assert!(poll_once(&mut b, &waker1).is_pending());
+        assert_eq!(Arc::strong_count(&counter1), 3);
+
+        // Re-poll `b` on a different task: splits out of the shared entry.
+        assert!(poll_once(&mut b, &waker2).is_pending());
+        assert_eq!(Arc::strong_count(&counter1), 3);
+        assert_eq!(Arc::strong_count(&counter2), 3);
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert_eq!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(2)
+        );
+        assert_eq!(counter1.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(counter2.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_once(&mut a, &waker1), Poll::Ready(Ok(Some(1))));
+        assert_eq!(poll_once(&mut b, &waker2), Poll::Ready(Ok(Some(2))));
+    }
+
+    // After splitting (`a` now has `count == 1`), migrating `a` to `waker3`
+    // refreshes in place and releases `waker1` immediately.
+    {
+        let loader = DataLoader::new(Identity);
+        let counter1 = Arc::new(CountingWake::default());
+        let counter2 = Arc::new(CountingWake::default());
+        let counter3 = Arc::new(CountingWake::default());
+        let waker1 = Waker::from(Arc::clone(&counter1));
+        let waker2 = Waker::from(Arc::clone(&counter2));
+        let waker3 = Waker::from(Arc::clone(&counter3));
+
+        let mut a = loader.load(1);
+        let mut b = loader.load(2);
+        assert!(poll_once(&mut a, &waker1).is_pending());
+        assert!(poll_once(&mut b, &waker1).is_pending());
+        assert!(poll_once(&mut b, &waker2).is_pending());
+        assert!(poll_once(&mut a, &waker3).is_pending());
+
+        assert_eq!(
+            Arc::strong_count(&counter1),
+            2,
+            "refreshing the sole remaining holder must release the old waker"
+        );
+        assert_eq!(Arc::strong_count(&counter2), 3);
+        assert_eq!(Arc::strong_count(&counter3), 3);
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert_eq!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(2)
+        );
+        assert_eq!(counter1.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(counter2.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(counter3.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_once(&mut a, &waker3), Poll::Ready(Ok(Some(1))));
+        assert_eq!(poll_once(&mut b, &waker2), Poll::Ready(Ok(Some(2))));
+    }
+}
+
+/// Per-chunk gated loader: chunk index `keys[0] / chunk_size` stays pending
+/// until `gates[chunk_idx]` is opened.
+#[derive(Clone)]
+struct PerChunkGatedLoader {
+    chunk_size: u64,
+    gates: Arc<Vec<AtomicBool>>,
+}
+
+struct PerChunkGatedFuture {
+    keys: Vec<u64>,
+    gate: Arc<Vec<AtomicBool>>,
+    chunk_idx: usize,
+}
+
+impl Future for PerChunkGatedFuture {
+    type Output = Result<HashMap<u64, u64>, String>;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.gate[self.chunk_idx].load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(self.keys.iter().map(|&k| (k, k * 10)).collect()))
+    }
+}
+
+impl BatchLoader for PerChunkGatedLoader {
+    type Key = u64;
+    type Value = u64;
+    type Error = String;
+
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+        let chunk_idx = usize::try_from(keys[0] / self.chunk_size).unwrap();
+        PerChunkGatedFuture {
+            keys: keys.to_vec(),
+            gate: Arc::clone(&self.gates),
+            chunk_idx,
+        }
+    }
+}
+
+/// Deduplicated waiters across multiple chunks (both power-of-two and
+/// non-power-of-two `max_batch_size`):
+/// - futures in the same chunk sharing a waker collapse into one entry;
+/// - the same waker in different chunks keeps separate per-chunk entries;
+/// - resolving chunk 0 wakes only chunk 0's waiters and promotes `extra` into
+///   the inline `first` slot.
+#[test]
+fn deduplicated_waiters_across_chunks_wake_independently() {
+    let noop = Waker::noop();
+
+    // Test both power-of-two (2) and non-power-of-two (3) ChunkLayout variants.
+    for chunk_size in [2usize, 3usize] {
+        let gates = Arc::new(vec![
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ]);
+        let backend = PerChunkGatedLoader {
+            chunk_size: chunk_size as u64,
+            gates: Arc::clone(&gates),
+        };
+        let loader =
+            DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(chunk_size));
+
+        // Enqueue 3 full chunks of keys: chunk 0, chunk 1, chunk 2.
+        let total = chunk_size * 3;
+        let mut futs: Vec<_> = (0..total as u64).map(|k| loader.load(k)).collect();
+
+        let counter_a = Arc::new(CountingWake::default());
+        let counter_b = Arc::new(CountingWake::default());
+        let waker_a = Waker::from(Arc::clone(&counter_a));
+        let waker_b = Waker::from(Arc::clone(&counter_b));
+
+        // Park all chunk-0 futures on waker_a -> collapses into one inline entry.
+        for fut in &mut futs[0..chunk_size] {
+            assert!(poll_once(fut, &waker_a).is_pending());
+        }
+        assert_eq!(Arc::strong_count(&counter_a), 3);
+
+        // Park all chunk-1 futures on waker_b -> collapses into one extra entry.
+        for fut in &mut futs[chunk_size..chunk_size * 2] {
+            assert!(poll_once(fut, &waker_b).is_pending());
+        }
+        assert_eq!(Arc::strong_count(&counter_b), 3);
+
+        // Park chunk-2 futures on waker_a -> separate entry for chunk 2 (not merged with chunk 0).
+        for fut in &mut futs[chunk_size * 2..total] {
+            assert!(poll_once(fut, &waker_a).is_pending());
+        }
+        assert_eq!(Arc::strong_count(&counter_a), 4);
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending()
+        );
+
+        // Open chunk 0: wakes waker_a once, does not wake waker_b, promotes extra into first.
+        gates[0].store(true, Ordering::SeqCst);
+        assert!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending()
+        );
+        assert_eq!(counter_a.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(counter_b.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(Arc::strong_count(&counter_a), 3); // chunk 2 still registered
+        for (i, fut) in futs[0..chunk_size].iter_mut().enumerate() {
+            assert_eq!(
+                poll_once(fut, &waker_a),
+                Poll::Ready(Ok(Some(i as u64 * 10)))
+            );
+        }
+
+        // Open chunk 1: wakes waker_b once, does not wake waker_a.
+        gates[1].store(true, Ordering::SeqCst);
+        assert!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending()
+        );
+        assert_eq!(counter_a.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(counter_b.wakes.load(Ordering::SeqCst), 1);
+        for (i, fut) in futs[chunk_size..chunk_size * 2].iter_mut().enumerate() {
+            let key = (chunk_size + i) as u64;
+            assert_eq!(poll_once(fut, &waker_b), Poll::Ready(Ok(Some(key * 10))));
+        }
+
+        // Open chunk 2: wakes waker_a a second time and finishes dispatch.
+        gates[2].store(true, Ordering::SeqCst);
+        assert_eq!(
+            dispatch.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(total)
+        );
+        assert_eq!(counter_a.wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(counter_b.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&counter_a), 2);
+        assert_eq!(Arc::strong_count(&counter_b), 2);
+        for (i, fut) in futs[chunk_size * 2..total].iter_mut().enumerate() {
+            let key = (chunk_size * 2 + i) as u64;
+            assert_eq!(poll_once(fut, &waker_a), Poll::Ready(Ok(Some(key * 10))));
+        }
+    }
+}
+
+/// Removing the inline `first` entry via `Drop` while `extra` is non-empty
+/// promotes `extra` into `first`, and a subsequent park deduplicates onto it.
+#[test]
+fn dropping_inline_first_waiter_promotes_extra_and_preserves_dedup() {
+    let noop = Waker::noop();
+    let loader = DataLoader::with_config(Identity, LoaderConfig::new().max_batch_size(2));
+    let counter_a = Arc::new(CountingWake::default());
+    let counter_b = Arc::new(CountingWake::default());
+    let waker_a = Waker::from(Arc::clone(&counter_a));
+    let waker_b = Waker::from(Arc::clone(&counter_b));
+
+    let mut c0 = loader.load(0);
+    let _c0_pad = loader.load(1);
+    let mut c1_a = loader.load(2);
+    let mut c1_b = loader.load(3);
+
+    assert!(poll_once(&mut c0, &waker_a).is_pending()); // occupies `first`
+    assert!(poll_once(&mut c1_a, &waker_b).is_pending()); // goes to `extra`
+    drop(c0); // unregisters `first` -> promotes `c1_a` from `extra` to `first`
+    assert_eq!(Arc::strong_count(&counter_a), 2);
+    assert_eq!(Arc::strong_count(&counter_b), 3);
+
+    // `c1_b` joins the promoted `first` entry without cloning `waker_b` again.
+    assert!(poll_once(&mut c1_b, &waker_b).is_pending());
+    assert_eq!(Arc::strong_count(&counter_b), 3);
+
+    let mut dispatch = Box::pin(loader.dispatch());
+    assert_eq!(
+        dispatch.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(4)
+    );
+    assert_eq!(counter_a.wakes.load(Ordering::SeqCst), 0);
+    assert_eq!(counter_b.wakes.load(Ordering::SeqCst), 1);
+    assert_eq!(poll_once(&mut c1_a, &waker_b), Poll::Ready(Ok(Some(2))));
+    assert_eq!(poll_once(&mut c1_b, &waker_b), Poll::Ready(Ok(Some(3))));
 }
 
 /// BW-1 through the registry: replacing a registered loader that still has
@@ -715,5 +1104,86 @@ fn aborted_poll_unwind_completes_futures_and_releases_values_and_wakers() {
             "LoadManyOrderedFuture::Multi must drop pending sibling LoadFutures before abort unwind"
         );
         expect_polled_after_completion_panic(&mut ord_multi, &ord_waker);
+    }
+}
+
+/// LM-2 (`AbortedUnwindMarksCompleted`), `LoadManyOrderedState::SingleSlots`:
+///
+/// Cold-cache duplicate keys, warm-cache non-contiguous slots, and chunked
+/// mid-flight dispatch aborts must transition `SingleSlots -> Completed` and
+/// release their waiter before panicking via `aborted()`.
+#[test]
+fn load_many_ordered_single_slots_abort_unwind_completes_and_releases_waker() {
+    let noop = Waker::noop();
+
+    // 1. Cold cache + duplicate key `[1, 2, 1]` -> `SingleSlots`.
+    {
+        let loader = DataLoader::new(Identity);
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cold_slots = loader.load_many_ordered([1, 2, 1]);
+        assert!(poll_once(&mut cold_slots, &waker).is_pending());
+        assert_eq!(Arc::strong_count(&wake), 3);
+
+        drop(loader);
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&wake), 2);
+        expect_abort_panic(&mut cold_slots, &waker);
+        expect_polled_after_completion_panic(&mut cold_slots, &waker);
+    }
+
+    // 2. Warm cache (key 1 already queued at slot 0) + `[2, 1]` -> `SingleSlots([1, 0])`.
+    {
+        let loader = DataLoader::new(Identity);
+        let _first = loader.load(1);
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut warm_slots = loader.load_many_ordered([2, 1]);
+        assert!(poll_once(&mut warm_slots, &waker).is_pending());
+        assert_eq!(Arc::strong_count(&wake), 3);
+
+        drop(loader);
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(Arc::strong_count(&wake), 2);
+        expect_abort_panic(&mut warm_slots, &waker);
+        expect_polled_after_completion_panic(&mut warm_slots, &waker);
+    }
+
+    // 3. Chunked dispatch cancelled mid-flight -> `poll_ordered_slots_slow`
+    // observes `Outcome::Aborted`, transitions `SingleSlots -> Completed`,
+    // settles its waiter, and panics.
+    {
+        let gates = Arc::new(vec![AtomicBool::new(false), AtomicBool::new(false)]);
+        let backend = PerChunkGatedLoader {
+            chunk_size: 1,
+            gates: Arc::clone(&gates),
+        };
+        let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut chunked_slots = loader.load_many_ordered([0, 1, 0]);
+        assert!(poll_once(&mut chunked_slots, &waker).is_pending());
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending()
+        );
+        // Open chunk 0 so chunk 0 succeeds while chunk 1 remains pending,
+        // then cancel dispatch so chunk 1 becomes Aborted.
+        gates[0].store(true, Ordering::SeqCst);
+        assert!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending()
+        );
+        drop(dispatch);
+
+        assert_eq!(Arc::strong_count(&wake), 2);
+        expect_abort_panic(&mut chunked_slots, &waker);
+        expect_polled_after_completion_panic(&mut chunked_slots, &waker);
     }
 }
