@@ -2,9 +2,11 @@
 //! and `@provides` field sets, unknown directives (federation v2), and
 //! `@composeDirective`.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use artemis_core::{AppliedDirective, FieldDef, Schema, TypeDef, Value, is_introspection_type};
+use artemis_parser as ast;
 
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::field_set::{FieldSet, FieldSetUsage};
@@ -96,7 +98,6 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
     }
 
     if fed2 {
-        check_unknown_directives(schema, metadata, &mut out);
         check_compose_directives(schema, metadata, &mut out);
     }
     out
@@ -194,116 +195,210 @@ fn field_set_argument(dir: &AppliedDirective) -> Result<&str, String> {
     }
 }
 
-#[inline]
-fn is_known_directive(schema: &Schema, name: &str) -> bool {
-    schema.directive(name).is_some() || BUILTIN_DIRECTIVES.contains(&name)
-}
-
 #[cold]
 fn push_unknown_directive(
     metadata: &SubgraphMetadata,
     out: &mut Vec<Diagnostic>,
-    dir: &AppliedDirective,
+    dir_name: &str,
     location: fmt::Arguments<'_>,
 ) {
     let hint = metadata
         .spec
-        .unimported_spec_directive(&dir.name)
+        .unimported_spec_directive(dir_name)
         .and_then(|d| metadata.spec.directive_name(d))
         .map(|local| {
             format!(
-                " If you meant the federation directive, add \"@{}\" to the federation \
-                 @link(import:) or use \"@{local}\".",
-                dir.name
+                " If you meant the federation directive, add \"@{dir_name}\" to the federation \
+                 @link(import:) or use \"@{local}\"."
             )
         })
         .unwrap_or_default();
     out.push(Diagnostic::new(
         DiagnosticCode::UnknownDirective,
-        format!("Unknown directive \"@{}\" on {location}.{hint}", dir.name),
+        format!("Unknown directive \"@{dir_name}\" on {location}.{hint}"),
     ));
 }
 
-fn check_unknown_directives(
-    schema: &Schema,
+/// Check applied directives in a transformed Federation v2 AST before `artemis-core`
+/// builds the schema, so unimported federation directives get `DiagnosticCode::UnknownDirective`
+/// with `@link(import:)` hints instead of a generic `InvalidSchema`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn check_unknown_directives_ast(
+    doc: &ast::Document,
     metadata: &SubgraphMetadata,
     out: &mut Vec<Diagnostic>,
 ) {
-    for dir in schema.applied_directives() {
-        if !is_known_directive(schema, &dir.name) {
-            push_unknown_directive(metadata, out, dir, format_args!("the schema"));
+    let mut declared: HashSet<&str> = HashSet::new();
+    for def in &doc.definitions {
+        if let ast::Definition::Directive(dd) = def {
+            declared.insert(dd.name.as_str());
         }
     }
-    for (type_name, ty) in schema.types() {
-        if is_introspection_type(type_name) {
-            continue;
-        }
-        let (directives, loc) = match ty {
-            TypeDef::Scalar(t) => (&t.directives, "scalar"),
-            TypeDef::Object(t) => (&t.directives, "type"),
-            TypeDef::Interface(t) => (&t.directives, "interface"),
-            TypeDef::Union(t) => (&t.directives, "union"),
-            TypeDef::Enum(t) => (&t.directives, "enum"),
-            TypeDef::InputObject(t) => (&t.directives, "input"),
-        };
-        for d in directives {
-            if !is_known_directive(schema, &d.name) {
-                push_unknown_directive(metadata, out, d, format_args!("{loc} \"{type_name}\""));
+    let is_known = |name: &str| declared.contains(name) || BUILTIN_DIRECTIVES.contains(&name);
+
+    let mut check_list = |dirs: &[ast::Directive], loc: fmt::Arguments<'_>| {
+        for d in dirs {
+            let name = d.name.as_str();
+            if !is_known(name) {
+                push_unknown_directive(metadata, out, name, loc);
             }
         }
-        if let Some(fields) = ty.fields() {
-            for (fname, f) in fields {
-                for d in &f.directives {
-                    if !is_known_directive(schema, &d.name) {
-                        push_unknown_directive(
-                            metadata,
-                            out,
-                            d,
-                            format_args!("field \"{type_name}.{fname}\""),
-                        );
+    };
+
+    for def in &doc.definitions {
+        match def {
+            ast::Definition::Schema(sd) => {
+                check_list(&sd.directives, format_args!("the schema"));
+            }
+            ast::Definition::SchemaExtension(ext) => {
+                check_list(&ext.directives, format_args!("the schema"));
+            }
+            ast::Definition::Type(td) => {
+                let type_name = td.name().as_str();
+                match td {
+                    ast::TypeDefinition::Scalar(t) => {
+                        check_list(&t.directives, format_args!("scalar \"{type_name}\""));
                     }
-                }
-                for (aname, a) in &f.arguments {
-                    for d in &a.directives {
-                        if !is_known_directive(schema, &d.name) {
-                            push_unknown_directive(
-                                metadata,
-                                out,
-                                d,
-                                format_args!("argument \"{type_name}.{fname}({aname}:)\""),
+                    ast::TypeDefinition::Object(t) => {
+                        check_list(&t.directives, format_args!("type \"{type_name}\""));
+                        for f in &t.fields {
+                            let fname = f.name.as_str();
+                            check_list(
+                                &f.directives,
+                                format_args!("field \"{type_name}.{fname}\""),
+                            );
+                            for a in &f.arguments {
+                                let aname = a.name.as_str();
+                                check_list(
+                                    &a.directives,
+                                    format_args!("argument \"{type_name}.{fname}({aname}:)\""),
+                                );
+                            }
+                        }
+                    }
+                    ast::TypeDefinition::Interface(t) => {
+                        check_list(&t.directives, format_args!("interface \"{type_name}\""));
+                        for f in &t.fields {
+                            let fname = f.name.as_str();
+                            check_list(
+                                &f.directives,
+                                format_args!("field \"{type_name}.{fname}\""),
+                            );
+                            for a in &f.arguments {
+                                let aname = a.name.as_str();
+                                check_list(
+                                    &a.directives,
+                                    format_args!("argument \"{type_name}.{fname}({aname}:)\""),
+                                );
+                            }
+                        }
+                    }
+                    ast::TypeDefinition::Union(t) => {
+                        check_list(&t.directives, format_args!("union \"{type_name}\""));
+                    }
+                    ast::TypeDefinition::Enum(t) => {
+                        check_list(&t.directives, format_args!("enum \"{type_name}\""));
+                        for v in &t.values {
+                            let vname = v.name.as_str();
+                            check_list(
+                                &v.directives,
+                                format_args!("enum value \"{type_name}.{vname}\""),
+                            );
+                        }
+                    }
+                    ast::TypeDefinition::InputObject(t) => {
+                        check_list(&t.directives, format_args!("input \"{type_name}\""));
+                        for f in &t.fields {
+                            let fname = f.name.as_str();
+                            check_list(
+                                &f.directives,
+                                format_args!("input field \"{type_name}.{fname}\""),
                             );
                         }
                     }
                 }
             }
-        }
-        if let TypeDef::Enum(e) = ty {
-            for (vname, v) in &e.values {
-                for d in &v.directives {
-                    if !is_known_directive(schema, &d.name) {
-                        push_unknown_directive(
-                            metadata,
-                            out,
-                            d,
-                            format_args!("enum value \"{type_name}.{vname}\""),
-                        );
+            ast::Definition::TypeExtension(ext) => {
+                let type_name = ext.name().as_str();
+                match ext {
+                    ast::TypeExtension::Scalar(t) => {
+                        check_list(&t.directives, format_args!("scalar \"{type_name}\""));
+                    }
+                    ast::TypeExtension::Object(t) => {
+                        check_list(&t.directives, format_args!("type \"{type_name}\""));
+                        for f in &t.fields {
+                            let fname = f.name.as_str();
+                            check_list(
+                                &f.directives,
+                                format_args!("field \"{type_name}.{fname}\""),
+                            );
+                            for a in &f.arguments {
+                                let aname = a.name.as_str();
+                                check_list(
+                                    &a.directives,
+                                    format_args!("argument \"{type_name}.{fname}({aname}:)\""),
+                                );
+                            }
+                        }
+                    }
+                    ast::TypeExtension::Interface(t) => {
+                        check_list(&t.directives, format_args!("interface \"{type_name}\""));
+                        for f in &t.fields {
+                            let fname = f.name.as_str();
+                            check_list(
+                                &f.directives,
+                                format_args!("field \"{type_name}.{fname}\""),
+                            );
+                            for a in &f.arguments {
+                                let aname = a.name.as_str();
+                                check_list(
+                                    &a.directives,
+                                    format_args!("argument \"{type_name}.{fname}({aname}:)\""),
+                                );
+                            }
+                        }
+                    }
+                    ast::TypeExtension::Union(t) => {
+                        check_list(&t.directives, format_args!("union \"{type_name}\""));
+                    }
+                    ast::TypeExtension::Enum(t) => {
+                        check_list(&t.directives, format_args!("enum \"{type_name}\""));
+                        for v in &t.values {
+                            let vname = v.name.as_str();
+                            check_list(
+                                &v.directives,
+                                format_args!("enum value \"{type_name}.{vname}\""),
+                            );
+                        }
+                    }
+                    ast::TypeExtension::InputObject(t) => {
+                        check_list(&t.directives, format_args!("input \"{type_name}\""));
+                        for f in &t.fields {
+                            let fname = f.name.as_str();
+                            check_list(
+                                &f.directives,
+                                format_args!("input field \"{type_name}.{fname}\""),
+                            );
+                        }
                     }
                 }
             }
-        }
-        if let TypeDef::InputObject(io) = ty {
-            for (fname, f) in &io.fields {
-                for d in &f.directives {
-                    if !is_known_directive(schema, &d.name) {
-                        push_unknown_directive(
-                            metadata,
-                            out,
-                            d,
-                            format_args!("input field \"{type_name}.{fname}\""),
-                        );
-                    }
+            ast::Definition::Directive(dd) => {
+                let dname = dd.name.as_str();
+                check_list(&dd.directives, format_args!("directive \"@{dname}\""));
+                for a in &dd.arguments {
+                    let aname = a.name.as_str();
+                    check_list(
+                        &a.directives,
+                        format_args!("argument \"@{dname}({aname}:)\""),
+                    );
                 }
             }
+            ast::Definition::DirectiveExtension(ext) => {
+                let dname = ext.name.as_str();
+                check_list(&ext.directives, format_args!("directive \"@{dname}\""));
+            }
+            ast::Definition::Operation(_) | ast::Definition::Fragment(_) => {}
         }
     }
 }

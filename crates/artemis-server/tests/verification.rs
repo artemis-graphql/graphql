@@ -536,6 +536,14 @@ fn entity_resolvers_need_federation() {
 
     // ... and disabling it builds a plain schema: no `_service`, no `_entities`.
     let plain = subgraph()
+        .sdl(
+            "
+            scalar _Import
+            directive @link(url: String!, import: [_Import]) repeatable on SCHEMA
+            directive @key(fields: String!, resolvable: Boolean = true) repeatable on OBJECT
+            directive @external on FIELD_DEFINITION
+            ",
+        )
         .federation(FederationMode::Off)
         .build()
         .expect("plain schema");
