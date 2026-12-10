@@ -57,7 +57,7 @@ use artemis_core::{
 use self::lifecycle::{TraceAction, TraceEvent, TracePhase, transition};
 use self::proto::{
     NONE, NodeId, StrId, StringTable, Timestamp, TraceError, TraceErrorEntry, TraceLocation,
-    TraceNode, encode_trace, str_eq,
+    TraceNode, bytes_eq, encode_trace, str_eq,
 };
 
 /// HTTP header name sent by Apollo Router / Gateway to request an inline trace.
@@ -494,10 +494,11 @@ impl TraceTree {
                 self.push_child(parent_idx, NodeId::Index(idx_u32))
             }
             PathSegment::Field(name) => {
+                let name_bytes = name.as_bytes();
                 // Fast path A: descending into the most recently created/visited field child.
                 if last_child != NONE
                     && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
-                    && str_eq(self.strings.get(name_id), name.as_str())
+                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
                 {
                     return last_child;
                 }
@@ -516,13 +517,17 @@ impl TraceTree {
                     }
                     return self.push_child(parent_idx, id);
                 }
+                let spans = self.strings.spans_slice();
+                let text = self.strings.text().as_bytes();
                 let mut cur = parent.first_child;
                 while cur != NONE {
                     let node = &self.nodes[cur as usize];
-                    if let NodeId::ResponseName(name_id) = node.id
-                        && str_eq(self.strings.get(name_id), name.as_str())
-                    {
-                        return cur;
+                    if let NodeId::ResponseName(name_id) = node.id {
+                        let span = spans[name_id.0 as usize];
+                        let start = span.offset as usize;
+                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
+                            return cur;
+                        }
                     }
                     cur = node.next_sibling;
                 }
@@ -578,6 +583,8 @@ impl TraceTree {
 
     #[inline]
     fn node_matches_path(&self, mut idx: u32, path: &[PathSegment]) -> bool {
+        let spans = self.strings.spans_slice();
+        let text = self.strings.text().as_bytes();
         for seg in path.iter().rev() {
             if idx == 0 || idx == NONE {
                 return false;
@@ -585,7 +592,9 @@ impl TraceTree {
             let node = &self.nodes[idx as usize];
             let ok = match (seg, node.id) {
                 (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
-                    str_eq(self.strings.get(name_id), name.as_str())
+                    let span = spans[name_id.0 as usize];
+                    let start = span.offset as usize;
+                    bytes_eq(&text[start..start + span.len as usize], name.as_bytes())
                 }
                 (PathSegment::Index(i), NodeId::Index(existing)) => {
                     u32::try_from(*i).unwrap_or(u32::MAX) == existing
