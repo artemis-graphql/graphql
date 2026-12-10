@@ -410,6 +410,100 @@ async fn coerces_variables_defaults_lists_and_one_of_inputs() {
 }
 
 #[tokio::test]
+async fn coerces_integral_json_floats_as_int_and_id_variables_per_spec_3_5() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                intVal(v: Int): Int
+                idVal(v: ID): ID
+            }
+            ",
+        )
+        .sync_resolver("Query", "intVal", |ctx| {
+            Ok(ctx.arg_value("v").cloned().unwrap_or(Value::Null))
+        })
+        .sync_resolver("Query", "idVal", |ctx| {
+            Ok(ctx.arg_value("v").cloned().unwrap_or(Value::Null))
+        })
+        .build()
+        .unwrap();
+
+    // JSON `1.0` and `-0.0` have empty fractional parts and coerce to `Int`.
+    for (json_vars, expected) in [
+        (r#"{"x": 1.0}"#, r#"{"intVal":1}"#),
+        (r#"{"x": -0.0}"#, r#"{"intVal":0}"#),
+        (r#"{"x": -2147483648.0}"#, r#"{"intVal":-2147483648}"#),
+        (r#"{"x": 2147483647.0}"#, r#"{"intVal":2147483647}"#),
+    ] {
+        let Value::Object(vars) = Value::from_json(json_vars).unwrap() else {
+            unreachable!();
+        };
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("query ($x: Int) { intVal(v: $x) }").variables(vars),
+        )
+        .await;
+        assert!(resp.is_ok(), "vars={json_vars}, errors={:?}", resp.errors);
+        assert_eq!(resp.data.unwrap().to_json_string(), expected);
+    }
+
+    // Fractional floats and out-of-range integral floats are rejected for `Int`.
+    for json_vars in [r#"{"x": 1.5}"#, r#"{"x": 2147483648.0}"#, r#"{"x": 1e21}"#] {
+        let Value::Object(vars) = Value::from_json(json_vars).unwrap() else {
+            unreachable!();
+        };
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("query ($x: Int) { intVal(v: $x) }").variables(vars),
+        )
+        .await;
+        assert!(resp.data.is_none(), "expected error for vars={json_vars}");
+        assert_ne!(resp.errors, []);
+    }
+
+    // JSON integral floats (including `1.0`, `-0.0`, `1e21`) coerce to `ID`.
+    for (json_vars, expected) in [
+        (r#"{"x": 1.0}"#, r#"{"idVal":"1"}"#),
+        (r#"{"x": -0.0}"#, r#"{"idVal":"0"}"#),
+        (r#"{"x": 1e21}"#, r#"{"idVal":"1000000000000000000000"}"#),
+    ] {
+        let Value::Object(vars) = Value::from_json(json_vars).unwrap() else {
+            unreachable!();
+        };
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("query ($x: ID) { idVal(v: $x) }").variables(vars),
+        )
+        .await;
+        assert!(resp.is_ok(), "vars={json_vars}, errors={:?}", resp.errors);
+        assert_eq!(resp.data.unwrap().to_json_string(), expected);
+    }
+
+    // Fractional JSON float variable is rejected for `ID`.
+    let Value::Object(vars) = Value::from_json(r#"{"x": 1.5}"#).unwrap() else {
+        unreachable!();
+    };
+    let bad_id = execute(
+        &schema,
+        ExecutionRequest::new("query ($x: ID) { idVal(v: $x) }").variables(vars),
+    )
+    .await;
+    assert!(bad_id.data.is_none());
+    assert_ne!(bad_id.errors, []);
+
+    // GraphQL `FloatValue` literals (`1.0`, `4.0`) remain distinct from
+    // `IntValue` literals and are still rejected for `Int` and `ID`.
+    let bad_int_lit = execute(&schema, ExecutionRequest::new("{ intVal(v: 1.0) }")).await;
+    assert!(bad_int_lit.data.is_none());
+    assert_ne!(bad_int_lit.errors, []);
+
+    let bad_id_lit = execute(&schema, ExecutionRequest::new("{ idVal(v: 4.0) }")).await;
+    assert!(bad_id_lit.data.is_none());
+    assert_ne!(bad_id_lit.errors, []);
+}
+
+#[tokio::test]
 async fn selects_named_operation_from_multi_operation_document() {
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { a: Int b: Int }")
