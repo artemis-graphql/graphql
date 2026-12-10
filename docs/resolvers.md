@@ -321,7 +321,7 @@ use artemis_codegenerator::{Config, Generator};
 
 let code = Generator::new()
     .schema_str("books.graphql", "type Query { book(id: ID!): Book } type Book { id: ID! title: String! }")
-    .config(Config::new().resolve_async("Query.book"))
+    .config(Config::new().resolver_async("Query.book"))
     .render()
     .unwrap();
 assert!(code.contains("pub trait QueryResolvers"));
@@ -329,13 +329,13 @@ assert!(code.contains("pub struct QueryBookArgs"));
 assert!(code.contains("-> impl Future<Output = Result<Option<Book>, Error>> + Send;"));
 ```
 
-Async resolvers are configured with `Config::resolve_async`,
+Async resolvers are configured with `Config::resolver_async`,
 `Config::entity_async`, `Config::list_stream_async`, and
 `Config::subscription_event_async`:
 
 - Every async resolver method — root fields (`Query`, `Mutation`,
   `Subscription`), non-root object fields receiving `parent: &T`, federation
-  entities, and async list streams — returns
+  entities, and list streams — returns
   `impl Future<Output = Result<T, Error>> + Send` and is implemented as plain
   `async fn`, borrowing `&self`, `&Ctx<'_>` (or `&EntityCtx<'_>`), and
   `parent: &T` across `.await` with no `Box::pin` and no `use<'a>`.

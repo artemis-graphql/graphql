@@ -28,13 +28,13 @@ fn main() -> Result<(), CodegenError> {
                 .arg_type("Query.products", "first", "usize")
                 .arg_type("Mutation.restock", "quantity", "i64")
                 // Dataloader-backed, so async.
-                .resolve_async("Query.product")
-                // An async list: `@stream` sends each product as it comes.
+                .resolver_async("Query.product")
+                // A list stream: `@stream` sends each product as it comes.
                 .list_stream("Query.products")
                 .entity_async("Product")
                 // A field resolver receiving `parent: &Product` (including its
                 // `#[graphql(skip)] warehouse` field).
-                .resolve_async("Product.warehouse"),
+                .resolver_async("Product.warehouse"),
         )
         .generate()?;
     Ok(())

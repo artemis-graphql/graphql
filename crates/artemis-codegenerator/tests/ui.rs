@@ -2,7 +2,7 @@
 //! with the wrong signature, and a missing resolver trait are compile
 //! errors that name the method or trait. They implement the generated
 //! code in `tests/snapshots/ui.rs` (and, for subscription streams and
-//! event steps and async-list streams, `tests/snapshots/behaviour.rs`).
+//! event steps and list streams, `tests/snapshots/behaviour.rs`).
 #[test]
 fn ui() {
     let t = trybuild::TestCases::new();

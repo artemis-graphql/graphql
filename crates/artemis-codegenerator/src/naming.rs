@@ -188,7 +188,7 @@ pub(crate) fn push_pascal_case(name: &str, out: &mut String) {
     }
 }
 
-/// `UpperCamelCase` for types and enum variants.
+/// `PascalCase` for types and enum variants.
 ///
 /// ```
 /// use artemis_codegenerator::naming::pascal_case;
@@ -586,7 +586,7 @@ fn strip_raw(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
 }
 
-/// A schema type to name: its generated `UpperCamelCase` name and its
+/// A schema type to name: its generated `PascalCase` name and its
 /// `Config::rename_type` name, if any.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TypeName<'a> {

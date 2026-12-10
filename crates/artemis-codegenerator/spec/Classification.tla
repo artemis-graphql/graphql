@@ -15,9 +15,9 @@
 \*              spec or uses `@key` / `@extends`): the same test in the
 \*              generator (model.rs `federated`) and the server
 \*              (sdl.rs `federation_detected`)
-\*   mode       Config::resolve / resolve_async / property / list_stream /
+\*   mode       Config::resolver / resolver_async / property / list_stream /
 \*              list_stream_async for the field (or `Type.*`, not for the
-\*              async-list modes), or none
+\*              list-stream modes), or none
 \*   shape      the field's type: T!, T, [T!]!, [T]
 \*   cycle      the field's named type is in its parent's strongly
 \*              connected component of by-value containment
@@ -42,7 +42,7 @@ IsList(s) == s \in {"[T!]!", "[T]"}
 GenExternal == ext /\ federated
 
 \* `validate_config`: `property` on any root type is an error, and so is
-\* an async-list mode on a field that is not a list or of the
+\* a list-stream mode on a field that is not a list or of the
 \* subscription root (whose fields are subscribe resolvers).
 ConfigErr == \/ (mode = "property" /\ root # "none")
              \/ (mode \in StreamModes /\ (~IsList(shape) \/ root = "subscription"))
@@ -66,7 +66,7 @@ Init ==
     /\ configError = ConfigErr
     /\ role = Role
     /\ isAsync = (Role = "method" /\ mode \in {"async", "streamAsync"})
-    \* an async-list method returns the stream of the list's items and is
+    \* a list-stream method returns the stream of the list's items and is
     \* registered with `list_stream` / `list_stream_async`
     /\ streamed = (Role = "method" /\ mode \in StreamModes)
     \* find_boxes: a containment edge (a struct field, not a list) inside
@@ -83,7 +83,7 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* artemis-server: `is_external` only in a federated build.
 ServerExternal == ext /\ federated
-\* `check_required` with the default requirements (an async-list resolver
+\* `check_required` with the default requirements (a list-stream resolver
 \* counts as the field's resolver).
 Required == ~ServerExternal /\ (root # "none" \/ args)
 \* The server's verification of a `list_stream` registration: the field is

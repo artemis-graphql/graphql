@@ -17,7 +17,7 @@ use crate::hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::model::{self, Kind, Model, Pos, TypeDef, TypeRef};
 use crate::naming::{
     LocalNamer, Namer, RenameConflict, TypeName, decide_type_names, escape_field_ident_in_place,
-    push_pascal_case, push_snake_case,
+    escape_type_ident_in_place, push_pascal_case, push_snake_case,
 };
 use crate::paths::{Paths, Rt};
 use crate::source::Source;
@@ -185,7 +185,7 @@ pub(crate) struct ArgsItem<'a> {
 pub(crate) enum MethodKind<'a> {
     /// A regular field resolver returning `ret` (sync or async).
     Plain,
-    /// An async-list resolver (`Config::list_stream` / `list_stream_async`):
+    /// A list-stream resolver (`Config::list_stream` / `list_stream_async`):
     /// the method returns `impl Stream<Item: StreamItem<ret>>`, `ret` being
     /// the Rust type of `item_ty`, and is registered with `resolver` (or
     /// `list_stream_impl` when async).
@@ -558,7 +558,7 @@ impl<'a> Planner<'a> {
                 None => self.unknown_type(&format!("scalar(\"{name}\")"), name),
             }
         }
-        for name in config.type_map.keys() {
+        for name in config.mapped_types.keys() {
             match self.model.get(name) {
                 Some(t) if t.kind == Kind::Scalar => self.config_error(
                     format!("map_type(\"{name}\"): `{name}` is a scalar"),
@@ -570,7 +570,7 @@ impl<'a> Planner<'a> {
                 None => self.unknown_type(&format!("map_type(\"{name}\")"), name),
             }
         }
-        for (name, rust) in &config.renames {
+        for (name, rust) in &config.renamed_types {
             let valid = rust
                 .chars()
                 .next()
@@ -591,7 +591,7 @@ impl<'a> Planner<'a> {
                 None => self.unknown_type(&format!("rename_type(\"{name}\")"), name),
             }
         }
-        for (coordinate, mode) in &config.fields {
+        for (coordinate, mode) in &config.field_modes {
             let option = format!("{}(\"{coordinate}\")", mode.option());
             let Some((type_name, field)) = coordinate.split_once('.') else {
                 self.config_error(
@@ -603,7 +603,7 @@ impl<'a> Planner<'a> {
             if mode.is_stream() && field == "*" {
                 self.config_error(
                     format!("{option}: expected a field coordinate `Type.field`"),
-                    Some("name each list field: an async-list resolver streams one list field's items".into()),
+                    Some("name each list field: a list-stream resolver streams one list field's items".into()),
                 );
                 continue;
             }
@@ -646,7 +646,7 @@ impl<'a> Planner<'a> {
                         Diagnostic::new(
                             self.loc(f.pos),
                             format!(
-                                "{option}: `{type_name}.{field}` is a subscription root field, whose values come from its subscribe method's event stream; an async-list resolver streams the items of a list field of a query, mutation or object type"
+                                "{option}: `{type_name}.{field}` is a subscription root field, whose values come from its subscribe method's event stream; a list-stream resolver streams the items of a list field of a query, mutation or object type"
                             ),
                         )
                         .help("remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)"),
@@ -656,12 +656,12 @@ impl<'a> Planner<'a> {
                         Diagnostic::new(
                             self.loc(f.ty_pos),
                             format!(
-                                "{option}: `{type_name}.{field}` is `{}`, not a list; an async-list resolver streams the items of a list field",
+                                "{option}: `{type_name}.{field}` is `{}`, not a list; a list-stream resolver streams the items of a list field",
                                 f.ty.display(&self.model.arena)
                             ),
                         )
                         .help(format!(
-                            "make the field a list in the SDL, or resolve it with `Config::resolve(\"{coordinate}\")`"
+                            "make the field a list in the SDL, or resolve it with `Config::resolver(\"{coordinate}\")`"
                         )),
                     );
                 }
@@ -713,7 +713,7 @@ impl<'a> Planner<'a> {
             }
         }
         let mut attribute_targets: Vec<&String> = config
-            .attributes
+            .type_attributes
             .iter()
             .map(|(t, _)| t)
             .filter(|t| *t != "*")
@@ -725,7 +725,7 @@ impl<'a> Planner<'a> {
             }
         }
         for extra in &config.extra_fields {
-            let option = format!("extra_field(\"{}\", \"{}\")", extra.type_name, extra.key);
+            let option = format!("extra_field(\"{}\", \"{}\")", extra.type_name, extra.name);
             match self.model.get(&extra.type_name) {
                 Some(t) if t.kind != Kind::Object => self.config_error(
                     format!(
@@ -735,18 +735,18 @@ impl<'a> Planner<'a> {
                     ),
                     None,
                 ),
-                Some(_) if config.type_map.contains_key(&extra.type_name) => self.config_error(
+                Some(_) if config.mapped_types.contains_key(&extra.type_name) => self.config_error(
                     format!(
                         "{option}: `{}` is mapped to an existing Rust type",
                         extra.type_name
                     ),
                     Some("add the field to that type instead".into()),
                 ),
-                Some(t) if t.field(&extra.key, &self.model.arena).is_some() => self.config_error(
+                Some(t) if t.field(&extra.name, &self.model.arena).is_some() => self.config_error(
                     format!(
                         "{option}: `{}` already has a field `{}` in the schema",
                         self.ms(t.name),
-                        extra.key
+                        extra.name
                     ),
                     None,
                 ),
@@ -799,7 +799,7 @@ impl<'a> Planner<'a> {
                             format!("{option}: input object `{type_name}` has no field `{field}`"),
                             help,
                         );
-                    } else if let Some(target) = config.type_map.get(type_name) {
+                    } else if let Some(target) = config.mapped_types.get(type_name) {
                         self.config_error(
                             format!(
                                 "{option}: `{type_name}` is mapped to `{target}` so it has no generated fields"
@@ -889,7 +889,7 @@ impl<'a> Planner<'a> {
             let Some((type_name, _)) = coordinate.split_once('.') else {
                 continue;
             };
-            let Some(target) = self.config.type_map.get(type_name) else {
+            let Some(target) = self.config.mapped_types.get(type_name) else {
                 continue;
             };
             let Some(t) = self.model.get(type_name) else {
@@ -910,7 +910,12 @@ impl<'a> Planner<'a> {
     /// Every type named by `type_attribute` has a generated struct or enum
     /// to put the attribute on (spec/Options.tla `NoOptionIgnored`).
     fn check_attribute_targets(&mut self, plan: &Plan<'_>) {
-        if !self.config.attributes.iter().any(|(name, _)| name != "*") {
+        if !self
+            .config
+            .type_attributes
+            .iter()
+            .any(|(name, _)| name != "*")
+        {
             return;
         }
         let emitted: FxHashSet<&str> = plan
@@ -922,14 +927,14 @@ impl<'a> Planner<'a> {
             .chain(plan.abstracts.iter().map(|a| a.name))
             .collect();
         let mut reported = FxHashSet::default();
-        for (name, _) in &self.config.attributes {
+        for (name, _) in &self.config.type_attributes {
             if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name.as_str()) {
                 continue;
             }
             let Some(t) = self.model.get(name) else {
                 continue; // reported by validate_config
             };
-            let why = if let Some(target) = self.config.type_map.get(name) {
+            let why = if let Some(target) = self.config.mapped_types.get(name) {
                 format!("it is mapped to `{target}`")
             } else if t.kind == Kind::Scalar {
                 "it is a scalar".to_owned()
@@ -1013,14 +1018,11 @@ impl<'a> Planner<'a> {
         let mut gen_buf = String::with_capacity(self.sorted.len() * 20);
         let mut spans: Vec<(usize, usize)> = Vec::with_capacity(self.sorted.len());
         for &t in &self.sorted {
+            self.scratch.clear();
+            push_pascal_case(self.model.str(t.name), &mut self.scratch);
+            escape_type_ident_in_place(&mut self.scratch);
             let start = gen_buf.len();
-            push_pascal_case(self.model.str(t.name), &mut gen_buf);
-            let slice = &gen_buf[start..];
-            if matches!(slice, "self" | "Self" | "super" | "crate")
-                || crate::naming::is_keyword(slice)
-            {
-                gen_buf.push('_');
-            }
+            gen_buf.push_str(&self.scratch);
             spans.push((start, gen_buf.len()));
         }
         let types: Vec<TypeName<'_>> = self
@@ -1031,7 +1033,7 @@ impl<'a> Planner<'a> {
                 generated: &gen_buf[s..e],
                 rename: self
                     .config
-                    .renames
+                    .renamed_types
                     .get(self.model.str(t.name))
                     .map(String::as_str),
             })
@@ -1075,7 +1077,7 @@ impl<'a> Planner<'a> {
     }
 
     fn mapped(&self, name: &str) -> bool {
-        self.config.type_map.contains_key(name)
+        self.config.mapped_types.contains_key(name)
     }
 
     /// What `t.field` becomes (see [`classify`]).
@@ -1450,7 +1452,7 @@ impl<'a> Planner<'a> {
         let (inner_as, inner_take) = if let Some(rust_type) = override_base {
             let builtin = is_builtin_field_value_rust_type(rust_type);
             (builtin, builtin)
-        } else if let Some(mapped) = self.config.type_map.get(base_name) {
+        } else if let Some(mapped) = self.config.mapped_types.get(base_name) {
             let builtin = is_builtin_field_value_rust_type(mapped);
             (builtin, builtin)
         } else if let Some(scalar) = self.config.scalars.get(base_name) {
@@ -1486,11 +1488,11 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------------
 
     fn attrs(&self, name: &str) -> Vec<&'a str> {
-        if self.config.attributes.is_empty() {
+        if self.config.type_attributes.is_empty() {
             return Vec::new();
         }
         self.config
-            .attributes
+            .type_attributes
             .iter()
             .filter(|(t, _)| t == name || t == "*")
             .map(|(_, a)| a.as_str())
@@ -1754,7 +1756,7 @@ impl<'a> Planner<'a> {
             let t = self.sorted[idx];
             let tname = self.ms(t.name);
             let rust = self.names[tname];
-            if let Some(target) = self.config.type_map.get(tname) {
+            if let Some(target) = self.config.mapped_types.get(tname) {
                 plan.scalars.push(ScalarItem {
                     name: tname,
                     kind: t.kind,
@@ -1862,13 +1864,13 @@ impl<'a> Planner<'a> {
                             for extra in &self.config.extra_fields {
                                 if extra.type_name == tname {
                                     let rust_f = namer.claim_field(
-                                        &extra.key,
+                                        &extra.name,
                                         &mut self.scratch,
                                         &mut self.arena,
                                     );
                                     let ty = self.arena.push(&extra.rust_type);
                                     plan.all_fields.push(FieldItem {
-                                        key: extra.key.as_str(),
+                                        key: extra.name.as_str(),
                                         rust: rust_f,
                                         ty,
                                         value_kind: FieldValueKind::CloneOnly,
@@ -2020,7 +2022,7 @@ impl<'a> Planner<'a> {
                             escape_field_ident_in_place(&mut self.scratch);
                             EventMethod {
                                 rust: namer.claim(&self.scratch, &mut self.arena),
-                                ty: step.rust.as_str(),
+                                ty: step.rust_type.as_str(),
                                 is_async: step.is_async,
                             }
                         })
