@@ -1,0 +1,11 @@
+{
+  "name": "artemis-conformance-graphql-tla",
+  "private": true,
+  "description": "Pinned @0no-co/graphql-tla conformance kit install for Artemis",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@0no-co/graphql-tla": "0.1.0"
+  }
+}
