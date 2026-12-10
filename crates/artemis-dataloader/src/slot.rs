@@ -6,10 +6,86 @@ use std::hash::Hash;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering, fence};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 
 use crate::lifecycle::{WaiterEffect, WaiterEvent, WaiterPhase, waiter_transition};
+
+/// How a [`Batch`]'s slots map onto dispatch chunks.
+///
+/// Computed once from `LoaderConfig::max_batch_size` when a [`Batch`] is
+/// created and stored on the batch itself so park-time chunk computation,
+/// dispatch-time chunking decisions, and chunked outcome reads share a single
+/// source of truth without a `0` sentinel or duplicated layout fields.
+///
+/// `None` means unchunked (no `max_batch_size`, or `max_batch_size > u32::MAX`,
+/// which can never split a batch): every slot resolves together in chunk `0`.
+/// Niche-optimized to 4 bytes so `Batch` does not grow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ChunkLayout(Option<NonZeroU32>);
+
+const _: () = assert!(std::mem::size_of::<ChunkLayout>() == 4);
+
+impl ChunkLayout {
+    /// Build a chunk layout from `LoaderConfig::max_batch_size` (clamping `0` to `1`).
+    #[inline]
+    pub(crate) fn from_max_batch_size(max_batch_size: Option<usize>) -> Self {
+        let Some(size) = max_batch_size else {
+            return Self(None);
+        };
+        let clamped = size.max(1);
+        // Batches panic past `u32::MAX` slots, so any larger `max_batch_size`
+        // can never split a batch into multiple chunks.
+        let Ok(size) = u32::try_from(clamped) else {
+            return Self(None);
+        };
+        Self(NonZeroU32::new(size))
+    }
+
+    #[inline]
+    pub(crate) const fn is_chunked(self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn chunk_size(self) -> Option<usize> {
+        match self.0 {
+            None => None,
+            Some(size) => Some(size.get() as usize),
+        }
+    }
+
+    #[inline]
+    const fn chunk_of(self, slot_idx: u32) -> u32 {
+        match self.0 {
+            None => 0,
+            Some(size) => {
+                let n = size.get();
+                if n.is_power_of_two() {
+                    slot_idx >> n.trailing_zeros()
+                } else {
+                    slot_idx / n
+                }
+            }
+        }
+    }
+
+    #[inline]
+    const fn split_index(self, slot_idx: u32) -> (usize, u32) {
+        match self.0 {
+            None => (0, slot_idx),
+            Some(size) => {
+                let n = size.get();
+                if n.is_power_of_two() {
+                    let shift = n.trailing_zeros();
+                    ((slot_idx >> shift) as usize, slot_idx & (n - 1))
+                } else {
+                    ((slot_idx / n) as usize, slot_idx % n)
+                }
+            }
+        }
+    }
+}
 
 /// Shared resolution container for all keys queued in a single [`DataLoader`](crate::DataLoader)
 /// batch.
@@ -24,33 +100,13 @@ use crate::lifecycle::{WaiterEffect, WaiterEvent, WaiterPhase, waiter_transition
 pub(crate) struct Batch<V, E> {
     fast_outcome: OnceLock<FastOutcome<V, E>>,
     chunked: OnceLock<Box<ChunkedOutcome<V, E>>>,
-    /// `0` when `max_batch_size` is `None` (every slot resolves together),
-    /// otherwise `max_batch_size.max(1)` clamped to `u32::MAX` so parked
-    /// waiters can be grouped by chunk before `init_chunks` runs.
-    chunk_size: u32,
-    /// `chunk_size.trailing_zeros()` when `chunk_size` is a power of two, else `u8::MAX`.
-    chunk_shift: u8,
+    chunk_layout: ChunkLayout,
     has_waiters: AtomicBool,
     state: Mutex<BatchInner>,
 }
 
 struct ChunkedOutcome<V, E> {
-    chunk_size: usize,
-    /// `chunk_size.trailing_zeros()` when `chunk_size` is a power of two, else `u8::MAX`.
-    chunk_shift: u8,
-    chunk_mask: usize,
     chunks: Box<[OnceLock<FastOutcome<V, E>>]>,
-}
-
-impl<V, E> ChunkedOutcome<V, E> {
-    #[inline]
-    fn split_index(&self, idx: usize) -> (usize, usize) {
-        if self.chunk_shift == u8::MAX {
-            (idx / self.chunk_size, idx % self.chunk_size)
-        } else {
-            (idx >> self.chunk_shift, idx & self.chunk_mask)
-        }
-    }
 }
 
 enum FastOutcome<V, E> {
@@ -74,14 +130,28 @@ struct WaiterEntry {
     waker: Waker,
 }
 
+/// Inline-first waiter storage that makes `first = None, extra != []`
+/// unrepresentable at zero memory cost (niche-optimized to the same size as
+/// `Option<WaiterEntry> + Vec<WaiterEntry>`).
+///
+/// In the common single-task GraphQL execution case all futures in a wave share
+/// one `Waker` and collapse into `NonEmpty::first` with zero heap allocations,
+/// zero reallocs, one `Waker::clone`, and one `Waker::wake`.
+enum Waiters {
+    Empty,
+    NonEmpty {
+        first: WaiterEntry,
+        extra: Vec<WaiterEntry>,
+    },
+}
+
+const _: () = assert!(
+    std::mem::size_of::<Waiters>()
+        <= std::mem::size_of::<Option<WaiterEntry>>() + std::mem::size_of::<Vec<WaiterEntry>>()
+);
+
 struct BatchInner {
-    /// Inline slot for the first distinct `(chunk_idx, Waker)` group. In the
-    /// common single-task GraphQL execution case all futures in a wave share
-    /// one `Waker` and collapse into this slot with zero heap allocations,
-    /// zero reallocs, one `Waker::clone`, and one `Waker::wake`.
-    first: Option<WaiterEntry>,
-    /// Overflow entries for additional distinct wakers or chunks.
-    extra: Vec<WaiterEntry>,
+    waiters: Waiters,
     next_waiter_id: u32,
 }
 
@@ -97,91 +167,160 @@ impl BatchInner {
 
     #[inline]
     fn find_by_id_mut(&mut self, id: NonZeroU32) -> Option<&mut WaiterEntry> {
-        if let Some(f) = &mut self.first
-            && f.id == id
-        {
-            return Some(f);
+        match &mut self.waiters {
+            Waiters::Empty => None,
+            Waiters::NonEmpty { first, extra } => {
+                if first.id == id {
+                    Some(first)
+                } else {
+                    extra.iter_mut().find(|e| e.id == id)
+                }
+            }
         }
-        self.extra.iter_mut().find(|e| e.id == id)
     }
 
     fn insert_waiter(&mut self, chunk_idx: u32, waker: &Waker) -> NonZeroU32 {
-        if let Some(f) = &mut self.first {
-            if f.chunk_idx == chunk_idx && f.count < u32::MAX && waker.will_wake(&f.waker) {
-                f.count += 1;
-                return f.id;
+        match &mut self.waiters {
+            Waiters::Empty => {
+                let waker = waker.clone();
+                let id = self.alloc_id();
+                self.waiters = Waiters::NonEmpty {
+                    first: WaiterEntry {
+                        id,
+                        chunk_idx,
+                        count: 1,
+                        waker,
+                    },
+                    extra: Vec::new(),
+                };
+                id
             }
-        } else if self.extra.is_empty() {
-            let id = self.alloc_id();
-            self.first = Some(WaiterEntry {
-                id,
-                chunk_idx,
-                count: 1,
-                waker: waker.clone(),
-            });
-            return id;
-        }
+            Waiters::NonEmpty { first, extra } => {
+                if first.chunk_idx == chunk_idx
+                    && first.count < u32::MAX
+                    && waker.will_wake(&first.waker)
+                {
+                    first.count += 1;
+                    return first.id;
+                }
 
-        // O(1) tail check handles sequential chunks on one task without scanning
-        // `extra` linearly when many distinct tasks park concurrently.
-        if let Some(last) = self.extra.last_mut()
-            && last.chunk_idx == chunk_idx
-            && last.count < u32::MAX
-            && waker.will_wake(&last.waker)
-        {
-            last.count += 1;
-            return last.id;
-        }
+                // O(1) tail check handles sequential chunks on one task without scanning
+                // `extra` linearly when many distinct tasks park concurrently.
+                if let Some(last) = extra.last_mut()
+                    && last.chunk_idx == chunk_idx
+                    && last.count < u32::MAX
+                    && waker.will_wake(&last.waker)
+                {
+                    last.count += 1;
+                    return last.id;
+                }
 
-        let id = self.alloc_id();
-        let entry = WaiterEntry {
-            id,
-            chunk_idx,
-            count: 1,
-            waker: waker.clone(),
+                let waker = waker.clone();
+                let raw_id = self.next_waiter_id;
+                let next_id = raw_id
+                    .checked_add(1)
+                    .expect("waiter id overflow in single batch");
+                let id = NonZeroU32::new(raw_id).expect("waiter id starts at 1");
+                extra.push(WaiterEntry {
+                    id,
+                    chunk_idx,
+                    count: 1,
+                    waker,
+                });
+                self.next_waiter_id = next_id;
+                id
+            }
+        }
+    }
+
+    fn unregister(&mut self, waiter_id: NonZeroU32) {
+        let became_empty = match &mut self.waiters {
+            Waiters::Empty => false,
+            Waiters::NonEmpty { first, extra } => {
+                if first.id == waiter_id {
+                    first.count -= 1;
+                    if first.count == 0 {
+                        if let Some(replacement) = extra.pop() {
+                            *first = replacement;
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    if let Some(pos) = extra.iter().position(|e| e.id == waiter_id) {
+                        extra[pos].count -= 1;
+                        if extra[pos].count == 0 {
+                            extra.swap_remove(pos);
+                        }
+                    }
+                    false
+                }
+            }
         };
-        if self.first.is_none() {
-            self.first = Some(entry);
-        } else {
-            self.extra.push(entry);
+        if became_empty {
+            self.waiters = Waiters::Empty;
         }
-        id
+    }
+
+    fn take_all(&mut self) -> Waiters {
+        std::mem::replace(&mut self.waiters, Waiters::Empty)
+    }
+
+    fn take_chunk(&mut self, chunk_idx: u32) -> (Option<Waker>, Vec<Waker>) {
+        let (first_matches, extra_ready, promote_from_extra) = match &mut self.waiters {
+            Waiters::Empty => return (None, Vec::new()),
+            Waiters::NonEmpty { first, extra } => {
+                let extra_ready = extract_chunk_waiters(extra, chunk_idx);
+                if first.chunk_idx == chunk_idx {
+                    (true, extra_ready, extra.pop())
+                } else {
+                    return (None, extra_ready);
+                }
+            }
+        };
+        debug_assert!(first_matches);
+        let first_waker = if let Some(replacement) = promote_from_extra {
+            let Waiters::NonEmpty { first, .. } = &mut self.waiters else {
+                unreachable!("matched NonEmpty above");
+            };
+            std::mem::replace(first, replacement).waker
+        } else {
+            let Waiters::NonEmpty { first, .. } =
+                std::mem::replace(&mut self.waiters, Waiters::Empty)
+            else {
+                unreachable!("matched NonEmpty above");
+            };
+            first.waker
+        };
+        (Some(first_waker), extra_ready)
     }
 }
 
 impl<V, E> Batch<V, E> {
-    pub(crate) fn new(chunk_size: usize) -> Self {
-        // Batches panic past `u32::MAX` slots, so any larger `max_batch_size`
-        // can never split a batch into multiple chunks (`chunk_size = 0`).
-        let chunk_size = u32::try_from(chunk_size).unwrap_or(0);
-        let chunk_shift = if chunk_size != 0 && chunk_size.is_power_of_two() {
-            u8::try_from(chunk_size.trailing_zeros()).expect("shift fits in u8")
-        } else {
-            u8::MAX
-        };
+    pub(crate) fn new(chunk_layout: ChunkLayout) -> Self {
         Self {
             fast_outcome: OnceLock::new(),
             chunked: OnceLock::new(),
-            chunk_size,
-            chunk_shift,
+            chunk_layout,
             has_waiters: AtomicBool::new(false),
             state: Mutex::new(BatchInner {
-                first: None,
-                extra: Vec::new(),
+                waiters: Waiters::Empty,
                 next_waiter_id: 1,
             }),
         }
     }
 
     #[inline]
-    fn chunk_of(&self, slot_idx: u32) -> u32 {
-        if self.chunk_size == 0 {
-            0
-        } else if self.chunk_shift != u8::MAX {
-            slot_idx >> self.chunk_shift
-        } else {
-            slot_idx / self.chunk_size
-        }
+    pub(crate) const fn chunk_size(&self) -> Option<usize> {
+        self.chunk_layout.chunk_size()
+    }
+
+    #[inline]
+    const fn chunk_of(&self, slot_idx: u32) -> u32 {
+        self.chunk_layout.chunk_of(slot_idx)
     }
 
     /// Resolve the entire single-chunk batch with `values` (indexed 1:1 with queued keys)
@@ -220,7 +359,7 @@ impl<V, E> Batch<V, E> {
             return Some(read_fast_outcome(outcome, slot_idx));
         }
         if let Some(chunked) = self.chunked.get() {
-            return read_chunked_outcome(chunked, slot_idx);
+            return read_chunked_outcome(self.chunk_layout, chunked, slot_idx);
         }
         None
     }
@@ -229,15 +368,13 @@ impl<V, E> Batch<V, E> {
 #[cold]
 #[inline(never)]
 fn read_chunked_outcome<V: Clone, E: Clone>(
+    chunk_layout: ChunkLayout,
     chunked: &ChunkedOutcome<V, E>,
     slot_idx: u32,
 ) -> Option<Outcome<Option<V>, E>> {
-    let (chunk_idx, offset) = chunked.split_index(slot_idx as usize);
+    let (chunk_idx, offset) = chunk_layout.split_index(slot_idx);
     let outcome = chunked.chunks[chunk_idx].get()?;
-    Some(read_fast_outcome(
-        outcome,
-        u32::try_from(offset).expect("chunk offset exceeds u32::MAX"),
-    ))
+    Some(read_fast_outcome(outcome, offset))
 }
 
 impl<V, E> Batch<V, E> {
@@ -249,21 +386,33 @@ impl<V, E> Batch<V, E> {
             return true;
         }
         self.chunked.get().is_some_and(|chunked| {
-            let (chunk_idx, _) = chunked.split_index(slot_idx as usize);
+            let (chunk_idx, _) = self.chunk_layout.split_index(slot_idx);
             chunked.chunks[chunk_idx].get().is_some()
         })
     }
 
-    /// Publish that a waiter is about to re-check outcomes and register under
-    /// `self.state`.
+    /// Acquire `self.state` and publish that a waiter is about to re-check
+    /// outcomes and register under the lock.
     ///
-    /// Must be called with `self.state` held. Once `has_waiters` is `true`,
-    /// an earlier waiter already executed the `SeqCst` fence + `Acquire` outcome
-    /// check before releasing `self.state`; because `self.state` synchronizes
-    /// subsequent waiters with that earlier release, subsequent waiters can skip
-    /// the redundant `SeqCst` fence.
+    /// Once `has_waiters` is `true`, an earlier waiter already executed the
+    /// `SeqCst` fence + `Acquire` outcome check before releasing `self.state`;
+    /// because `self.state` synchronizes subsequent waiters with that earlier
+    /// release, subsequent waiters can skip the redundant `SeqCst` fence.
     #[inline]
-    fn mark_has_waiters_locked(&self) {
+    fn lock_and_mark_waiters(&self) -> MutexGuard<'_, BatchInner> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.mark_has_waiters_locked(&guard);
+        guard
+    }
+
+    /// Publish `has_waiters = true` with a `SeqCst` fence on the first waiter.
+    ///
+    /// Taking `_guard` enforces at the type level that `self.state` is held.
+    #[inline]
+    fn mark_has_waiters_locked(&self, _guard: &MutexGuard<'_, BatchInner>) {
         if !self.has_waiters.load(Ordering::Relaxed) {
             self.has_waiters.store(true, Ordering::Relaxed);
             fence(Ordering::SeqCst);
@@ -279,18 +428,18 @@ impl<V, E> Batch<V, E> {
     }
 
     fn wake_all_waiters(&self) {
-        let (first, extra) = {
+        let waiters = {
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.first.take(), std::mem::take(&mut guard.extra))
+            guard.take_all()
         };
-        if let Some(entry) = first {
-            entry.waker.wake();
-        }
-        for entry in extra {
-            entry.waker.wake();
+        if let Waiters::NonEmpty { first, extra } = waiters {
+            first.waker.wake();
+            for entry in extra {
+                entry.waker.wake();
+            }
         }
     }
 
@@ -305,20 +454,16 @@ impl<V, E> Batch<V, E> {
 
     /// Prepare lock-free per-chunk storage for a batch split across multiple
     /// `max_batch_size` chunks.
-    pub(crate) fn init_chunks(&self, num_chunks: usize, chunk_size: usize) {
+    pub(crate) fn init_chunks(&self, num_chunks: usize) {
+        debug_assert!(
+            self.chunk_layout.is_chunked(),
+            "Batch::init_chunks called on an unchunked batch"
+        );
         let mut chunks = Vec::with_capacity(num_chunks);
         chunks.resize_with(num_chunks, OnceLock::new);
-        let chunk_shift = if chunk_size.is_power_of_two() {
-            u8::try_from(chunk_size.trailing_zeros()).expect("shift fits in u8")
-        } else {
-            u8::MAX
-        };
         let was_unset = self
             .chunked
             .set(Box::new(ChunkedOutcome {
-                chunk_size,
-                chunk_shift,
-                chunk_mask: chunk_size - 1,
                 chunks: chunks.into_boxed_slice(),
             }))
             .is_ok();
@@ -351,20 +496,10 @@ impl<V, E> Batch<V, E> {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let first = if guard
-                    .first
-                    .as_ref()
-                    .is_some_and(|entry| entry.chunk_idx == chunk_u32)
-                {
-                    guard.first.take()
-                } else {
-                    None
-                };
-                let extra = extract_chunk_waiters(&mut guard.extra, chunk_u32);
-                (first, extra)
+                guard.take_chunk(chunk_u32)
             };
-            if let Some(entry) = first {
-                entry.waker.wake();
+            if let Some(waker) = first {
+                waker.wake();
             }
             for waker in extra {
                 waker.wake();
@@ -398,21 +533,7 @@ impl<V, E> Batch<V, E> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(first) = &mut guard.first
-            && first.id == waiter_id
-        {
-            first.count -= 1;
-            if first.count == 0 {
-                guard.first = None;
-            }
-            return;
-        }
-        if let Some(pos) = guard.extra.iter().position(|e| e.id == waiter_id) {
-            guard.extra[pos].count -= 1;
-            if guard.extra[pos].count == 0 {
-                guard.extra.swap_remove(pos);
-            }
-        }
+        guard.unregister(waiter_id);
     }
 }
 
@@ -524,13 +645,7 @@ fn poll_pending_slow<V: Clone, E: Clone>(
     waiter: &mut Waiter,
     cx: &mut Context<'_>,
 ) -> Option<Outcome<Option<V>, E>> {
-    let mut guard = batch
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    // Publish that a waiter is entering before re-checking outcomes.
-    batch.mark_has_waiters_locked();
+    let mut guard = batch.lock_and_mark_waiters();
 
     if let Some(out) = batch.try_read_outcome(slot_idx) {
         // `slot_idx` is published, so `Finish` is guaranteed a no-op by
@@ -636,25 +751,36 @@ impl Waiter {
     /// `WaiterEvent::Park`: the poll returns `Pending` and waits on
     /// `chunk_idx`. Called with the batch lock held; refreshes this future's
     /// entry if the publisher has not taken it, else joins or inserts one.
+    ///
+    /// Panic-safe: any potentially unwinding operation (`Waker::clone`,
+    /// `Waker::clone_from`, waiter id allocation, or `Vec::push`) runs before
+    /// modifying `existing.chunk_idx`, decrementing a shared entry's `count`,
+    /// or updating `*self`, so a subsequent `Drop` never double-decrements a
+    /// shared entry or sees a mismatched chunk.
     fn park(&mut self, guard: &mut BatchInner, chunk_idx: u32, waker: &Waker) {
         // Every phase parks the same way (checked at compile time by
         // `PARK_ALWAYS_REGISTERS`), so the phase is not computed here.
-        if let Self::Registered(id) = *self
+        let old_id = if let Self::Registered(id) = *self
             && let Some(existing) = guard.find_by_id_mut(id)
         {
             if existing.chunk_idx == chunk_idx && waker.will_wake(&existing.waker) {
                 return;
             }
             if existing.count == 1 {
-                existing.chunk_idx = chunk_idx;
                 existing.waker.clone_from(waker);
+                existing.chunk_idx = chunk_idx;
                 return;
             }
-            existing.count -= 1;
-        }
+            Some(id)
+        } else {
+            None
+        };
 
         let id = guard.insert_waiter(chunk_idx, waker);
         *self = Self::Registered(id);
+        if let Some(old_id) = old_id {
+            guard.unregister(old_id);
+        }
     }
 
     /// `WaiterEvent::Finish` or `WaiterEvent::Drop`, for a future registered
@@ -908,25 +1034,22 @@ where
 {
     let try_chunked = |keys: &mut Vec<K>| -> Outcome<Result<HashMap<K, V>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
-            let start = start_slot as usize;
             for offset in 0..keys.len() {
-                let (chunk_idx, _) = chunked.split_index(start + offset);
+                let slot_idx = start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX");
+                let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
                     Some(FastOutcome::Aborted) => return Outcome::Aborted,
-                    None => {
-                        return Outcome::Ok(Err(
-                            start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX")
-                        ));
-                    }
+                    None => return Outcome::Ok(Err(slot_idx)),
                 }
             }
             let mut results = HashMap::with_capacity(keys.len());
             for (offset, key) in keys.drain(..).enumerate() {
-                let (chunk_idx, in_chunk) = chunked.split_index(start + offset);
+                let slot_idx = start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX");
+                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
                 if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get()
-                    && let Some(val) = &vals[in_chunk]
+                    && let Some(val) = &vals[in_chunk as usize]
                 {
                     results.insert(key, val.clone());
                 }
@@ -945,11 +1068,7 @@ where
         }
     }
 
-    let mut guard = batch
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters_locked();
+    let mut guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_contiguous_fast(outcome, start_slot, keys);
@@ -1025,11 +1144,7 @@ where
         }
     }
 
-    let mut guard = batch
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters_locked();
+    let mut guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_indexed_fast(outcome, entries, results);
@@ -1332,7 +1447,7 @@ fn poll_ordered_slots_slow<V: Clone, E: Clone>(
     let try_chunked = || -> Outcome<Result<Vec<Option<V>>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
             for &slot_idx in slots {
-                let (chunk_idx, _) = chunked.split_index(slot_idx as usize);
+                let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
@@ -1342,9 +1457,9 @@ fn poll_ordered_slots_slow<V: Clone, E: Clone>(
             }
             let mut out = Vec::with_capacity(slots.len());
             for &slot_idx in slots {
-                let (chunk_idx, in_chunk) = chunked.split_index(slot_idx as usize);
+                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
                 if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() {
-                    out.push(vals[in_chunk].clone());
+                    out.push(vals[in_chunk as usize].clone());
                 }
             }
             return Outcome::Ok(Ok(out));
@@ -1361,11 +1476,7 @@ fn poll_ordered_slots_slow<V: Clone, E: Clone>(
         }
     }
 
-    let mut guard = batch
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters_locked();
+    let mut guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_slots_fast(outcome, slots);
@@ -1424,26 +1535,21 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
 ) -> Poll<Outcome<Vec<Option<V>>, E>> {
     let try_chunked = || -> Outcome<Result<Vec<Option<V>>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
-            let start = start_slot as usize;
-            let count = len as usize;
-            for offset in 0..count {
-                let (chunk_idx, _) = chunked.split_index(start + offset);
+            for offset in 0..len {
+                let slot_idx = start_slot + offset;
+                let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
                     Some(FastOutcome::Aborted) => return Outcome::Aborted,
-                    None => {
-                        return Outcome::Ok(Err(
-                            start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX")
-                        ));
-                    }
+                    None => return Outcome::Ok(Err(slot_idx)),
                 }
             }
-            let mut out = Vec::with_capacity(count);
-            for offset in 0..count {
-                let (chunk_idx, in_chunk) = chunked.split_index(start + offset);
+            let mut out = Vec::with_capacity(len as usize);
+            for offset in 0..len {
+                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(start_slot + offset);
                 if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() {
-                    out.push(vals[in_chunk].clone());
+                    out.push(vals[in_chunk as usize].clone());
                 }
             }
             return Outcome::Ok(Ok(out));
@@ -1460,11 +1566,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
         }
     }
 
-    let mut guard = batch
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters_locked();
+    let mut guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_contiguous_fast(outcome, start_slot, len);
@@ -1535,11 +1637,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
         }
     }
 
-    let mut guard = batch
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    batch.mark_has_waiters_locked();
+    let mut guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_indexed_fast(outcome, entries);

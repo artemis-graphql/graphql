@@ -16,8 +16,8 @@ use crate::lifecycle::{
     transition,
 };
 use crate::slot::{
-    Batch, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState, LoadManyState,
-    OrderedEntry, OrderedSlot, SlotWaiter,
+    Batch, ChunkLayout, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
+    LoadManyState, OrderedEntry, OrderedSlot, SlotWaiter,
 };
 
 /// Trait implemented by backend data sources to load a batch of keys at once.
@@ -106,13 +106,8 @@ impl LoaderConfig {
     }
 
     #[inline]
-    fn effective_max_batch_size(&self) -> Option<usize> {
-        self.max_batch_size.map(|n| n.max(1))
-    }
-
-    #[inline]
-    fn batch_chunk_size(&self) -> usize {
-        self.max_batch_size.map_or(0, |n| n.max(1))
+    fn chunk_layout(&self) -> ChunkLayout {
+        ChunkLayout::from_max_batch_size(self.max_batch_size)
     }
 }
 
@@ -316,10 +311,10 @@ fn init_cached_batch<V, E>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
 ) {
-    let b = Arc::new(Batch::new(chunk_size));
+    let b = Arc::new(Batch::new(chunk_layout));
     let id = batches.push(Arc::clone(&b));
     *pending_batch = Some(PendingBatch {
         id,
@@ -334,7 +329,7 @@ fn ensure_cached_batch<'a, V, E>(
     pending_batch: &'a mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
 ) -> (u32, &'a Arc<Batch<V, E>>) {
     if pending_batch.is_none() {
@@ -342,7 +337,7 @@ fn ensure_cached_batch<'a, V, E>(
             pending_batch,
             batches,
             cache_mutation_epoch,
-            chunk_size,
+            chunk_layout,
             has_pending,
         );
     }
@@ -356,13 +351,13 @@ fn ensure_cached_batch<'a, V, E>(
 #[inline(never)]
 fn init_uncached_batch<V, E>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
 ) {
     *pending_batch = Some(PendingBatch {
         id: 0,
         epoch: 0,
-        batch: Arc::new(Batch::new(chunk_size)),
+        batch: Arc::new(Batch::new(chunk_layout)),
     });
     has_pending.store(true, Ordering::Release);
 }
@@ -370,11 +365,11 @@ fn init_uncached_batch<V, E>(
 #[inline]
 fn ensure_uncached_batch<'a, V, E>(
     pending_batch: &'a mut Option<PendingBatch<V, E>>,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
 ) -> &'a Arc<Batch<V, E>> {
     if pending_batch.is_none() {
-        init_uncached_batch(pending_batch, chunk_size, has_pending);
+        init_uncached_batch(pending_batch, chunk_layout, has_pending);
     }
     &pending_batch
         .as_ref()
@@ -509,7 +504,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let chunk_size = self.inner.config.batch_chunk_size();
+        let chunk_layout = self.inner.config.chunk_layout();
         let many_state = match &mut state.index {
             KeyIndex::Cached(cache) => {
                 if cache.is_empty() && state.primed.is_empty() {
@@ -519,7 +514,7 @@ where
                         &mut state.pending_batch,
                         &mut state.batches,
                         state.cache_mutation_epoch,
-                        chunk_size,
+                        chunk_layout,
                         &self.inner.has_pending,
                         iter,
                         lower,
@@ -532,7 +527,7 @@ where
                         &mut state.pending_batch,
                         &mut state.batches,
                         state.cache_mutation_epoch,
-                        chunk_size,
+                        chunk_layout,
                         &self.inner.has_pending,
                         iter,
                         lower,
@@ -543,7 +538,7 @@ where
                 pending_index,
                 &mut state.pending_keys,
                 &mut state.pending_batch,
-                chunk_size,
+                chunk_layout,
                 &self.inner.has_pending,
                 iter,
                 lower,
@@ -552,7 +547,7 @@ where
                 &mut state.pending_keys,
                 &mut state.pending_batch,
                 &mut state.pending_may_have_dups,
-                chunk_size,
+                chunk_layout,
                 &self.inner.has_pending,
                 iter,
                 lower,
@@ -578,7 +573,7 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
 
-        let chunk_size = self.inner.config.batch_chunk_size();
+        let chunk_layout = self.inner.config.chunk_layout();
         let ordered_state = match &mut state.index {
             KeyIndex::Cached(cache) => {
                 if cache.is_empty() && state.primed.is_empty() {
@@ -588,7 +583,7 @@ where
                         &mut state.pending_batch,
                         &mut state.batches,
                         state.cache_mutation_epoch,
-                        chunk_size,
+                        chunk_layout,
                         &self.inner.has_pending,
                         iter,
                         lower,
@@ -601,7 +596,7 @@ where
                         &mut state.pending_batch,
                         &mut state.batches,
                         state.cache_mutation_epoch,
-                        chunk_size,
+                        chunk_layout,
                         &self.inner.has_pending,
                         iter,
                         lower,
@@ -612,7 +607,7 @@ where
                 pending_index,
                 &mut state.pending_keys,
                 &mut state.pending_batch,
-                chunk_size,
+                chunk_layout,
                 &self.inner.has_pending,
                 iter,
                 lower,
@@ -621,7 +616,7 @@ where
                 &mut state.pending_keys,
                 &mut state.pending_batch,
                 &mut state.pending_may_have_dups,
-                chunk_size,
+                chunk_layout,
                 &self.inner.has_pending,
                 iter,
                 lower,
@@ -669,7 +664,7 @@ where
                             &mut state.pending_batch,
                             &mut state.batches,
                             state.cache_mutation_epoch,
-                            self.inner.config.batch_chunk_size(),
+                            self.inner.config.chunk_layout(),
                             &self.inner.has_pending,
                         );
                         let batch = Arc::clone(batch_ref);
@@ -684,7 +679,7 @@ where
                 }
             }
             KeyIndex::UncachedDedup(pending_index) => {
-                let chunk_size = self.inner.config.batch_chunk_size();
+                let chunk_layout = self.inner.config.chunk_layout();
                 if pending_index.capacity() == 0 {
                     reserve_initial_uncached_dedup(pending_index, &mut state.pending_keys);
                 }
@@ -693,7 +688,7 @@ where
                         let slot_idx = *occ.get();
                         let batch = ensure_uncached_batch(
                             &mut state.pending_batch,
-                            chunk_size,
+                            chunk_layout,
                             &self.inner.has_pending,
                         );
                         LoadFuture::pending(Arc::clone(batch), slot_idx)
@@ -702,7 +697,7 @@ where
                         let slot_idx = next_slot_idx(state.pending_keys.len());
                         let batch = Arc::clone(ensure_uncached_batch(
                             &mut state.pending_batch,
-                            chunk_size,
+                            chunk_layout,
                             &self.inner.has_pending,
                         ));
                         state.pending_keys.push(vac.key().clone());
@@ -719,7 +714,7 @@ where
                 let slot_idx = next_slot_idx(state.pending_keys.len());
                 let batch = Arc::clone(ensure_uncached_batch(
                     &mut state.pending_batch,
-                    self.inner.config.batch_chunk_size(),
+                    self.inner.config.chunk_layout(),
                     &self.inner.has_pending,
                 ));
                 state.pending_may_have_dups = true;
@@ -969,8 +964,9 @@ where
             phase: batch_transition(BatchPhase::Queued, BatchEvent::Dispatch).0,
         };
 
-        let max_batch = self.inner.config.effective_max_batch_size();
-        match max_batch {
+        // Single source of truth: read chunk size directly from `Batch`'s
+        // `ChunkLayout`, which was also used to compute `chunk_idx` at park time.
+        match batch.chunk_size() {
             Some(chunk_size) if keys.len() > chunk_size => {
                 // Box the chunked dispatch future so the non-chunked `dispatch()`
                 // state machine stays compact.
@@ -1140,7 +1136,7 @@ fn load_many_cached_cold<K, V, E, I>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1170,7 +1166,7 @@ where
                     pending_batch,
                     batches,
                     cache_mutation_epoch,
-                    chunk_size,
+                    chunk_layout,
                     has_pending,
                 );
                 (id, Arc::clone(b))
@@ -1210,7 +1206,7 @@ fn load_many_cached_warm_miss<K, V, E>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     key: K,
     lower: usize,
@@ -1230,7 +1226,7 @@ fn load_many_cached_warm_miss<K, V, E>(
         pending_batch,
         batches,
         cache_mutation_epoch,
-        chunk_size,
+        chunk_layout,
         has_pending,
     );
     pending_keys.push(key.clone());
@@ -1247,7 +1243,7 @@ fn load_many_cached_warm<K, V, E, I>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1286,7 +1282,7 @@ where
                 pending_batch,
                 batches,
                 cache_mutation_epoch,
-                chunk_size,
+                chunk_layout,
                 has_pending,
                 key,
                 lower,
@@ -1342,7 +1338,7 @@ where
             pending_batch,
             batches,
             cache_mutation_epoch,
-            chunk_size,
+            chunk_layout,
             has_pending,
             key,
             lower,
@@ -1359,7 +1355,7 @@ fn load_many_uncached_dedup<K, V, E, I>(
     pending_index: &mut FastHashMap<K, u32>,
     pending_keys: &mut Vec<K>,
     pending_batch: &mut Option<PendingBatch<V, E>>,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1386,7 +1382,7 @@ where
                 batch.get_or_insert_with(|| {
                     Arc::clone(ensure_uncached_batch(
                         pending_batch,
-                        chunk_size,
+                        chunk_layout,
                         has_pending,
                     ))
                 });
@@ -1424,7 +1420,7 @@ where
         batch.get_or_insert_with(|| {
             Arc::clone(ensure_uncached_batch(
                 pending_batch,
-                chunk_size,
+                chunk_layout,
                 has_pending,
             ))
         });
@@ -1446,7 +1442,7 @@ fn load_many_uncached_no_dedup<K, V, E, I>(
     pending_keys: &mut Vec<K>,
     pending_batch: &mut Option<PendingBatch<V, E>>,
     pending_may_have_dups: &mut bool,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1468,7 +1464,7 @@ where
     if keys_vec.is_empty() {
         LoadManyState::Ready(Ok(HashMap::new()))
     } else {
-        let batch_ref = ensure_uncached_batch(pending_batch, chunk_size, has_pending);
+        let batch_ref = ensure_uncached_batch(pending_batch, chunk_layout, has_pending);
         LoadManyState::SingleContiguous {
             batch: Arc::clone(batch_ref),
             start_slot,
@@ -1712,7 +1708,7 @@ fn load_many_ordered_cached_cold<K, V, E, I>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1747,7 +1743,7 @@ where
                         pending_batch,
                         batches,
                         cache_mutation_epoch,
-                        chunk_size,
+                        chunk_layout,
                         has_pending,
                     );
                     (id, Arc::clone(b))
@@ -1800,7 +1796,7 @@ fn load_many_ordered_cached_warm<K, V, E, I>(
     pending_batch: &mut Option<PendingBatch<V, E>>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1847,7 +1843,7 @@ where
             pending_batch,
             batches,
             cache_mutation_epoch,
-            chunk_size,
+            chunk_layout,
             has_pending,
         );
         pending_keys.push(key.clone());
@@ -1862,7 +1858,7 @@ fn load_many_ordered_uncached_dedup<K, V, E, I>(
     pending_index: &mut FastHashMap<K, u32>,
     pending_keys: &mut Vec<K>,
     pending_batch: &mut Option<PendingBatch<V, E>>,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1886,7 +1882,7 @@ where
                 idx
             }
         };
-        let batch_ref = ensure_uncached_batch(pending_batch, chunk_size, has_pending);
+        let batch_ref = ensure_uncached_batch(pending_batch, chunk_layout, has_pending);
         acc.push_pending(batch_ref, slot_idx, lower);
     }
     acc.into_state()
@@ -1897,7 +1893,7 @@ fn load_many_ordered_uncached_no_dedup<K, V, E, I>(
     pending_keys: &mut Vec<K>,
     pending_batch: &mut Option<PendingBatch<V, E>>,
     pending_may_have_dups: &mut bool,
-    chunk_size: usize,
+    chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
     lower: usize,
@@ -1919,7 +1915,7 @@ where
     if count == 0 {
         LoadManyOrderedState::Ready(Ok(Vec::new()))
     } else {
-        let batch_ref = ensure_uncached_batch(pending_batch, chunk_size, has_pending);
+        let batch_ref = ensure_uncached_batch(pending_batch, chunk_layout, has_pending);
         LoadManyOrderedState::SingleContiguous {
             batch: Arc::clone(batch_ref),
             start_slot,
@@ -2164,7 +2160,8 @@ fn transition_to_chunked<L>(
     L: BatchLoader,
 {
     let prev = std::mem::replace(storage, ChunkDispatchStorage::Chunked);
-    batch.init_chunks(num_chunks, chunk_size);
+    debug_assert_eq!(batch.chunk_size(), Some(chunk_size));
+    batch.init_chunks(num_chunks);
     if let ChunkDispatchStorage::Unified {
         unified: Some(resolved),
     } = prev
