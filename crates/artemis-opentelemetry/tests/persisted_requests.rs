@@ -59,7 +59,7 @@ fn the_instrumentation_supplies_no_documents() {
     assert!(!builder().build().unwrap().handles_persisted_requests());
     assert!(
         builder()
-            .automatic_persisted_queries(ApqConfig::default())
+            .apq(ApqConfig::default())
             .build()
             .unwrap()
             .handles_persisted_requests()
@@ -77,10 +77,7 @@ async fn a_hash_only_request_is_answered_not_supported() {
     assert!(!body.contains("expected a definition"), "{body}");
 
     // With APQ installed too, the hash is looked up (and not found).
-    let server = builder()
-        .automatic_persisted_queries(ApqConfig::default())
-        .build()
-        .unwrap();
+    let server = builder().apq(ApqConfig::default()).build().unwrap();
     let (status, body) = post(server, hash_only()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("PERSISTED_QUERY_NOT_FOUND"), "{body}");

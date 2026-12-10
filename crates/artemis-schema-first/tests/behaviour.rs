@@ -240,7 +240,7 @@ fn library_server() -> Server {
                 ("Odes".into(), Genre::Poetry),
             ]),
         })
-        .map_error::<LibraryError>()
+        .map_error_impl::<LibraryError>()
         .register(LibraryResolvers {
             greeting: "Hello".into(),
         })

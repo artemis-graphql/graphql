@@ -65,7 +65,7 @@ fn an_unreadable_source_suppresses_registration_noise() {
     let err = build_err(
         Server::builder()
             .sdl("type Query { book: Book }")
-            .sdl_file("tests/fixtures/does-not-exist.graphql")
+            .sdl_path("tests/fixtures/does-not-exist.graphql")
             .query("book", |_| Ok(Value::Null))
             .resolver("Book", "title", |_| Ok(Value::Null))
             .directive("upper", |_: &DirectiveSite<'_>, r| Ok(r)),
@@ -103,7 +103,7 @@ fn a_broken_source_does_not_decide_federation() {
     let err = build_err(
         Server::builder()
             .sdl("type Query {")
-            .federation(FederationMode::Disabled)
+            .federation(FederationMode::Off)
             .entity_from_representation("User"),
     );
     assert_eq!(
@@ -409,38 +409,33 @@ fn incremental_builtin_directive_wirings_are_known_when_schema_does_not_build() 
     );
 }
 
-/// Calling `.federated_tracing(true)` after `.federated_tracing_options(custom)`
-/// must preserve the custom options instead of overwriting them with
-/// `FederatedTracingOptions::default()`.
+/// Federated tracing is off by default and enabled with custom options via
+/// `.federated_tracing(options)`.
 #[test]
-fn federated_tracing_true_preserves_custom_options() {
+fn federated_tracing_custom_options_and_default_off() {
+    let off = Server::builder()
+        .sdl("type Query { a: Int }")
+        .query("a", |_| Ok(1))
+        .build()
+        .expect("server builds");
+    assert!(!off.has_federated_tracing());
+
     let server = Server::builder()
         .sdl("type Query { a: Int }")
         .query("a", |_| Ok(1))
-        .federated_tracing_options(FederatedTracingOptions::new().should_trace(|_| true))
-        .federated_tracing(true)
+        .federated_tracing(FederatedTracingOptions::new().should_trace(|_| true))
         .build()
         .expect("server builds");
     assert!(server.has_federated_tracing());
 
     // Without `FederatedTracingRequest::Ftv1` in request data, default options do
     // not emit `extensions.ftv1`; the custom `should_trace(|_| true)` predicate
-    // must still be active.
+    // must be active.
     let resp = block_on(server.execute(Request::new("{ a }")));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert!(
         resp.extensions.contains_key("ftv1"),
-        "expected extensions.ftv1 from preserved custom should_trace predicate, got {:?}",
+        "expected extensions.ftv1 from custom should_trace predicate, got {:?}",
         resp.extensions
     );
-
-    // Calling federated_tracing(false) still disables it.
-    let off = Server::builder()
-        .sdl("type Query { a: Int }")
-        .query("a", |_| Ok(1))
-        .federated_tracing_options(FederatedTracingOptions::new().should_trace(|_| true))
-        .federated_tracing(false)
-        .build()
-        .expect("server builds");
-    assert!(!off.has_federated_tracing());
 }

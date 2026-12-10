@@ -230,7 +230,7 @@ fn subgraph(db: &Arc<Db>) -> Server {
         .loader_factory(move || DataLoader::new(UserLoader(Arc::clone(&loader_db))))
         .scalar("Rating", rating, rating)
         .directive("trim", trim)
-        .map_error::<ReviewError>()
+        .map_error_impl::<ReviewError>()
         // Queries
         .query("review", |ctx| {
             let id: String = ctx.arg("id")?;

@@ -50,7 +50,7 @@ pub fn problems(err: &BuildError) -> Vec<(DiagnosticCode, Option<String>)> {
 
 /// The message of the single diagnostic with `code`.
 pub fn message(err: &BuildError, code: DiagnosticCode) -> String {
-    let found: Vec<_> = err.with_code(code).collect();
+    let found: Vec<_> = err.diagnostics_with_code(code).collect();
     assert_eq!(found.len(), 1, "expected one {code}: {err}");
     found[0].message.clone()
 }

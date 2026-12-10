@@ -22,9 +22,9 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    AsFieldValue, AsyncResolver, Ctx, FromValue, IntoValue, ObjectField, OrderedMap, Registration,
-    ServerBuilder, TakeFieldValue, TypedObject, codes, enum_value, input_field, input_field_or_else,
-    input_object, unknown_enum_value,
+    AsFieldValue, AsyncFieldResolver, Ctx, FromValue, IntoValue, ObjectField, OrderedMap,
+    Registration, ServerBuilder, TakeFieldValue, TypedObject, codes, enum_value, input_field,
+    input_field_or_else, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -1922,7 +1922,7 @@ where
 {
     builder.resolver_impl("Tree", "children", {
         struct __Handler<__R>(Arc<__R>);
-        impl<__R: TreeResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+        impl<__R: TreeResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
             type Output = Vec<Tree>;
             async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Tree>, ::artemis_server::Error> {
                 let parent = ctx.parent::<Tree>()?;

@@ -33,7 +33,7 @@ use futures_util::{FutureExt, StreamExt};
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
 use crate::handler::AsyncCtxFn;
-use crate::local::{IntoResolveOutput, WithLocal};
+use crate::local::{IntoResolvedValue, WithLocal};
 use crate::server::ServerInner;
 
 /// A boxed source stream of `T` events: `Send`, `'static`, each item an event
@@ -52,29 +52,29 @@ pub type ResponseStream = artemis_core::ResponseStream<'static>;
 /// [`crate::WithLocal`] attaching per-event local context), or a `Result`
 /// whose error ends the subscription.
 ///
-/// Implemented for every [`IntoResolveOutput`] type (an infallible source) and
-/// for `Result<T, E>` with `T: IntoResolveOutput` and `E: Into<Error>`.
+/// Implemented for every [`IntoResolvedValue`] type (an infallible source) and
+/// for `Result<T, E>` with `T: IntoResolvedValue` and `E: Into<Error>`.
 pub trait IntoEvent {
     /// The event's resolved value, or the error that ends the stream.
     fn into_event(self) -> Result<ResolvedValue, Error>;
 }
 
-impl<T: IntoResolveOutput> IntoEvent for T {
+impl<T: IntoResolvedValue> IntoEvent for T {
     #[inline]
     fn into_event(self) -> Result<ResolvedValue, Error> {
-        Ok(self.into_resolve_output())
+        Ok(self.into_resolved_value())
     }
 }
 
-impl<T: IntoResolveOutput, E: Into<Error>> IntoEvent for Result<T, E> {
+impl<T: IntoResolvedValue, E: Into<Error>> IntoEvent for Result<T, E> {
     #[inline]
     fn into_event(self) -> Result<ResolvedValue, Error> {
-        self.map(IntoResolveOutput::into_resolve_output)
+        self.map(IntoResolvedValue::into_resolved_value)
             .map_err(Into::into)
     }
 }
 
-/// An item of a typed subscription or async-list stream for schema item type
+/// An item of a typed subscription or list stream for schema item type
 /// `T`: either `T` directly (infallible), [`WithLocal<T>`], or
 /// `Result<Item, E>` where `E: Into<Error>` (a fallible item whose error ends
 /// the stream).
@@ -85,13 +85,13 @@ impl<T: IntoResolveOutput, E: Into<Error>> IntoEvent for Result<T, E> {
 /// infallible items in `Ok(...)`.
 pub trait StreamItem<T>: IntoEvent {}
 
-impl<T: IntoResolveOutput> StreamItem<T> for T {}
+impl<T: IntoResolvedValue> StreamItem<T> for T {}
 
-impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<T, E> {}
+impl<T: IntoResolvedValue, E: Into<Error>> StreamItem<T> for Result<T, E> {}
 
-impl<T: IntoResolveOutput> StreamItem<T> for WithLocal<T> {}
+impl<T: IntoResolvedValue> StreamItem<T> for WithLocal<T> {}
 
-impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
+impl<T: IntoResolvedValue, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
 
 fn map_events<S>(stream: S, shared: &Arc<Shared>) -> artemis_core::EventStream
 where
@@ -176,7 +176,7 @@ where
     }
 }
 
-/// An async stream-producing resolver (for subscriptions or async lists) whose
+/// An async stream-producing resolver (for subscriptions or list streams) whose
 /// setup future may borrow `&self` and [`Ctx`], returning an unboxed stream.
 ///
 /// Register with [`crate::ServerBuilder::subscription_impl`] or
@@ -294,10 +294,10 @@ impl Deref for ServerSchema {
 }
 
 // ---------------------------------------------------------------------------
-// Async-list resolvers (streams returned from `query` / `mutation` / `resolver`)
+// List-stream resolvers (streams returned from `query` / `mutation` / `resolver`)
 // ---------------------------------------------------------------------------
 
-/// A synchronous async-list closure: `Fn(Ctx) -> Result<S, Error>`, its
+/// A synchronous list-stream closure: `Fn(Ctx) -> Result<S, Error>`, its
 /// items mapped like subscription events (errors through the policy).
 pub(crate) struct ListStreamFn<F, S> {
     pub(crate) f: F,
@@ -319,7 +319,7 @@ where
     }
 }
 
-/// An async async-list setup: `Fn(Ctx) -> impl Future<Output =
+/// An async list-stream setup: `Fn(Ctx) -> impl Future<Output =
 /// Result<S, Error>> + Send + 'static`.
 pub(crate) struct ListStreamAsyncFn<F, S> {
     pub(crate) f: F,

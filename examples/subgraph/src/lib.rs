@@ -73,7 +73,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .loader(ProductLoader(Arc::clone(inventory)))
         .loader(WarehouseLoader(Arc::clone(inventory)))
         .scalar("DateTime", datetime::serialize, datetime::parse_value)
-        .map_error::<InventoryError>()
+        .map_error_impl::<InventoryError>()
         .query("product", |ctx| {
             let loader = ctx.loader::<ProductLoader>()?;
             let sku = ctx.arg::<Id>("sku")?;

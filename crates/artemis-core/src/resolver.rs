@@ -539,7 +539,7 @@ pub trait FieldResolver: Send + Sync {
     }
 
     /// Optional fast-path hook for async resolvers whose future borrows from
-    /// [`ResolveContext`] (for example `artemis-server`'s `AsyncResolver`):
+    /// [`ResolveContext`] (for example `artemis-server`'s `AsyncFieldResolver`):
     /// takes ownership of the per-field values from `ctx` so the resolver can
     /// move them into a single boxed future and stay on the executor's
     /// detached list-join path without an extra wrapper box.

@@ -127,7 +127,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .app_data_arc(Arc::clone(inventory))
         .loader(ProductLoader(Arc::clone(inventory)))
         .loader(WarehouseLoader(Arc::clone(inventory)))
-        .map_error::<InventoryError>()
+        .map_error_impl::<InventoryError>()
         .register((DateTime::register_scalar, InventoryResolvers))
         .build()
 }

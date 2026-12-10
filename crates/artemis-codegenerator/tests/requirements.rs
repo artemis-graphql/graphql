@@ -6,13 +6,13 @@
 //! shape.
 //!
 //! Each row is generated, the builder calls the generated registration
-//! makes (`resolver`, `resolver_impl`, `default_resolver`, `entity`,
+//! makes (`resolver`, `resolver_impl`, `property_field`, `entity`,
 //! `entity_impl`, and `subscription` / `subscription_impl` for
 //! subscription root fields, `subscription_event` /
-//! `subscription_event_impl` for their per-event steps, `resolver` /
-//! `list_stream_impl` for async-list fields) are read from the code and made on a real
+//! `subscription_event_impl` for their event resolvers, `resolver` /
+//! `list_stream_impl` for list-stream fields) are read from the code and made on a real
 //! `ServerBuilder` with the same SDL and the default
-//! `ResolverRequirements`, and `build` must succeed: codegen and the
+//! `Requirements`, and `build` must succeed: codegen and the
 //! server never disagree about which resolvers are required. The row's
 //! outcome in the generated code (method or struct field, sync or async,
 //! return type) is checked against the model too.
@@ -48,14 +48,11 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| Ok(Value::Null));
     }
-    for a in calls(code, "subscription") {
+    for a in calls(code, "subscription")
+        .into_iter()
+        .chain(calls(code, "subscription_impl"))
+    {
         b = b.subscription(a[0].clone(), |_| {
-            Ok(artemis_server::stream::iter(Vec::<Value>::new()))
-        });
-    }
-    for a in calls(code, "subscription_impl") {
-        // `subscription_impl("Subscription", "f", ...)`
-        b = b.subscription(a[1].clone(), |_| {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
         });
     }
@@ -74,8 +71,8 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
         });
     }
-    for a in calls(code, "default_resolver") {
-        b = b.default_resolver(a[0].clone(), a[1].clone());
+    for a in calls(code, "property_field") {
+        b = b.property_field(a[0].clone(), a[1].clone());
     }
     for a in calls(code, "entity")
         .into_iter()

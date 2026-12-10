@@ -18,7 +18,7 @@ use crate::context::{
     RecycleScope, RequestExtensions, RequestScope, ScopeGuard, Shared, take_spare_scope,
     thread_inst_stripe,
 };
-use crate::error::{Error, ErrorPolicy};
+use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 
@@ -508,7 +508,7 @@ impl Server {
     /// resolver error.
     ///
     /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
-    /// stream cancels all pending work at once, including async-list item
+    /// stream cancels all pending work at once, including list-stream item
     /// streams (registered by returning a [`stream::Stream`](crate::stream::Stream)
     /// from [`ServerBuilder::query`](crate::ServerBuilder::query),
     /// [`ServerBuilder::mutation`](crate::ServerBuilder::mutation), or
@@ -634,8 +634,7 @@ impl Server {
     }
 
     /// `true` if Apollo federated tracing (`ftv1`) was enabled via
-    /// [`ServerBuilder::federated_tracing`] or
-    /// [`ServerBuilder::federated_tracing_options`].
+    /// [`ServerBuilder::federated_tracing`].
     #[inline]
     pub fn has_federated_tracing(&self) -> bool {
         self.inner.pipeline.has_federated_tracing()
@@ -708,11 +707,5 @@ impl Server {
     /// `false`.
     pub fn handles_persisted_requests(&self) -> bool {
         self.inner.pipeline.handles_persisted_requests()
-    }
-
-    /// Map `error` to the GraphQL error clients would see (for transports
-    /// reporting their own failures consistently).
-    pub fn map_error(&self, error: Error) -> artemis_core::FieldError {
-        self.inner.shared.policy.map(error)
     }
 }

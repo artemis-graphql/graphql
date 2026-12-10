@@ -15,9 +15,12 @@ use std::sync::Arc;
 
 use artemis_core::{AppliedDirective, FieldDef, FieldResolver, Schema, Value};
 
+use crate::error::{Error, codes};
+use crate::value::FromValue;
+
 /// Where a directive was applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DirectiveLocation {
+pub enum DirectiveTarget {
     /// On the field definition itself.
     FieldDefinition,
     /// On the object type that owns the field.
@@ -36,14 +39,28 @@ pub struct DirectiveSite<'a> {
     /// The directive application (name and arguments as written).
     pub directive: &'a AppliedDirective,
     /// Whether the directive is on the field or on its type.
-    pub location: DirectiveLocation,
+    pub location: DirectiveTarget,
 }
 
 impl<'a> DirectiveSite<'a> {
     /// An argument of the directive application, as written in the SDL
-    /// (directive defaults are not applied).
-    pub fn arg(&self, name: &str) -> Option<&'a Value> {
+    /// (directive defaults are not applied), as a raw [`Value`].
+    pub fn arg_value(&self, name: &str) -> Option<&'a Value> {
         self.directive.arguments.get(name)
+    }
+
+    /// An argument of the directive application converted to `T` (directive
+    /// defaults are not applied). An absent nullable argument converts to
+    /// `None` for `Option<T>`.
+    pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+        match self.directive.arguments.get(name) {
+            Some(v) => T::from_value(v).map_err(|e| {
+                Error::new(format!("argument \"{name}\": {e}")).with_code(codes::BAD_USER_INPUT)
+            }),
+            None => T::absent().ok_or_else(|| {
+                Error::new(format!("missing argument \"{name}\"")).with_code(codes::BAD_USER_INPUT)
+            }),
+        }
     }
 
     /// `Type.field`.

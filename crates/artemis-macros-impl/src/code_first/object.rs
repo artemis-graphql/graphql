@@ -762,7 +762,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
 
                 impl #impl_generics #cf::ObjectType for #self_ty #where_clause {
                     #[allow(unused_variables, deprecated)]
-                    fn register_object(self, __registry: &mut #cf::TypeRegistry) {
+                    fn register_resolvers(self, __registry: &mut #cf::TypeRegistry) {
                         <Self as #cf::GraphQLType>::register(__registry);
                         #reg_step
                     }

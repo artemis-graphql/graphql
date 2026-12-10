@@ -101,13 +101,13 @@ fn server() -> (Server, Logs) {
     let tenant = |data: &RequestData| data.get::<Tenant>().map_or("none", |t| t.0);
     let server = Server::builder()
         .sdl(SDL)
-        .loader_factory_with_context(move |data| {
+        .loader_factory_with_data(move |data| {
             DataLoader::new(PostAuthor(Recorder {
                 tenant: tenant(data),
                 log: Arc::clone(&posts),
             }))
         })
-        .loader_factory_with_context(move |data| {
+        .loader_factory_with_data(move |data| {
             DataLoader::new(Authors(Recorder {
                 tenant: tenant(data),
                 log: Arc::clone(&authors),

@@ -121,7 +121,7 @@ Tester::new(server)
       .assert_data(r#"{"product":{"warehouseLabel":"Warehouse east-1"}}"#);
   ```
 
-  Named `async fn` resolvers adapt directly to `AsyncResolver` /
+  Named `async fn` resolvers adapt directly to `AsyncFieldResolver` /
   `AsyncStreamResolver` / `AsyncEntityResolver` with zero extra boxing or
   dynamic dispatch beyond that borrowing path, and route field resolvers
   through `FieldResolver::resolve_owned` (`OwnedResolveContext`). Compared to
@@ -138,13 +138,13 @@ Tester::new(server)
     median latency (`107.0 µs` vs `89.0 µs`; each non-root call clones the
     parent `Value::Object` map into `OwnedResolveContext`).
 
-  Keep the default detached closure form (or `DetachedAsyncResolver`) for hot
+  Keep the default detached closure form (or `DetachedFieldResolver`) for hot
   non-root fields. In Rust 2024, a stream-returning `async fn` using
   `impl Stream<Item = …> + Send` must add `+ use<>` (or return a concrete
   stream type such as `stream::Iter` or `EventStream`) so the returned stream
   does not capture `&Ctx<'_>`'s lifetimes.
 - For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
-  `.await`, use `resolver_impl` (`AsyncResolver`, `DetachedAsyncResolver`, or
+  `.await`, use `resolver_impl` (`AsyncFieldResolver`, `DetachedFieldResolver`, or
   `artemis_core::FieldResolver`).
 - Output structs deriving `SimpleObject` implement `TypedObject` and
   `IntoValue`: the executor carries the struct directly as `Value::Typed`

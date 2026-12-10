@@ -142,7 +142,7 @@ fn server() -> Server {
         .sdl(include_str!("fixtures/list_streams.graphql"))
         .sdl("extend type Query { unchecked: [Int!]! }")
         .incremental_delivery(true)
-        .map_error::<Refused>()
+        .map_error_impl::<Refused>()
         .app_data(Library {
             shelves: vec![
                 ("A", vec!["Dune", "Emma", "Ulysses"]),

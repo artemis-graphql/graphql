@@ -355,7 +355,7 @@ impl PersistedHttpWorkload {
 
         // Build and warm APQ server.
         let apq_server = server_builder()
-            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .apq(artemis_server::ApqConfig::default())
             .build()
             .expect("valid apq bench server");
         let apq_service = GraphQL::new(apq_server);

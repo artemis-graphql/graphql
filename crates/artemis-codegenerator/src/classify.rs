@@ -3,7 +3,7 @@
 //!
 //! This is the one place the generator decides it, and it mirrors what
 //! `artemis-server` verifies at startup with its default
-//! `ResolverRequirements` (root fields and fields with arguments need a
+//! `Requirements` (root fields and fields with arguments need a
 //! resolver, federation `@external` fields never do), so that generated
 //! code always starts. The decision table is `spec/Classification.tla`,
 //! pinned row by row by `tests::classification_agrees_with_the_model` and,
@@ -43,7 +43,7 @@ pub(crate) enum FieldRole {
     Property {
         /// The field declares arguments and is not `@external`: the server
         /// requires a resolver for it unless it is declared with
-        /// `ServerBuilder::default_resolver`, which `register_schema` does.
+        /// `ServerBuilder::property_field`, which `register_schema` does.
         default_resolver: bool,
     },
 }

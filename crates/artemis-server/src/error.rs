@@ -17,9 +17,9 @@
 //!
 //! 1. [`FieldError`] and [`GraphQLError`] values (already GraphQL errors, so
 //!    they stay public);
-//! 2. the mappers registered with [`crate::ServerBuilder::map_error`] (for
-//!    types implementing [`ToFieldError`]) and
-//!    [`crate::ServerBuilder::error_mapper`] (a closure, for types you do not
+//! 2. the mappers registered with [`crate::ServerBuilder::map_error_impl`]
+//!    (for types implementing [`ToFieldError`]) and
+//!    [`crate::ServerBuilder::map_error`] (a closure, for types you do not
 //!    own);
 //!
 //! and otherwise reports the error to the
@@ -249,7 +249,7 @@ impl StdError for MessageError {}
 
 /// Implemented by your error types to choose their GraphQL representation.
 ///
-/// Register the type with [`crate::ServerBuilder::map_error`]; resolvers can
+/// Register the type with [`crate::ServerBuilder::map_error_impl`]; resolvers can
 /// then return it with `?` and clients see what `to_field_error` produces,
 /// wherever it appears in the error's source chain.
 ///
@@ -280,7 +280,8 @@ pub trait ToFieldError: StdError + Send + Sync + 'static {
     fn to_field_error(&self) -> FieldError;
 }
 
-/// Context passed to the internal-error hook.
+/// Callback invoked with each unmapped internal error (see
+/// [`crate::ServerBuilder::on_internal_error`]).
 pub type InternalErrorHook = dyn Fn(&(dyn StdError + 'static)) + Send + Sync;
 
 pub(crate) type MapperFn = dyn Fn(&(dyn StdError + 'static)) -> Option<FieldError> + Send + Sync;
@@ -298,8 +299,8 @@ pub(crate) struct RegisteredMapper {
 /// error, the policy tries the error and then each error in its
 /// [`source`](std::error::Error::source) chain: [`FieldError`] and
 /// [`GraphQLError`] values stay public, then the mappers registered with
-/// [`crate::ServerBuilder::map_error`] and
-/// [`crate::ServerBuilder::error_mapper`] apply. An error nothing claims
+/// [`crate::ServerBuilder::map_error_impl`] and
+/// [`crate::ServerBuilder::map_error`] apply. An error nothing claims
 /// goes to [`crate::ServerBuilder::on_internal_error`] and reaches the
 /// client as `"Internal server error"` (code `INTERNAL_SERVER_ERROR`),
 /// unless [`crate::ServerBuilder::expose_internal_errors`] is on.

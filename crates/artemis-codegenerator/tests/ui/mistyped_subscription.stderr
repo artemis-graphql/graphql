@@ -7,13 +7,13 @@ error[E0277]: the trait bound `<impl Stream + StreamItem<std::string::String> + 
 help: the following other types implement trait `StreamItem<T>`
   --> $WORKSPACE/crates/artemis-server/src/subscription.rs
    |
-   | impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<T, E> {}
+   | impl<T: IntoResolvedValue, E: Into<Error>> StreamItem<T> for Result<T, E> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, E>`
    |
-   | impl<T: IntoResolveOutput> StreamItem<T> for WithLocal<T> {}
+   | impl<T: IntoResolvedValue> StreamItem<T> for WithLocal<T> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WithLocal<T>`
    |
-   | impl<T: IntoResolveOutput, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
+   | impl<T: IntoResolvedValue, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<WithLocal<T>, E>`
 note: required by a bound in `SubscriptionResolvers::greetings::{anon_assoc#0}`
   --> tests/ui/../snapshots/behaviour.rs

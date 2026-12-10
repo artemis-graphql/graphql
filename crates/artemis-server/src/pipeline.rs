@@ -23,7 +23,7 @@
 /// The persisted-operations setters as `build` sees them:
 /// [`crate::ServerBuilder::persisted_operations`] (`explicit`),
 /// [`crate::ServerBuilder::trusted_operations`] and
-/// [`crate::ServerBuilder::automatic_persisted_queries`].
+/// [`crate::ServerBuilder::apq`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TrustedSetting {
     None,
@@ -44,7 +44,7 @@ pub(crate) enum PersistedDecision {
     /// A permissive trusted store with APQ fallback.
     TrustedAndApq,
     /// `persisted_operations` together with `trusted_operations` or
-    /// `automatic_persisted_queries`: `INVALID_PERSISTED_OPERATIONS`.
+    /// `apq`: `INVALID_PERSISTED_OPERATIONS`.
     RejectExplicitCombined,
     /// An allow-list with APQ: `INVALID_PERSISTED_OPERATIONS`.
     RejectAllowListWithApq,

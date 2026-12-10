@@ -63,7 +63,7 @@ fn build(bumps: &Arc<AtomicUsize>, apq: bool) -> Server {
         .subscription("ticks", |_| Ok(stream::iter(0..2)))
         .incremental_delivery(true);
     if apq {
-        b.automatic_persisted_queries(ApqConfig::default())
+        b.apq(ApqConfig::default())
     } else {
         b.instrumentation(Resolver)
     }

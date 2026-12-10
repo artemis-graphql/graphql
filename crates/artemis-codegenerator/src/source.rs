@@ -1,5 +1,5 @@
 //! SDL sources: files, directories (read like `artemis-server`'s
-//! `ServerBuilder::sdl_file`) and in-memory strings.
+//! `ServerBuilder::sdl_path`) and in-memory strings.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};

@@ -1,5 +1,5 @@
 //! Ergonomic resolver wrapper ([`WithLocal`]) and output conversion
-//! ([`IntoResolveOutput`]) for subtree-scoped [`LocalContext`].
+//! ([`IntoResolvedValue`]) for subtree-scoped [`LocalContext`].
 
 use std::sync::Arc;
 
@@ -13,7 +13,7 @@ use crate::value::IntoValue;
 ///
 /// Return `WithLocal<T>` (or `Option<WithLocal<T>>`, `Vec<WithLocal<T>>`,
 /// `Option<Vec<WithLocal<T>>>`, etc.) from any field resolver, federation
-/// entity resolver, subscription event stream, or `@stream` async-list
+/// entity resolver, subscription event stream, or `@stream` list-stream
 /// resolver. Every descendant field in `value`'s subtree — children,
 /// grandchildren, list elements, `@defer` fragments, `@stream` items — sees
 /// the attached local context through [`crate::Ctx::local`],
@@ -168,7 +168,7 @@ impl<T> WithLocal<T> {
     /// Consume the wrapper and return the inner value, discarding the local
     /// context update.
     #[inline]
-    pub fn into_value(self) -> T {
+    pub fn into_inner(self) -> T {
         self.value
     }
 
@@ -190,29 +190,29 @@ impl<T> WithLocal<T> {
 /// (`Option<WithLocal<T>>`, `Vec<WithLocal<T>>`, `Option<Vec<WithLocal<T>>>`,
 /// `Vec<Option<WithLocal<T>>>`, `Option<Vec<Option<WithLocal<T>>>>`,
 /// `Vec<Vec<WithLocal<T>>>`) also implement it.
-pub trait IntoResolveOutput {
+pub trait IntoResolvedValue {
     /// Convert `self` into a [`ResolvedValue`].
-    fn into_resolve_output(self) -> ResolvedValue;
+    fn into_resolved_value(self) -> ResolvedValue;
 }
 
-impl<T: IntoValue> IntoResolveOutput for T {
+impl<T: IntoValue> IntoResolvedValue for T {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         ResolvedValue::new(self.into_value())
     }
 }
 
-impl IntoResolveOutput for ResolvedValue {
+impl IntoResolvedValue for ResolvedValue {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         self
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for WithLocal<T> {
+impl<T: IntoResolvedValue> IntoResolvedValue for WithLocal<T> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
-        let out = self.value.into_resolve_output();
+    fn into_resolved_value(self) -> ResolvedValue {
+        let out = self.value.into_resolved_value();
         match self.update {
             Some(update) => out.wrap_update(update),
             None => out,
@@ -220,11 +220,11 @@ impl<T: IntoResolveOutput> IntoResolveOutput for WithLocal<T> {
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Option<WithLocal<T>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Option<WithLocal<T>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         match self {
-            Some(w) => w.into_resolve_output(),
+            Some(w) => w.into_resolved_value(),
             None => ResolvedValue::new(Value::Null),
         }
     }
@@ -233,24 +233,24 @@ impl<T: IntoResolveOutput> IntoResolveOutput for Option<WithLocal<T>> {
 fn collect_list_outputs<I, T>(iter: I) -> ResolvedValue
 where
     I: IntoIterator<Item = T>,
-    T: IntoResolveOutput,
+    T: IntoResolvedValue,
 {
     iter.into_iter()
-        .map(IntoResolveOutput::into_resolve_output)
+        .map(IntoResolvedValue::into_resolved_value)
         .collect::<ResolvedListBuilder>()
         .into_resolved()
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Vec<WithLocal<T>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Vec<WithLocal<T>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         collect_list_outputs(self)
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Option<Vec<WithLocal<T>>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Option<Vec<WithLocal<T>>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         match self {
             Some(items) => collect_list_outputs(items),
             None => ResolvedValue::new(Value::Null),
@@ -258,16 +258,16 @@ impl<T: IntoResolveOutput> IntoResolveOutput for Option<Vec<WithLocal<T>>> {
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Vec<Option<WithLocal<T>>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Vec<Option<WithLocal<T>>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         collect_list_outputs(self)
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Option<Vec<Option<WithLocal<T>>>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Option<Vec<Option<WithLocal<T>>>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         match self {
             Some(items) => collect_list_outputs(items),
             None => ResolvedValue::new(Value::Null),
@@ -275,16 +275,16 @@ impl<T: IntoResolveOutput> IntoResolveOutput for Option<Vec<Option<WithLocal<T>>
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Vec<Vec<WithLocal<T>>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Vec<Vec<WithLocal<T>>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         collect_list_outputs(self)
     }
 }
 
-impl<T: IntoResolveOutput> IntoResolveOutput for Option<Vec<Vec<WithLocal<T>>>> {
+impl<T: IntoResolvedValue> IntoResolvedValue for Option<Vec<Vec<WithLocal<T>>>> {
     #[inline]
-    fn into_resolve_output(self) -> ResolvedValue {
+    fn into_resolved_value(self) -> ResolvedValue {
         match self {
             Some(items) => collect_list_outputs(items),
             None => ResolvedValue::new(Value::Null),

@@ -9,8 +9,7 @@ use std::future::Future;
 use artemis_core::FieldError;
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_server::{
-    DiagnosticCode as C, FederationMode, Request, ResolverRequirements, Server, ServerBuilder,
-    Value,
+    DiagnosticCode as C, FederationMode, Request, Requirements, Server, ServerBuilder, Value,
 };
 use common::{build_err, data, message, problems};
 
@@ -52,7 +51,7 @@ fn no_sdl() {
 
 #[test]
 fn unreadable_sdl_file() {
-    let err = build_err(Server::builder().sdl_file("tests/fixtures/does-not-exist.graphql"));
+    let err = build_err(Server::builder().sdl_path("tests/fixtures/does-not-exist.graphql"));
     assert_eq!(
         problems(&err),
         [(
@@ -66,7 +65,7 @@ fn unreadable_sdl_file() {
 fn sdl_files_and_directories_are_merged() {
     // A directory: schema.graphql, types.graphqls, extensions.gql (README.txt skipped).
     let server = Server::builder()
-        .sdl_file("tests/fixtures/library")
+        .sdl_path("tests/fixtures/library")
         .query("book", |ctx| {
             let id: String = ctx.arg("id")?;
             Ok(Value::object([
@@ -89,7 +88,7 @@ fn sdl_files_and_directories_are_merged() {
 
     // The same files listed one by one.
     Server::builder()
-        .sdl_files([
+        .sdl_paths([
             "tests/fixtures/library/schema.graphql",
             "tests/fixtures/library/types.graphqls",
         ])
@@ -164,7 +163,7 @@ fn duplicate_resolvers() {
             .resolver("Book", "title", |_| Ok("a"))
             .resolver("Book", "title", |_| Ok("b"))
             .resolver("Book", "title", |_| Ok("c"))
-            .default_resolver("Book", "cover"),
+            .property_field("Book", "cover"),
     );
     // Reported once per field, however many times it is registered.
     assert_eq!(
@@ -196,18 +195,18 @@ fn root_fields_and_fields_with_arguments_require_resolvers() {
 fn requirements_can_be_relaxed_or_satisfied_by_default_resolvers() {
     Server::builder()
         .sdl(LIBRARY)
-        .requirements(ResolverRequirements::none())
+        .requirements(Requirements::none())
         .build()
         .expect("no requirements");
     Server::builder()
         .sdl(LIBRARY)
-        .default_resolver("Query", "book")
-        .default_resolver("Query", "books")
-        .default_resolver("Mutation", "addBook")
-        .default_resolver("Book", "cover")
+        .property_field("Query", "book")
+        .property_field("Query", "books")
+        .property_field("Mutation", "addBook")
+        .property_field("Book", "cover")
         .build()
         .expect("all declared as property-served");
-    let err = build_err(library().default_resolver("Book", "nope"));
+    let err = build_err(library().property_field("Book", "nope"));
     assert_eq!(
         problems(&err),
         [(C::UnknownField, Some("Book.nope".to_owned()))]
@@ -288,9 +287,9 @@ fn scalars() {
             .contains("Did you mean \"Date\"?")
     );
 
-    let strict = ResolverRequirements {
-        scalar_coercers: true,
-        ..ResolverRequirements::default()
+    let strict = Requirements {
+        scalars: true,
+        ..Requirements::default()
     };
     let err = build_err(library().requirements(strict));
     assert_eq!(
@@ -537,7 +536,7 @@ fn entity_resolvers_need_federation() {
 
     // ... and disabling it builds a plain schema: no `_service`, no `_entities`.
     let plain = subgraph()
-        .federation(FederationMode::Disabled)
+        .federation(FederationMode::Off)
         .build()
         .expect("plain schema");
     assert!(!plain.is_federated());
@@ -570,8 +569,8 @@ fn duplicate_loaders_app_data_and_error_mappers() {
             .loader_factory_named("a", || DataLoader::new(UserLoader))
             .app_data(1_u8)
             .app_data(2_u8)
-            .error_mapper(|_: &MyError| FieldError::new("x"))
-            .error_mapper(|_: &MyError| FieldError::new("y")),
+            .map_error(|_: &MyError| FieldError::new("x"))
+            .map_error(|_: &MyError| FieldError::new("y")),
     );
     assert_eq!(
         problems(&err),
@@ -615,7 +614,11 @@ fn every_problem_is_reported_in_one_build() {
         assert!(codes.contains(&code), "missing {code} in:\n{err}");
     }
     // `Query.a` and `Query.b` both lack resolvers.
-    assert_eq!(err.with_code(C::MissingResolver).count(), 2, "{err}");
+    assert_eq!(
+        err.diagnostics_with_code(C::MissingResolver).count(),
+        2,
+        "{err}"
+    );
     let text = err.to_string();
     assert!(
         text.starts_with(&format!(

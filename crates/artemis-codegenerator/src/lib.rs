@@ -27,7 +27,7 @@
 //! makes the builder calls (`sdl_named`, `resolver`, `resolver_impl`,
 //! `subscription`, `subscription_impl`, `subscription_event`,
 //! `subscription_event_impl`, `list_stream_impl`, `entity`,
-//! `entity_impl`, `scalar`, `default_resolver`) a hand-written server
+//! `entity_impl`, `scalar`, `property_field`) a hand-written server
 //! would.
 //!
 //! # Use
@@ -159,7 +159,7 @@
 //! ## Which fields are methods
 //!
 //! The fields that need code are the ones `artemis-server`'s
-//! `ResolverRequirements` requires by default: root fields and fields with
+//! `Requirements` requires by default: root fields and fields with
 //! arguments, never federation `@external` fields. Every other field is a
 //! struct field. [`Config::resolve`] and [`Config::resolve_async`] make a
 //! field a method (a computed field, or one loaded through a dataloader);

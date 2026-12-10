@@ -173,7 +173,7 @@ pub(crate) struct EventStep {
 /// Each object type gets a struct of the fields served from the parent
 /// value by the default property resolver, and a `{Type}Resolvers` trait
 /// with a method for each field that needs code. The fields that need
-/// code are the ones `artemis-server`'s `ResolverRequirements` requires by
+/// code are the ones `artemis-server`'s `Requirements` requires by
 /// default — root fields and fields with arguments (federation
 /// `@external` fields never) — plus the fields named with
 /// [`resolve`](Config::resolve) or [`resolve_async`](Config::resolve_async).
@@ -443,7 +443,7 @@ impl Config {
     }
 
     /// Serve field `coordinate`, which has arguments, from the struct with
-    /// the default property resolver (`ServerBuilder::default_resolver`)
+    /// the default property resolver (`ServerBuilder::property_field`)
     /// instead of a resolver method.
     ///
     /// ```
@@ -454,7 +454,7 @@ impl Config {
     ///     .config(Config::new().property("User.avatar"))
     ///     .render()?;
     /// assert!(code.contains("pub avatar: Option<String>,"));
-    /// assert!(code.contains(r#".default_resolver("User", "avatar")"#));
+    /// assert!(code.contains(r#".property_field("User", "avatar")"#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn property(mut self, coordinate: impl Into<String>) -> Self {

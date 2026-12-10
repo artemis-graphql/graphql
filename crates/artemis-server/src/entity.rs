@@ -15,7 +15,7 @@ use futures_util::FutureExt;
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, ErrorPolicy, codes};
 use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
-use crate::local::IntoResolveOutput;
+use crate::local::IntoResolvedValue;
 use crate::value::FromValue;
 
 /// One representation at a time, synchronously.
@@ -27,7 +27,7 @@ pub(crate) struct EntityFn<F> {
 impl<F, T> EntityResolver for EntityFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync,
-    T: IntoResolveOutput,
+    T: IntoResolvedValue,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -44,7 +44,7 @@ where
                 .with_extension("code", Value::from(artemis_core::codes::REQUEST_TIMEOUT)))));
             }
             out.push(match (self.f)(ctx, r) {
-                Ok(v) => Ok(v.into_resolve_output()),
+                Ok(v) => Ok(v.into_resolved_value()),
                 Err(e) => Err(self.shared.policy.map(e)),
             });
         }
@@ -63,7 +63,7 @@ impl<F, Fut, T> EntityResolver for EntityAsyncFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Fut + Send + Sync,
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    T: IntoResolveOutput + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -79,7 +79,7 @@ where
             let fut = (self.f)(ctx, representations.pop().expect("len == 1"));
             return Box::pin(fut.map(move |res| {
                 let item = match res {
-                    Ok(v) => Ok(v.into_resolve_output()),
+                    Ok(v) => Ok(v.into_resolved_value()),
                     Err(e) => Err(policy.map(e)),
                 };
                 Ok(vec![item])
@@ -109,7 +109,7 @@ impl<F, Fut, T> EntityResolver for EntityTryAsyncFn<F>
 where
     F: Fn(EntityCtx<'_>, Representation) -> Result<Fut, Error> + Send + Sync,
     Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    T: IntoResolveOutput + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -125,7 +125,7 @@ where
             return match (self.f)(ctx, representations.pop().expect("len == 1")) {
                 Ok(fut) => Box::pin(fut.map(move |res| {
                     let item = match res {
-                        Ok(v) => Ok(v.into_resolve_output()),
+                        Ok(v) => Ok(v.into_resolved_value()),
                         Err(e) => Err(policy.map(e)),
                     };
                     Ok(vec![item])
@@ -165,7 +165,7 @@ impl<Fut: Future> Unpin for JoinAll<'_, Fut> {}
 impl<Fut, T, E> Future for JoinAll<'_, Fut>
 where
     Fut: Future<Output = Result<T, E>>,
-    T: IntoResolveOutput,
+    T: IntoResolvedValue,
     E: Into<Error>,
 {
     type Output = EntityBatchResult;
@@ -177,7 +177,7 @@ where
         for slot in &mut this.slots {
             if let Slot::Pending(fut) = slot {
                 match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(v)) => *slot = Slot::Ready(Ok(v.into_resolve_output())),
+                    Poll::Ready(Ok(v)) => *slot = Slot::Ready(Ok(v.into_resolved_value())),
                     Poll::Ready(Err(e)) => *slot = Slot::Ready(Err(policy.map(e.into()))),
                     Poll::Pending => pending = true,
                 }
@@ -208,7 +208,7 @@ where
 /// without boxing or hoisting context lookups.
 pub trait AsyncEntityResolver: Send + Sync + 'static {
     /// The resolved entity value type.
-    type Output: IntoResolveOutput + Send + 'static;
+    type Output: IntoResolvedValue + Send + 'static;
 
     /// Resolve one federation entity representation asynchronously.
     fn resolve(
@@ -237,7 +237,7 @@ impl<F, T> AsyncEntityResolver for AsyncEntityFnAdapter<F, T>
 where
     F: for<'a> AsyncEntityCtxFn<'a>,
     for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
-    T: IntoResolveOutput + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
 {
     type Output = T;
 
@@ -266,7 +266,7 @@ impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
             return Box::pin(async move {
                 let ctx = EntityCtx::new(ctx, &self.shared);
                 let item = match self.resolver.resolve(&ctx, rep).await {
-                    Ok(v) => Ok(v.into_resolve_output()),
+                    Ok(v) => Ok(v.into_resolved_value()),
                     Err(e) => Err(policy.map(e)),
                 };
                 Ok(vec![item])
@@ -293,7 +293,7 @@ impl<F, Fut, T> EntityResolver for EntityBatchFn<F>
 where
     F: Fn(EntityCtx<'_>, Vec<Representation>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
-    T: IntoResolveOutput,
+    T: IntoResolvedValue,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -307,7 +307,7 @@ where
             Ok(items
                 .into_iter()
                 .map(|r| match r {
-                    Ok(v) => Ok(v.into_resolve_output()),
+                    Ok(v) => Ok(v.into_resolved_value()),
                     Err(e) => Err(policy.map(e)),
                 })
                 .collect())
@@ -328,7 +328,7 @@ where
     F: for<'a> AsyncEntityBatchCtxFn<'a>,
     for<'a> <F as AsyncEntityBatchCtxFn<'a>>::Fut:
         Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
-    T: IntoResolveOutput + 'static,
+    T: IntoResolvedValue + 'static,
 {
     fn resolve_entities<'a>(
         &'a self,
@@ -344,7 +344,7 @@ where
             Ok(items
                 .into_iter()
                 .map(|r| match r {
-                    Ok(v) => Ok(v.into_resolve_output()),
+                    Ok(v) => Ok(v.into_resolved_value()),
                     Err(e) => Err(policy.map(e)),
                 })
                 .collect())
@@ -406,7 +406,7 @@ pub(crate) struct LoaderEntity<L, K> {
 impl<L, K> EntityResolver for LoaderEntity<L, K>
 where
     L: BatchLoader + 'static,
-    L::Value: IntoResolveOutput,
+    L::Value: IntoResolvedValue,
     L::Error: Into<Error>,
     K: EntityKey<L::Key>,
 {
@@ -455,7 +455,7 @@ where
                     .map(|opt| {
                         Ok(opt.map_or_else(
                             || ResolvedValue::new(Value::Null),
-                            IntoResolveOutput::into_resolve_output,
+                            IntoResolvedValue::into_resolved_value,
                         ))
                     })
                     .collect()),
@@ -467,7 +467,7 @@ where
                             if has {
                                 Ok(values.next().flatten().map_or_else(
                                     || ResolvedValue::new(Value::Null),
-                                    IntoResolveOutput::into_resolve_output,
+                                    IntoResolvedValue::into_resolved_value,
                                 ))
                             } else {
                                 Err(FieldError::new(format!(

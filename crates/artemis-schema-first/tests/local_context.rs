@@ -373,7 +373,7 @@ impl CheckedLibrary {
 fn sdl_checked_with_local_compiles_and_runs() {
     let server = Server::builder()
         .sdl(include_str!("fixtures/library.graphql"))
-        .requirements(artemis_server::ResolverRequirements::none())
+        .requirements(artemis_server::Requirements::none())
         .register(CheckedLibrary)
         .build()
         .expect("server");
@@ -462,7 +462,7 @@ fn batch_entities_with_local_context_sync_and_async() {
 
     let server = Server::builder()
         .sdl(sdl)
-        .requirements(artemis_server::ResolverRequirements::none())
+        .requirements(artemis_server::Requirements::none())
         .register(BatchEntities)
         .build()
         .expect("server");

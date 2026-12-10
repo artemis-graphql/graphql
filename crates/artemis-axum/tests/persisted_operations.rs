@@ -96,7 +96,7 @@ fn url_encode(s: &str) -> String {
 #[allow(clippy::too_many_lines)]
 async fn apq_post_and_get_exchange_status_codes_and_cache_control() {
     let server = test_server_builder()
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     let service = GraphQL::new(server);
@@ -232,7 +232,7 @@ async fn persisted_mutation_over_get_is_rejected_with_405() {
 
     // A) APQ: register mutation over POST, then attempt hash-only GET -> 405 Method Not Allowed.
     let apq_server = test_server_builder()
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     let apq_service = GraphQL::new(apq_server);
@@ -432,7 +432,7 @@ async fn sse_subscription_works_with_trusted_allow_list_and_apq() {
 
     // APQ over SSE: miss -> register -> hash-only hit.
     let apq_server = test_server_builder()
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     let apq_service = GraphQL::new(apq_server);
@@ -614,7 +614,7 @@ mod ws_persisted {
     #[tokio::test]
     async fn ws_apq_subscription_miss_register_and_hit() {
         let server = test_server_builder()
-            .automatic_persisted_queries(ApqConfig::default())
+            .apq(ApqConfig::default())
             .build()
             .unwrap();
         let (tx, mut rx, task) = spawn_ws(GraphQLWs::new(server));

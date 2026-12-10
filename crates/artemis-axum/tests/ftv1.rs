@@ -1,12 +1,12 @@
 //! End-to-end HTTP tests for Apollo federated tracing (`ftv1`) through
 //! `artemis-axum`: automatic header translation in [`GraphQL`] and
-//! [`GraphQLRequest::execute`] when `.federated_tracing(true)` is enabled,
+//! [`GraphQLRequest::execute`] when `.federated_tracing(...)` is enabled,
 //! [`GraphQLRequest::federated_trace`] for [`GraphQLRequest::into_parts`], and
 //! the [`federated_tracing_request`] helper for custom handlers.
 
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse, federated_tracing_request};
 use artemis_core::{Value, json};
-use artemis_server::Server;
+use artemis_server::{FederatedTracingOptions, Server};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -105,7 +105,7 @@ fn federated_server() -> Server {
                 ("name", Value::String(format!("Widget {upc}"))),
             ]))
         })
-        .federated_tracing(true)
+        .federated_tracing(FederatedTracingOptions::new())
         .build()
         .expect("valid federated server")
 }
