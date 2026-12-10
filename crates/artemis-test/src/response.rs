@@ -204,12 +204,12 @@ impl TestResponse {
         self
     }
 
-    /// Assert that this is a request error: no `data` (parse, validation,
-    /// operation selection or variable coercion failed).
+    /// Assert that this is a request error: errors and no `data` (parse,
+    /// validation, operation selection or variable coercion failed).
     ///
     /// # Panics
     ///
-    /// If the response has `data`.
+    /// If the response has `data` or has no errors.
     #[track_caller]
     pub fn assert_request_error(&self) -> &Self {
         if self.response.data.is_some() || self.response.errors.is_empty() {

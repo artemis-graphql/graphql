@@ -81,7 +81,10 @@ impl fmt::Debug for FieldSpans {
 impl FieldSpans {
     #[inline]
     const fn is_enabled(&self) -> bool {
-        !matches!(self, Self::Disabled)
+        !matches!(
+            self,
+            Self::Disabled | Self::MaxDepth(0) | Self::NonTrivialMaxDepth(0)
+        )
     }
 
     #[inline]
@@ -660,7 +663,7 @@ where
                 }
                 guard.complete();
             }
-            Err(errs) => finish_with_errors(guard, "graphql.parse", errs),
+            Err(errs) => finish_with_errors(guard, semconv::ERROR_TYPE_PARSE, errs),
         }
         res
     }
@@ -676,7 +679,7 @@ where
         let _ = self.operation_name(state, ctx.document, ctx.operation_name, None);
         let guard = self.start_detached(state, semconv::SPAN_VALIDATE);
         let res = next.run(ctx);
-        finish_with_errors(guard, "graphql.validate", &res.errors);
+        finish_with_errors(guard, semconv::ERROR_TYPE_VALIDATE, &res.errors);
         res
     }
 
@@ -726,7 +729,7 @@ where
             let res = next.run(ctx).with_context(sub_cx).await;
             match &res {
                 Ok(_) => guard.complete(),
-                Err(resp) => finish_with_errors(guard, "graphql.subscribe", &resp.errors),
+                Err(resp) => finish_with_errors(guard, semconv::ERROR_TYPE_SUBSCRIBE, &resp.errors),
             }
             res
         })
@@ -780,7 +783,7 @@ where
 
         ExecuteControl::future(async move {
             let resp = next.run(ctx).with_context(exec_cx).await;
-            finish_with_errors(guard, "graphql.execution", &resp.errors);
+            finish_with_errors(guard, semconv::ERROR_TYPE_EXECUTE, &resp.errors);
             resp
         })
     }
@@ -808,7 +811,7 @@ where
         // `Open` here (spec/RequestTrace.tla, RequestEndedOnce).
         let guard = SpanGuard::open(state.request_cx.clone());
         let errors = response.map_or(&[][..], |resp| &resp.errors[..]);
-        finish_with_errors(guard, "graphql.error", errors);
+        finish_with_errors(guard, semconv::ERROR_TYPE_REQUEST, errors);
     }
 
     fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
@@ -1020,7 +1023,10 @@ fn field_error_event_attrs(err: &FieldError, path: &Arc<str>) -> Vec<KeyValue> {
 }
 
 fn record_field_error(span: &mut impl SpanSlot, err: &FieldError, path: &Arc<str>) {
-    span.set_attribute(KeyValue::new(semconv::ERROR_TYPE, "graphql.field"));
+    span.set_attribute(KeyValue::new(
+        semconv::ERROR_TYPE,
+        semconv::ERROR_TYPE_FIELD,
+    ));
     span.set_status(Status::error(Cow::Owned(err.message.clone())));
     span.add_event(
         semconv::EVENT_GRAPHQL_ERROR,

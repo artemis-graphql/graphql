@@ -63,7 +63,7 @@ impl BatchLoader for FastBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -168,7 +168,7 @@ fn request(query: &str, root_value: &Value) -> ExecutionRequest {
 }
 
 fn dl_request(query: &str, root_value: &Value) -> ExecutionRequest {
-    let reg = Arc::new(LoaderRegistry::new().with(DataLoader::new(FastBatchLoader)));
+    let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
     let mut req = ExecutionRequest::new(query)
         .with_data_arc(Arc::clone(&reg))
         .with_dispatcher(Arc::new(RegistryDispatcher(reg)));
