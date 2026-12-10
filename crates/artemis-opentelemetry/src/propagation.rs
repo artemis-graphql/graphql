@@ -28,7 +28,7 @@ fn trace_context_fields() -> &'static [String; 2] {
 /// Instrumentations never read HTTP headers directly. Instead, the transport's
 /// context hook (for example `artemis_axum::GraphQL::context`) extracts the
 /// incoming trace context from the HTTP request headers via
-/// [`extract_http_context`] (or [`extract_context`] for non-HTTP transports)
+/// [`Self::from_headers`] (or [`Self::extract`] for non-HTTP transports)
 /// and inserts the resulting `ParentTraceContext` into request data.
 #[derive(Debug, Clone)]
 pub struct ParentTraceContext(Context);
@@ -38,6 +38,60 @@ impl ParentTraceContext {
     #[inline]
     pub const fn new(context: Context) -> Self {
         Self(context)
+    }
+
+    /// Extract a [`ParentTraceContext`] from any [`Extractor`] using the
+    /// registered global [`TextMapPropagator`], falling back to
+    /// [`W3cTraceContextPropagator`] when no global propagator yields a valid
+    /// span context.
+    ///
+    /// Returns `None` if no valid remote span context is present, so callers
+    /// can avoid inserting anything into request data (and preserve any
+    /// ambient [`Context::current()`]).
+    pub fn extract(extractor: &dyn Extractor) -> Option<Self> {
+        let global_cx = global::get_text_map_propagator(|p| p.extract(extractor));
+        if global_cx.span().span_context().is_valid() {
+            return Some(Self(global_cx));
+        }
+        let w3c_cx = W3cTraceContextPropagator::new().extract(extractor);
+        if w3c_cx.span().span_context().is_valid() {
+            return Some(Self(w3c_cx));
+        }
+        None
+    }
+
+    /// Extract a [`ParentTraceContext`] from any [`Extractor`] using an
+    /// explicit [`TextMapPropagator`].
+    ///
+    /// Returns `None` if `propagator` does not extract a valid span context.
+    pub fn extract_with(
+        extractor: &dyn Extractor,
+        propagator: &dyn TextMapPropagator,
+    ) -> Option<Self> {
+        let cx = propagator.extract(extractor);
+        cx.span().span_context().is_valid().then_some(Self(cx))
+    }
+
+    /// Extract a [`ParentTraceContext`] from HTTP request headers (for example
+    /// in `artemis_axum::GraphQL::context` or `GraphQLWs::on_operation`) using the
+    /// global [`TextMapPropagator`], falling back to
+    /// [`W3cTraceContextPropagator`].
+    ///
+    /// Returns `None` when no valid trace context header (such as W3C
+    /// `traceparent`) is present.
+    #[cfg(feature = "http")]
+    pub fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
+        Self::extract(&HeaderMapExtractor(headers))
+    }
+
+    /// Extract a [`ParentTraceContext`] from HTTP request headers using an
+    /// explicit [`TextMapPropagator`].
+    #[cfg(feature = "http")]
+    pub fn from_headers_with(
+        headers: &http::HeaderMap,
+        propagator: &dyn TextMapPropagator,
+    ) -> Option<Self> {
+        Self::extract_with(&HeaderMapExtractor(headers), propagator)
     }
 
     /// Borrow the wrapped OpenTelemetry [`Context`].
@@ -239,61 +293,6 @@ impl TextMapPropagator for W3cTraceContextPropagator {
     fn fields(&self) -> FieldIter<'_> {
         FieldIter::new(trace_context_fields())
     }
-}
-
-/// Extract a [`ParentTraceContext`] from any [`Extractor`] using the registered
-/// global [`TextMapPropagator`], falling back to [`W3cTraceContextPropagator`]
-/// when no global propagator yields a valid span context.
-///
-/// Returns `None` if no valid remote span context is present, so callers can
-/// avoid inserting anything into request data (and preserve any ambient
-/// [`Context::current()`]).
-pub fn extract_context(extractor: &dyn Extractor) -> Option<ParentTraceContext> {
-    let global_cx = global::get_text_map_propagator(|p| p.extract(extractor));
-    if global_cx.span().span_context().is_valid() {
-        return Some(ParentTraceContext(global_cx));
-    }
-    let w3c_cx = W3cTraceContextPropagator::new().extract(extractor);
-    if w3c_cx.span().span_context().is_valid() {
-        return Some(ParentTraceContext(w3c_cx));
-    }
-    None
-}
-
-/// Extract a [`ParentTraceContext`] from any [`Extractor`] using an explicit
-/// [`TextMapPropagator`].
-///
-/// Returns `None` if `propagator` does not extract a valid span context.
-pub fn extract_context_with(
-    extractor: &dyn Extractor,
-    propagator: &dyn TextMapPropagator,
-) -> Option<ParentTraceContext> {
-    let cx = propagator.extract(extractor);
-    cx.span()
-        .span_context()
-        .is_valid()
-        .then_some(ParentTraceContext(cx))
-}
-
-/// Extract a [`ParentTraceContext`] from HTTP request headers (for example in
-/// `artemis_axum::GraphQL::context` or `GraphQLWs::on_operation`) using the global
-/// [`TextMapPropagator`], falling back to [`W3cTraceContextPropagator`].
-///
-/// Returns `None` when no valid trace context header (such as W3C
-/// `traceparent`) is present.
-#[cfg(feature = "http")]
-pub fn extract_http_context(headers: &http::HeaderMap) -> Option<ParentTraceContext> {
-    extract_context(&HeaderMapExtractor(headers))
-}
-
-/// Extract a [`ParentTraceContext`] from HTTP request headers using an explicit
-/// [`TextMapPropagator`].
-#[cfg(feature = "http")]
-pub fn extract_http_context_with(
-    headers: &http::HeaderMap,
-    propagator: &dyn TextMapPropagator,
-) -> Option<ParentTraceContext> {
-    extract_context_with(&HeaderMapExtractor(headers), propagator)
 }
 
 /// Request-scoped wrapper stored in [`RequestData`] by

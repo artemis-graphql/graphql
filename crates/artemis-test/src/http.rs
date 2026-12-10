@@ -113,18 +113,26 @@ where
     }
 
     /// Send a request built by hand and read the whole response body.
-    pub async fn send(&self, request: http::Request<Body>) -> HttpResponse {
-        let response = self.call(request).await;
-        let (parts, body) = response.into_parts();
-        let body = body
-            .collect()
-            .await
-            .expect("reading the response body")
-            .to_bytes();
-        HttpResponse {
-            status: parts.status,
-            headers: parts.headers,
-            body,
+    ///
+    /// # Panics
+    ///
+    /// If reading the response body fails.
+    #[track_caller]
+    pub fn send(&self, request: http::Request<Body>) -> impl Future<Output = HttpResponse> + '_ {
+        let location = std::panic::Location::caller();
+        async move {
+            let response = self.call(request).await;
+            let (parts, body) = response.into_parts();
+            let body = body
+                .collect()
+                .await
+                .unwrap_or_else(|e| panic!("reading the response body (at {location}): {e}"))
+                .to_bytes();
+            HttpResponse {
+                status: parts.status,
+                headers: parts.headers,
+                body,
+            }
         }
     }
 
@@ -232,6 +240,7 @@ where
     }
 
     /// The `http::Request` this sends.
+    #[track_caller]
     pub fn build(&self) -> http::Request<Body> {
         let mut params: Vec<(&str, Value)> = vec![("query", Value::from(self.query.as_str()))];
         if let Some(name) = &self.operation_name {
@@ -865,12 +874,12 @@ impl SseStream {
     }
 
     /// The next item, or `None` once the body ends.
-    async fn next_item(&mut self) -> Option<SseItem> {
+    async fn next_item(&mut self, location: &std::panic::Location<'_>) -> Option<SseItem> {
         match self.state {
             SseStreamState::Ended | SseStreamState::EndedInvalid(_) => return None,
             SseStreamState::FramingError => {
                 panic!(
-                    "event stream already failed framing ({} event stream)",
+                    "event stream already failed framing ({} event stream, at {location})",
                     self.status
                 );
             }
@@ -888,19 +897,21 @@ impl SseStream {
                 Ok(None) => {}
                 Err(e) => {
                     self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                    panic!("{e} ({} event stream)", self.status);
+                    panic!("{e} ({} event stream, at {location})", self.status);
                 }
             }
             let Some(frame) = self.body.frame().await else {
                 if let Err(e) = self.decoder.finish() {
                     self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                    panic!("{e} ({} event stream)", self.status);
+                    panic!("{e} ({} event stream, at {location})", self.status);
                 }
                 self.state =
                     sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
                 return None;
             };
-            if let Ok(data) = frame.expect("reading the event stream").into_data() {
+            let frame =
+                frame.unwrap_or_else(|e| panic!("reading the event stream (at {location}): {e}"));
+            if let Ok(data) = frame.into_data() {
                 self.decoder.push(&data);
             }
         }
@@ -912,9 +923,15 @@ impl SseStream {
     /// # Panics
     ///
     /// If the body ends inside an event, or an event is not UTF-8.
-    pub async fn next_event(&mut self) -> Option<SseEvent> {
+    #[track_caller]
+    pub fn next_event(&mut self) -> impl Future<Output = Option<SseEvent>> + '_ {
+        let location = std::panic::Location::caller();
+        async move { self.next_event_at(location).await }
+    }
+
+    async fn next_event_at(&mut self, location: &std::panic::Location<'_>) -> Option<SseEvent> {
         loop {
-            match self.next_item().await? {
+            match self.next_item(location).await? {
                 SseItem::Event(e) => return Some(e),
                 SseItem::Comment => {}
             }
@@ -929,91 +946,108 @@ impl SseStream {
     /// If the body ends without `complete` (the stream was cut, or the
     /// response is not an event stream), on anything after `complete`, on
     /// another event, or on data that is not a GraphQL response.
-    pub async fn next_response(&mut self) -> Option<TestResponse> {
-        match self.state {
-            SseStreamState::Ended => return None,
-            SseStreamState::ProtocolError(e) | SseStreamState::EndedInvalid(e) => {
-                panic!("{e}: {} event stream", self.status);
+    #[track_caller]
+    pub fn next_response(&mut self) -> impl Future<Output = Option<TestResponse>> + '_ {
+        let location = std::panic::Location::caller();
+        async move {
+            match self.state {
+                SseStreamState::Ended => return None,
+                SseStreamState::ProtocolError(e) | SseStreamState::EndedInvalid(e) => {
+                    panic!("{e}: {} event stream (at {location})", self.status);
+                }
+                SseStreamState::FramingError => {
+                    panic!(
+                        "event stream already failed framing ({} event stream, at {location})",
+                        self.status
+                    );
+                }
+                SseStreamState::Open | SseStreamState::Completed => {}
             }
-            SseStreamState::FramingError => {
-                panic!(
-                    "event stream already failed framing ({} event stream)",
-                    self.status
-                );
-            }
-            SseStreamState::Open | SseStreamState::Completed => {}
-        }
-        loop {
-            match self.decoder.next_block() {
-                Ok(Some(block)) => {
-                    let item = parse_block_ref(block);
-                    let input = SseInput::of_ref(&item);
-                    self.state = sse_stream_transition(self.state, SseStreamEvent::Input(input));
-                    match self.state {
-                        SseStreamState::Open => {
-                            if let (SseInput::Next, SseItemRef::Event { event, data }) =
-                                (input, item)
-                            {
-                                match response_from_json(&data) {
-                                    Ok(r) => return Some(TestResponse::new(r)),
-                                    Err(e) => {
-                                        let ev = SseEvent {
-                                            event: event.map(str::to_owned),
-                                            data: data.into_owned(),
-                                        };
-                                        panic!(
-                                            "event data is not a GraphQL response ({e}): {ev:?}"
-                                        );
+            loop {
+                match self.decoder.next_block() {
+                    Ok(Some(block)) => {
+                        let item = parse_block_ref(block);
+                        let input = SseInput::of_ref(&item);
+                        self.state =
+                            sse_stream_transition(self.state, SseStreamEvent::Input(input));
+                        match self.state {
+                            SseStreamState::Open => {
+                                if let (SseInput::Next, SseItemRef::Event { event, data }) =
+                                    (input, item)
+                                {
+                                    match response_from_json(&data) {
+                                        Ok(r) => return Some(TestResponse::new(r)),
+                                        Err(e) => {
+                                            let ev = SseEvent {
+                                                event: event.map(str::to_owned),
+                                                data: data.into_owned(),
+                                            };
+                                            panic!(
+                                                "event data is not a GraphQL response ({e}) (at {location}): {ev:?}"
+                                            );
+                                        }
                                     }
                                 }
                             }
+                            // Drain to EOF after `complete` so trailing events,
+                            // comments, or truncated frames are reported instead
+                            // of silently accepted (spec/SseReader.tla).
+                            SseStreamState::Completed => {}
+                            SseStreamState::ProtocolError(e) | SseStreamState::EndedInvalid(e) => {
+                                let owned = Some(item.into_owned());
+                                panic!(
+                                    "{e}: {} event stream (at {location}), got {owned:?}",
+                                    self.status
+                                );
+                            }
+                            SseStreamState::Ended => return None,
+                            SseStreamState::FramingError => {
+                                panic!(
+                                    "event stream already failed framing ({} event stream, at {location})",
+                                    self.status
+                                );
+                            }
                         }
-                        // Drain to EOF after `complete` so trailing events,
-                        // comments, or truncated frames are reported instead
-                        // of silently accepted (spec/SseReader.tla).
-                        SseStreamState::Completed => {}
-                        SseStreamState::ProtocolError(e) | SseStreamState::EndedInvalid(e) => {
-                            let owned = Some(item.into_owned());
-                            panic!("{e}: {} event stream, got {owned:?}", self.status);
-                        }
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        self.state =
+                            sse_stream_transition(self.state, SseStreamEvent::FramingError);
+                        panic!("{e} ({} event stream, at {location})", self.status);
+                    }
+                }
+                let Some(frame) = self.body.frame().await else {
+                    if let Err(e) = self.decoder.finish() {
+                        self.state =
+                            sse_stream_transition(self.state, SseStreamEvent::FramingError);
+                        panic!("{e} ({} event stream, at {location})", self.status);
+                    }
+                    self.state =
+                        sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
+                    match self.state {
                         SseStreamState::Ended => return None,
-                        SseStreamState::FramingError => {
+                        SseStreamState::EndedInvalid(e) | SseStreamState::ProtocolError(e) => {
+                            let none: Option<SseItem> = None;
                             panic!(
-                                "event stream already failed framing ({} event stream)",
+                                "{e}: {} event stream (at {location}), got {none:?}",
                                 self.status
                             );
                         }
+                        SseStreamState::Open
+                        | SseStreamState::Completed
+                        | SseStreamState::FramingError => {
+                            unreachable!(
+                                "End always leaves Open/Completed in Ended or EndedInvalid"
+                            )
+                        }
                     }
-                    continue;
+                };
+                let frame = frame
+                    .unwrap_or_else(|e| panic!("reading the event stream (at {location}): {e}"));
+                if let Ok(data) = frame.into_data() {
+                    self.decoder.push(&data);
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                    panic!("{e} ({} event stream)", self.status);
-                }
-            }
-            let Some(frame) = self.body.frame().await else {
-                if let Err(e) = self.decoder.finish() {
-                    self.state = sse_stream_transition(self.state, SseStreamEvent::FramingError);
-                    panic!("{e} ({} event stream)", self.status);
-                }
-                self.state =
-                    sse_stream_transition(self.state, SseStreamEvent::Input(SseInput::End));
-                match self.state {
-                    SseStreamState::Ended => return None,
-                    SseStreamState::EndedInvalid(e) | SseStreamState::ProtocolError(e) => {
-                        let none: Option<SseItem> = None;
-                        panic!("{e}: {} event stream, got {none:?}", self.status);
-                    }
-                    SseStreamState::Open
-                    | SseStreamState::Completed
-                    | SseStreamState::FramingError => {
-                        unreachable!("End always leaves Open/Completed in Ended or EndedInvalid")
-                    }
-                }
-            };
-            if let Ok(data) = frame.expect("reading the event stream").into_data() {
-                self.decoder.push(&data);
             }
         }
     }
@@ -1023,12 +1057,16 @@ impl SseStream {
     /// # Panics
     ///
     /// As [`next_event`](Self::next_event).
-    pub async fn rest(mut self) -> Vec<SseEvent> {
-        let mut out = Vec::new();
-        while let Some(e) = self.next_event().await {
-            out.push(e);
+    #[track_caller]
+    pub fn rest(mut self) -> impl Future<Output = Vec<SseEvent>> {
+        let location = std::panic::Location::caller();
+        async move {
+            let mut out = Vec::new();
+            while let Some(e) = self.next_event_at(location).await {
+                out.push(e);
+            }
+            out
         }
-        out
     }
 }
 

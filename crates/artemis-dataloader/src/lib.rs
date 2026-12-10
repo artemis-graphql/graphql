@@ -8,12 +8,13 @@
 //!
 //! - [`BatchLoader`]: trait implemented by data sources to fetch a batch of keys at once,
 //!   returning a `HashMap<Self::Key, Self::Value>`.
-//! - [`DataLoader`]: per-request handle with [`DataLoader::load`], [`DataLoader::load_many`],
-//!   [`DataLoader::prime`], [`DataLoader::clear`], and [`DataLoader::dispatch`].
+//! - [`DataLoader`]: per-request loader handle with [`DataLoader::load`],
+//!   [`DataLoader::load_many`], [`DataLoader::prime`], [`DataLoader::clear`], and
+//!   [`DataLoader::dispatch`].
 //! - [`LoaderConfig`]: configures caching, in-batch deduplication, error caching, and
 //!   maximum batch size splitting.
-//! - [`LoaderRegistry`]: request-scoped registry holding heterogeneous loaders and driving
-//!   concurrent [`LoaderRegistry::dispatch_all`] waves.
+//! - [`LoaderRegistry`]: standalone request-scoped registry holding heterogeneous
+//!   [`DataLoader`]s and driving concurrent [`LoaderRegistry::dispatch_all`] waves.
 //!
 //! # Explicit dispatch
 //!
@@ -37,7 +38,7 @@
 //!     type Value = u64;
 //!     type Error = std::convert::Infallible;
 //!
-//!     fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, Self::Error>> + Send {
+//!     fn load_batch(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, Self::Error>> + Send {
 //!         std::future::ready(Ok(keys.iter().map(|&k| (k, k * k)).collect()))
 //!     }
 //! }
@@ -46,7 +47,7 @@
 //! let loader = DataLoader::new(Squares);
 //! // Loading only queues the keys (deduplicated)...
 //! let (a, b, again) = (loader.load(3), loader.load(4), loader.load(3));
-//! assert_eq!(loader.pending_count(), 2);
+//! assert_eq!(loader.pending_len(), 2);
 //! // ...one dispatch sends them in one batch...
 //! assert_eq!(rt.block_on(loader.dispatch()), 2);
 //! // ...and every future is then ready.
@@ -62,6 +63,6 @@ mod loader;
 mod registry;
 mod slot;
 
-pub use loader::{BatchLoader, DataLoader, Dispatchable, LoaderConfig};
+pub use loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable, LoaderConfig};
 pub use registry::LoaderRegistry;
 pub use slot::{LoadFuture, LoadManyFuture, LoadManyOrderedFuture};

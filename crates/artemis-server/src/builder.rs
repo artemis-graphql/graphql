@@ -1301,9 +1301,10 @@ impl ServerBuilder {
     ///
     /// `key_field` must be part of a resolvable `@key` of `type_name` in the
     /// SDL (checked at [`ServerBuilder::build`]). The batch goes through one
-    /// `load_many`, and keys the loader does not return resolve to `null`. A
-    /// representation missing `key_field` or carrying a value of the wrong
-    /// type fails with a per-item `BAD_USER_INPUT` error.
+    /// [`DataLoader::load_many_ordered`], and keys the batch loader does not
+    /// return resolve to `null`. A representation missing `key_field` or
+    /// carrying a value of the wrong type fails with a per-item
+    /// `BAD_USER_INPUT` error.
     ///
     /// For compound keys or custom conversions, use
     /// [`ServerBuilder::entity_loader_with_key`].
@@ -1319,7 +1320,7 @@ impl ServerBuilder {
     /// #     type Key = String;
     /// #     type Value = Value;
     /// #     type Error = std::convert::Infallible;
-    /// #     fn load(&self, keys: &[String]) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
+    /// #     fn load_batch(&self, keys: &[String]) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
     /// #         std::future::ready(Ok(keys.iter().map(|k| (k.clone(), Value::object([("sku", Value::from(k.as_str()))]))).collect()))
     /// #     }
     /// # }
@@ -1364,8 +1365,9 @@ impl ServerBuilder {
     /// Use this for compound keys, multi-`@key` entities, or custom key
     /// conversions; for a single key field convertible via [`FromValue`],
     /// prefer [`ServerBuilder::entity_loader`]. The batch goes through one
-    /// `load_many`, keys the loader does not return resolve to `null`, and a
-    /// representation `key` returns `None` for fails with `BAD_USER_INPUT`.
+    /// [`DataLoader::load_many_ordered`], keys the batch loader does not return
+    /// resolve to `null`, and a representation `key` returns `None` for fails
+    /// with `BAD_USER_INPUT`.
     ///
     /// ```ignore
     /// builder.entity_loader_with_key::<ProductLoader>("Product", |rep| {
@@ -1461,10 +1463,11 @@ impl ServerBuilder {
     // ------------------------------------------------------------------
 
     /// Register a cloneable [`BatchLoader`] with the default
-    /// [`LoaderConfig`]: each request gets `DataLoader::new(loader.clone())`,
-    /// reached with [`Ctx::loader::<L>`](Ctx::loader). Batches are dispatched
-    /// by the executor whenever the current level of resolvers has yielded,
-    /// never by a timer.
+    /// [`LoaderConfig`]: each request scope gets
+    /// `DataLoader::new(batch_loader.clone())`, reached with
+    /// [`Ctx::loader::<L>`](Ctx::loader). Batches are dispatched by the
+    /// executor whenever the current level of resolvers has yielded, never by a
+    /// timer.
     pub fn loader<L>(self, loader: L) -> Self
     where
         L: BatchLoader + Clone + 'static,
@@ -1480,8 +1483,8 @@ impl ServerBuilder {
         self.loader_factory(move || DataLoader::with_config(loader.clone(), config.clone()))
     }
 
-    /// Register a dataloader from a per-request factory closure: `factory`
-    /// runs once per request and its loader is reached with
+    /// Register a [`DataLoader`] from a per-request factory closure: `factory`
+    /// runs once per request scope and its loader is reached with
     /// [`Ctx::loader::<L>`](Ctx::loader).
     pub fn loader_factory<L, F>(self, factory: F) -> Self
     where
@@ -1491,7 +1494,7 @@ impl ServerBuilder {
         self.loader_factory_with_data(move |_| factory())
     }
 
-    /// Register a dataloader whose factory sees the request's data (for
+    /// Register a [`DataLoader`] whose factory sees the request's data (for
     /// loaders scoped to the caller, e.g. per tenant or per user).
     pub fn loader_factory_with_data<L, F>(mut self, factory: F) -> Self
     where
@@ -1502,8 +1505,8 @@ impl ServerBuilder {
         self
     }
 
-    /// Register a dataloader under `name` (for several loaders of the same
-    /// type), reached with [`Ctx::loader_named`].
+    /// Register a [`DataLoader`] under `name` (for several loaders sharing the
+    /// same [`BatchLoader`] type), reached with [`Ctx::loader_named`].
     pub fn loader_factory_named<L, F>(mut self, name: impl Into<String>, factory: F) -> Self
     where
         L: BatchLoader + 'static,
@@ -2519,7 +2522,7 @@ fn apply_wirings(
     let query = schema.query_type_name().to_owned();
     let subscription = schema.subscription_type_name().map(str::to_owned);
     let mut updates = Vec::new();
-    for (type_name, def) in schema.types().iter() {
+    for (type_name, def) in schema.types() {
         let TypeDef::Object(object) = def else {
             continue;
         };

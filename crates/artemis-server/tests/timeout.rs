@@ -211,7 +211,7 @@ impl BatchLoader for SlowBatchLoader {
     type Value = Value;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         _keys: &[Self::Key],
     ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send {

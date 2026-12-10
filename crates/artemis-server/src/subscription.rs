@@ -11,7 +11,7 @@
 //!   for the source). They are created once by [`crate::Server::subscribe`]
 //!   and live until the response stream is dropped.
 //! - **Per event:** each source event is executed with a fresh request scope
-//!   ([`EventLoaders`]): a new dataloader registry, so loads are batched
+//!   ([`EventLoaders`]): fresh per-event loaders, so loads are batched
 //!   within the event and nothing is served from an earlier event's cache
 //!   (entities do not go stale over a long subscription, and loaded values
 //!   are released after each event: the graphql-java / DGS rule). The

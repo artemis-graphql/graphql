@@ -56,7 +56,7 @@ impl BatchLoader for RecordingLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[u64],
     ) -> impl Future<Output = Result<HashMap<u64, Self::Value>, Self::Error>> + Send {
@@ -86,9 +86,9 @@ fn runtime_agnostic_std_executor_works() {
     let f2 = loader.load(2);
     let f3 = loader.load(1); // deduplicated
 
-    assert_eq!(loader.pending_count(), 2);
+    assert_eq!(loader.pending_len(), 2);
     assert!(loader.has_pending());
-    assert_eq!(backend.batches(), Vec::<Vec<u64>>::new());
+    assert_eq!(loader.batch_loader().batches(), Vec::<Vec<u64>>::new());
 
     let dispatched = std_block_on(loader.dispatch());
     assert_eq!(dispatched, 2);
@@ -135,15 +135,13 @@ async fn uncached_with_deduplication_coalesces_within_batch_only() {
     let backend = RecordingLoader::default();
     let loader = DataLoader::with_config(
         backend.clone(),
-        LoaderConfig::new()
-            .with_caching(false)
-            .with_deduplication(true),
+        LoaderConfig::new().caching(false).deduplication(true),
     );
 
     let a1 = loader.load(10);
     let a2 = loader.load(10);
     let b = loader.load(20);
-    assert_eq!(loader.pending_count(), 2);
+    assert_eq!(loader.pending_len(), 2);
 
     assert_eq!(loader.dispatch().await, 2);
     assert_eq!(a1.await.unwrap().as_deref(), Some("val-10"));
@@ -163,15 +161,13 @@ async fn uncached_without_deduplication_resolves_all_duplicate_slots() {
     let backend = RecordingLoader::default();
     let loader = DataLoader::with_config(
         backend.clone(),
-        LoaderConfig::new()
-            .with_caching(false)
-            .with_deduplication(false),
+        LoaderConfig::new().caching(false).deduplication(false),
     );
 
     let f1 = loader.load(7);
     let f2 = loader.load(7);
     let f3 = loader.load(8);
-    assert_eq!(loader.pending_count(), 3);
+    assert_eq!(loader.pending_len(), 3);
 
     assert_eq!(loader.dispatch().await, 3);
     assert_eq!(f1.await.unwrap().as_deref(), Some("val-7"));
@@ -223,7 +219,7 @@ async fn prime_clear_and_overwrite_behaviour() {
     assert_eq!(f3_fresh.await.unwrap().as_deref(), Some("val-3"));
 
     // Priming is a no-op when caching is disabled.
-    let uncached = DataLoader::with_config(backend, LoaderConfig::new().with_caching(false));
+    let uncached = DataLoader::with_config(backend, LoaderConfig::new().caching(false));
     assert!(!uncached.prime(1, "x".to_string()));
     assert!(!uncached.prime_none(2));
     uncached.prime_overwrite(1, "y".to_string());
@@ -258,7 +254,7 @@ async fn in_flight_deduplication_and_stale_write_protection() {
         type Value = String;
         type Error = String;
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, String>, String> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, String>, String> {
             let call_num = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.entered.notify_one();
             self.release.notified().await;
@@ -317,7 +313,7 @@ async fn max_batch_size_splits_and_executes_chunks_concurrently() {
         type Value = u64;
         type Error = ();
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
             self.chunk_sizes.lock().unwrap().push(keys.len());
             // All 4 chunks MUST be polled concurrently or this barrier will deadlock.
             self.barrier.wait().await;
@@ -331,7 +327,7 @@ async fn max_batch_size_splits_and_executes_chunks_concurrently() {
             barrier: Arc::new(Barrier::new(4)),
             chunk_sizes: Arc::clone(&chunk_sizes),
         },
-        LoaderConfig::new().with_max_batch_size(3),
+        LoaderConfig::new().max_batch_size(3),
     );
 
     let futs: Vec<_> = (0..10).map(|k| loader.load(k)).collect();
@@ -349,8 +345,7 @@ async fn max_batch_size_splits_and_executes_chunks_concurrently() {
 #[tokio::test]
 async fn max_batch_size_zero_clamps_to_one() {
     let backend = RecordingLoader::default();
-    let loader =
-        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(0));
+    let loader = DataLoader::with_config(backend.clone(), LoaderConfig::new().max_batch_size(0));
 
     let f1 = loader.load(1);
     let f2 = loader.load(2);
@@ -374,7 +369,7 @@ async fn load_many_and_load_many_ordered() {
     let ordered_fut = loader.load_many_ordered([6, 1, 2, 4, 6]);
 
     // Pending keys should only be unique uncached keys: 3, 4, 6, 1.
-    assert_eq!(loader.pending_count(), 4);
+    assert_eq!(loader.pending_len(), 4);
     assert_eq!(loader.dispatch().await, 4);
 
     let map = many_fut.await.unwrap();
@@ -420,8 +415,7 @@ async fn errors_not_cached_by_default_and_can_be_retried() {
 async fn cache_errors_option_caches_failures_until_cleared() {
     let backend = RecordingLoader::default();
     backend.fail_next.store(true, Ordering::SeqCst);
-    let loader =
-        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_cache_errors(true));
+    let loader = DataLoader::with_config(backend.clone(), LoaderConfig::new().cache_errors(true));
 
     let f1 = loader.load(1);
     assert_eq!(loader.dispatch().await, 1);
@@ -475,7 +469,7 @@ async fn cancelled_dispatch_cleans_cache_and_aborts_waiter() {
         type Value = u64;
         type Error = ();
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
             self.entered.notify_one();
             if !self.allow_finish.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
@@ -524,7 +518,7 @@ async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
         type Value = usize;
         type Error = ();
 
-        async fn load(&self, keys: &[String]) -> Result<HashMap<String, usize>, ()> {
+        async fn load_batch(&self, keys: &[String]) -> Result<HashMap<String, usize>, ()> {
             self.barrier.wait().await;
             Ok(keys.iter().map(|k| (k.clone(), k.len())).collect())
         }
@@ -539,7 +533,7 @@ async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
         type Value = u64;
         type Error = ();
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
             self.barrier.wait().await;
             Ok(keys.iter().map(|&k| (k, k + 1)).collect())
         }
@@ -548,10 +542,10 @@ async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
     // Both loaders share a 2-party barrier so `dispatch_all` MUST run them concurrently.
     let barrier = Arc::new(Barrier::new(2));
     let registry = LoaderRegistry::new()
-        .with(DataLoader::new(BarrierStringLoader {
+        .loader(DataLoader::new(BarrierStringLoader {
             barrier: Arc::clone(&barrier),
         }))
-        .with_named(
+        .loader_named(
             "ints",
             DataLoader::new(BarrierIntLoader {
                 barrier: Arc::clone(&barrier),
@@ -568,18 +562,95 @@ async fn registry_type_and_name_lookup_and_concurrent_dispatch_all() {
 
     let fs = str_loader.load("artemis".to_string());
     let fi = int_loader.load(41);
-    assert_eq!(registry.pending_count(), 2);
+    assert_eq!(registry.pending_len(), 2);
+
+    let loader_debug = format!("{str_loader:?}");
+    assert!(loader_debug.contains("cache_len:"));
+    assert!(loader_debug.contains("pending_len: 1"));
+    assert!(loader_debug.contains(".."));
+
+    let registry_debug = format!("{registry:?}");
+    assert!(registry_debug.contains("len: 2"));
+    assert!(registry_debug.contains("pending_len: 2"));
+    assert!(registry_debug.contains(".."));
 
     assert_eq!(registry.dispatch_all().await, 2);
     assert_eq!(fs.await.unwrap(), Some(7));
     assert_eq!(fi.await.unwrap(), Some(42));
     assert_eq!(registry.dispatch_all().await, 0);
 
-    // Clear all caches via Dispatchable trait object.
+    // Exercise Dispatchable trait object on LoaderRegistry.
     let disp: &dyn Dispatchable = &registry;
-    disp.clear_all();
+    assert!(!disp.has_pending());
+    assert_eq!(disp.pending_len(), 0);
+    assert_eq!(disp.dispatch_boxed().await, 0);
+
+    // Clear all caches without removing loaders from the registry.
+    registry.clear_caches();
+    assert_eq!(registry.len(), 2);
     assert_eq!(str_loader.cache_len(), 0);
     assert_eq!(int_loader.cache_len(), 0);
+}
+
+#[tokio::test]
+async fn registry_dispatch_until_empty_drains_secondary_loads() {
+    struct PrimaryLoader {
+        secondary: DataLoader<RecordingLoader>,
+        secondary_futures: Arc<Mutex<Vec<artemis_dataloader::LoadFuture<String, String>>>>,
+    }
+
+    impl BatchLoader for PrimaryLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            let mut futs = self.secondary_futures.lock().unwrap();
+            for &k in keys {
+                futs.push(self.secondary.load(k * 10));
+            }
+            std::future::ready(Ok(keys.iter().map(|&k| (k, k * 10)).collect()))
+        }
+    }
+
+    let secondary_backend = RecordingLoader::default();
+    let secondary = DataLoader::new(secondary_backend.clone());
+    let secondary_futures = Arc::new(Mutex::new(Vec::new()));
+    let primary = DataLoader::new(PrimaryLoader {
+        secondary: secondary.clone(),
+        secondary_futures: Arc::clone(&secondary_futures),
+    });
+
+    let registry = LoaderRegistry::new().loader(primary).loader(secondary);
+
+    // Empty registry returns 0.
+    assert_eq!(registry.dispatch_until_empty().await, 0);
+
+    let p = registry.get::<PrimaryLoader>().unwrap();
+    let f1 = p.load(1);
+    let f2 = p.load(2);
+    assert_eq!(registry.pending_len(), 2);
+
+    // Wave 1 dispatches 2 primary keys, which enqueue 2 secondary keys;
+    // wave 2 dispatches those 2 secondary keys; wave 3 sees nothing pending.
+    assert_eq!(registry.dispatch_until_empty().await, 4);
+    assert!(!registry.has_pending());
+    assert_eq!(registry.pending_len(), 0);
+
+    assert_eq!(f1.await.unwrap(), Some(10));
+    assert_eq!(f2.await.unwrap(), Some(20));
+
+    let sec_futs = std::mem::take(&mut *secondary_futures.lock().unwrap());
+    assert_eq!(sec_futs.len(), 2);
+    let mut resolved = Vec::new();
+    for fut in sec_futs {
+        resolved.push(fut.await.unwrap().unwrap());
+    }
+    assert_eq!(resolved, vec!["val-10", "val-20"]);
+    assert_eq!(secondary_backend.batches(), vec![vec![10, 20]]);
 }
 
 #[derive(Clone, Default)]
@@ -588,7 +659,10 @@ impl BatchLoader for PostLoader {
     type Key = u64;
     type Value = u64; // author_id
     type Error = ();
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         self.0.fetch_add(1, Ordering::SeqCst);
         std::future::ready(Ok(keys
             .iter()
@@ -603,7 +677,10 @@ impl BatchLoader for AuthorLoader {
     type Key = u64;
     type Value = u64; // org_id
     type Error = ();
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         self.0.fetch_add(1, Ordering::SeqCst);
         std::future::ready(Ok(keys
             .iter()
@@ -618,7 +695,10 @@ impl BatchLoader for OrgLoader {
     type Key = u64;
     type Value = String;
     type Error = ();
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, String>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, String>, ()>> + Send {
         self.0.fetch_add(1, Ordering::SeqCst);
         std::future::ready(Ok(keys
             .iter()
@@ -640,9 +720,9 @@ async fn multi_level_executor_driven_dispatch_simulation() {
 
     let registry = Arc::new(
         LoaderRegistry::new()
-            .with(DataLoader::new(PostLoader(Arc::clone(&post_calls))))
-            .with(DataLoader::new(AuthorLoader(Arc::clone(&author_calls))))
-            .with(DataLoader::new(OrgLoader(Arc::clone(&org_calls)))),
+            .loader(DataLoader::new(PostLoader(Arc::clone(&post_calls))))
+            .loader(DataLoader::new(AuthorLoader(Arc::clone(&author_calls))))
+            .loader(DataLoader::new(OrgLoader(Arc::clone(&org_calls)))),
     );
 
     // Spawn 25 concurrent field resolvers that traverse all 3 levels.
@@ -711,8 +791,7 @@ async fn load_many_and_ordered_with_max_batch_size_and_pending_waiters() {
         skip_odd: true,
         ..Default::default()
     };
-    let loader =
-        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(3));
+    let loader = DataLoader::with_config(backend.clone(), LoaderConfig::new().max_batch_size(3));
 
     // Enqueue single-batch contiguous load_many and mixed ordered load_many while awaiting
     // concurrently before dispatch fires.
@@ -771,7 +850,7 @@ async fn load_many_spanning_multiple_in_flight_batches() {
         type Value = u64;
         type Error = ();
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
             self.entered.notify_one();
             self.release.notified().await;
             Ok(keys.iter().map(|&k| (k, k * 10)).collect())
@@ -828,7 +907,7 @@ async fn clear_all_while_batch_in_flight_does_not_collide_batch_ids() {
         type Value = u64;
         type Error = &'static str;
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, &'static str> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, &'static str> {
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if call == 0 {
                 self.entered.notify_one();
@@ -884,7 +963,7 @@ async fn chunked_dispatch_partial_async_and_partial_error() {
         type Value = u64;
         type Error = &'static str;
 
-        fn load(
+        fn load_batch(
             &self,
             keys: &[u64],
         ) -> impl Future<Output = Result<HashMap<u64, u64>, &'static str>> + Send {
@@ -913,7 +992,7 @@ async fn chunked_dispatch_partial_async_and_partial_error() {
         type Value = u64;
         type Error = &'static str;
 
-        fn load(
+        fn load_batch(
             &self,
             keys: &[u64],
         ) -> impl Future<Output = Result<HashMap<u64, u64>, &'static str>> + Send {
@@ -932,7 +1011,7 @@ async fn chunked_dispatch_partial_async_and_partial_error() {
             second_entered: Arc::clone(&entered),
             release_second: Arc::clone(&release),
         },
-        LoaderConfig::new().with_max_batch_size(2),
+        LoaderConfig::new().max_batch_size(2),
     );
 
     let f0 = loader.load(0);
@@ -960,7 +1039,7 @@ async fn chunked_dispatch_partial_async_and_partial_error() {
         FailSecondChunk {
             fail_two: Arc::clone(&fail_two),
         },
-        LoaderConfig::new().with_max_batch_size(2),
+        LoaderConfig::new().max_batch_size(2),
     );
 
     let f0 = loader.load(0);
@@ -991,7 +1070,10 @@ async fn concurrent_poll_and_dispatch_no_missed_wakeups() {
         type Value = u64;
         type Error = ();
 
-        fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
             let map = keys.iter().map(|&k| (k, k.wrapping_mul(31))).collect();
             std::future::ready(Ok(map))
         }
@@ -1002,7 +1084,7 @@ async fn concurrent_poll_and_dispatch_no_missed_wakeups() {
             let config = if round % 2 == 0 {
                 LoaderConfig::new()
             } else {
-                LoaderConfig::new().with_max_batch_size(16)
+                LoaderConfig::new().max_batch_size(16)
             };
             let loader = DataLoader::with_config(FastIdentity, config);
 
@@ -1059,8 +1141,7 @@ async fn load_prime_overwrite_clear_load_before_dispatch_resolves_both_waiters()
 #[tokio::test]
 async fn load_prime_overwrite_clear_load_resolves_both_waiters_when_chunked() {
     let backend = RecordingLoader::default();
-    let loader =
-        DataLoader::with_config(backend.clone(), LoaderConfig::new().with_max_batch_size(2));
+    let loader = DataLoader::with_config(backend.clone(), LoaderConfig::new().max_batch_size(2));
 
     let f1 = loader.load(5);
     loader.prime_overwrite(5, "primed-5".to_string());
@@ -1086,7 +1167,7 @@ async fn registry_spills_past_inline_limits_and_dispatches_concurrently() {
         type Value = u64;
         type Error = ();
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
             self.barrier.wait().await;
             Ok(keys.iter().map(|&k| (k, k + self.id * 1_000)).collect())
         }
@@ -1145,7 +1226,7 @@ async fn chunked_dispatch_multi_group_concurrent_barrier_and_mid_group_pending()
         type Value = u64;
         type Error = &'static str;
 
-        async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, &'static str> {
+        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, &'static str> {
             self.barrier.wait().await;
             Ok(keys.iter().map(|&k| (k, k * 3)).collect())
         }
@@ -1161,7 +1242,7 @@ async fn chunked_dispatch_multi_group_concurrent_barrier_and_mid_group_pending()
         type Value = u64;
         type Error = &'static str;
 
-        fn load(
+        fn load_batch(
             &self,
             keys: &[u64],
         ) -> impl Future<Output = Result<HashMap<u64, u64>, &'static str>> + Send {
@@ -1188,7 +1269,7 @@ async fn chunked_dispatch_multi_group_concurrent_barrier_and_mid_group_pending()
         MultiGroupBarrierLoader {
             barrier: Arc::new(Barrier::new(10)),
         },
-        LoaderConfig::new().with_max_batch_size(2),
+        LoaderConfig::new().max_batch_size(2),
     );
     let futs: Vec<_> = (0..20u64).map(|k| loader.load(k)).collect();
     assert_eq!(loader.dispatch().await, 20);
@@ -1205,7 +1286,7 @@ async fn chunked_dispatch_multi_group_concurrent_barrier_and_mid_group_pending()
             entered: Arc::clone(&entered),
             release: Arc::clone(&release),
         },
-        LoaderConfig::new().with_max_batch_size(2),
+        LoaderConfig::new().max_batch_size(2),
     );
 
     let futs: Vec<_> = (0..16u64).map(|k| loader.load(k)).collect();

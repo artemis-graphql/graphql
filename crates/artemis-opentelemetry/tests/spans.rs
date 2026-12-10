@@ -7,12 +7,11 @@ use std::sync::Arc;
 #[cfg(feature = "http")]
 use artemis_axum::GraphQL;
 use artemis_opentelemetry::{
-    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, extract_context, semconv,
+    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext, semconv,
 };
 #[cfg(feature = "http")]
 use artemis_opentelemetry::{
-    RequestTraceContext, current_context, current_span_context, extract_http_context,
-    inject_current_context,
+    RequestTraceContext, current_context, current_span_context, inject_current_context,
 };
 use artemis_server::{Error, FederatedTracingOptions, FieldError, Request, Server, Value, stream};
 #[cfg(feature = "http")]
@@ -282,15 +281,22 @@ async fn parse_validate_execute_and_subscribe_errors_set_status_and_events() {
     let (provider, exporter) = test_tracer();
     let server = build_server(OpenTelemetryInstrumentation::new(provider.tracer("test")));
 
-    // 1. Parse error -> fallback span name "GraphQL Operation".
+    // 1. Parse error -> fallback request span name "GraphQL Operation".
     let r1 = server.execute(Request::new("{ ???")).await;
     assert_ne!(r1.errors.len(), 0);
     let spans = exporter.get_finished_spans().unwrap();
-    let root = find_span(&spans, semconv::DEFAULT_OPERATION_SPAN_NAME);
+    let root = find_span(&spans, semconv::SPAN_REQUEST_FALLBACK);
     let parse = find_span(&spans, semconv::SPAN_PARSE);
     assert!(matches!(root.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(root, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_REQUEST)
+    );
     assert!(matches!(parse.status, Status::Error { .. }));
-    assert_eq!(attr_str(parse, semconv::ERROR_TYPE), Some("graphql.parse"));
+    assert_eq!(
+        attr_str(parse, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_PARSE)
+    );
     assert!(!parse.events.is_empty());
     exporter.reset();
 
@@ -303,10 +309,14 @@ async fn parse_validate_execute_and_subscribe_errors_set_status_and_events() {
     let root = find_span(&spans, "query");
     let validate = find_span(&spans, semconv::SPAN_VALIDATE);
     assert!(matches!(root.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(root, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_REQUEST)
+    );
     assert!(matches!(validate.status, Status::Error { .. }));
     assert_eq!(
         attr_str(validate, semconv::ERROR_TYPE),
-        Some("graphql.validate")
+        Some(semconv::ERROR_TYPE_VALIDATE)
     );
     assert!(!validate.events.is_empty());
     exporter.reset();
@@ -318,11 +328,16 @@ async fn parse_validate_execute_and_subscribe_errors_set_status_and_events() {
     let root = find_span(&spans, "query");
     let exec = find_span(&spans, semconv::SPAN_EXECUTE);
     assert!(matches!(root.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(root, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_REQUEST)
+    );
     assert!(matches!(exec.status, Status::Error { .. }));
     assert_eq!(
         attr_str(exec, semconv::ERROR_TYPE),
-        Some("graphql.execution")
+        Some(semconv::ERROR_TYPE_EXECUTE)
     );
+    assert_eq!(semconv::ERROR_TYPE_EXECUTE, "graphql.execute");
     assert_eq!(exec.events.len(), 1);
     assert_eq!(exec.events[0].name, semconv::EVENT_GRAPHQL_ERROR);
     exporter.reset();
@@ -336,10 +351,30 @@ async fn parse_validate_execute_and_subscribe_errors_set_status_and_events() {
     let root = find_span(&spans, "subscription");
     let sub_span = find_span(&spans, semconv::SPAN_SUBSCRIBE);
     assert!(matches!(root.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(root, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_REQUEST)
+    );
     assert!(matches!(sub_span.status, Status::Error { .. }));
     assert_eq!(
         attr_str(sub_span, semconv::ERROR_TYPE),
-        Some("graphql.subscribe")
+        Some(semconv::ERROR_TYPE_SUBSCRIBE)
+    );
+    exporter.reset();
+
+    // 5. Field span error
+    let field_server = build_server(
+        OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .field_spans(FieldSpans::Resolvers),
+    );
+    let r5 = field_server.execute(Request::new("{ fail }")).await;
+    assert_eq!(r5.errors.len(), 1);
+    let spans = exporter.get_finished_spans().unwrap();
+    let field = find_span(&spans, "Query.fail");
+    assert!(matches!(field.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(field, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_FIELD)
     );
 }
 
@@ -365,7 +400,7 @@ async fn cancelled_query_and_subscription_close_all_open_spans() {
         .subscription("forever", |_| Ok(stream::iter(1..=100_i64)))
         .instrumentation(
             OpenTelemetryInstrumentation::new(provider.tracer("test"))
-                .field_spans(FieldSpans::NonTrivial),
+                .field_spans(FieldSpans::Resolvers),
         )
         .build()
         .unwrap();
@@ -439,13 +474,13 @@ async fn incoming_traceparent_and_resolver_outbound_span_propagation_through_axu
         })
         .instrumentation(
             OpenTelemetryInstrumentation::new(provider.tracer("test"))
-                .field_spans(FieldSpans::NonTrivial),
+                .field_spans(FieldSpans::Resolvers),
         )
         .build()
         .unwrap();
 
     let graphql = GraphQL::new(server).context(|parts, mut request| {
-        if let Some(parent) = extract_http_context(&parts.headers) {
+        if let Some(parent) = ParentTraceContext::from_headers(&parts.headers) {
             request = request.data(parent);
         }
         Ok(request)
@@ -497,8 +532,8 @@ async fn parent_trace_context_and_raw_otel_context_link_without_http() {
         format!("00-{incoming_trace_id}-{incoming_parent_id}-01"),
     );
 
-    // 1. Typed `ParentTraceContext` via `extract_context`.
-    let parent = extract_context(&carrier).expect("valid traceparent");
+    // 1. Typed `ParentTraceContext` via `ParentTraceContext::extract`.
+    let parent = ParentTraceContext::extract(&carrier).expect("valid traceparent");
     let resp = server
         .execute(Request::new(r#"{ user(id: "1") { id } }"#).data(parent.clone()))
         .await;
@@ -535,11 +570,11 @@ async fn parent_trace_context_and_raw_otel_context_link_without_http() {
 }
 
 #[tokio::test]
-async fn field_spans_filter_non_trivial_and_max_depth_and_record_document() {
-    // 1. NonTrivial + Sanitized document recording
+async fn field_spans_filter_resolvers_and_max_depth_and_record_document() {
+    // 1. Resolvers + Sanitized document recording
     let (provider, exporter) = test_tracer();
     let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
-        .field_spans(FieldSpans::NonTrivial)
+        .field_spans(FieldSpans::Resolvers)
         .document_recording(DocumentRecording::Sanitized);
     let server = build_server(inst);
 
@@ -608,7 +643,7 @@ async fn field_spans_filter_non_trivial_and_max_depth_and_record_document() {
 }
 
 #[tokio::test]
-async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
+async fn resolvers_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
     use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingRequest};
 
     const NESTED_SDL: &str = r"
@@ -652,7 +687,7 @@ async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
         .federated_tracing(FederatedTracingOptions::new())
         .instrumentation(
             OpenTelemetryInstrumentation::new(provider.tracer("test"))
-                .field_spans(FieldSpans::NonTrivial),
+                .field_spans(FieldSpans::Resolvers),
         )
         .build()
         .unwrap();
@@ -669,7 +704,7 @@ async fn non_trivial_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
             .get(FEDERATED_TRACING_EXTENSION_KEY)
             .and_then(Value::as_str)
             .is_some(),
-        "ftv1 extension must still be emitted when composed with OTel NonTrivial"
+        "ftv1 extension must still be emitted when composed with OTel Resolvers"
     );
 
     let spans = exporter.get_finished_spans().unwrap();
@@ -739,7 +774,7 @@ async fn timeout_marks_request_and_execute_spans_cancelled() {
         })
         .instrumentation(
             OpenTelemetryInstrumentation::new(provider.tracer("test"))
-                .field_spans(FieldSpans::NonTrivial),
+                .field_spans(FieldSpans::Resolvers),
         )
         .build()
         .unwrap();
@@ -752,7 +787,7 @@ async fn timeout_marks_request_and_execute_spans_cancelled() {
     let root = spans
         .iter()
         .find(|s| s.span_kind == SpanKind::Server)
-        .expect("root request span");
+        .expect("request span");
     let exec = spans
         .iter()
         .find(|s| s.name == "graphql.execute")
@@ -765,4 +800,54 @@ async fn timeout_marks_request_and_execute_spans_cancelled() {
     assert_eq!(attr_bool(root, semconv::GRAPHQL_CANCELLED), Some(true));
     assert_eq!(attr_bool(exec, semconv::GRAPHQL_CANCELLED), Some(true));
     assert_eq!(attr_bool(field, semconv::GRAPHQL_CANCELLED), Some(true));
+}
+
+#[tokio::test]
+async fn zero_max_depth_disables_field_phase_like_disabled() {
+    use artemis_core::{Instrumentation, InstrumentationPhases};
+
+    let (provider, exporter) = test_tracer();
+
+    for field_spans in [
+        FieldSpans::Off,
+        FieldSpans::MaxDepth(0),
+        FieldSpans::ResolversMaxDepth(0),
+    ] {
+        let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .field_spans(field_spans.clone());
+        assert!(
+            !inst.phases().contains(InstrumentationPhases::FIELD),
+            "{field_spans:?} must omit InstrumentationPhases::FIELD"
+        );
+        assert!(
+            inst.field_wrapper().is_none(),
+            "{field_spans:?} must not return a field wrapper"
+        );
+
+        let server = build_server(inst);
+        let resp = server
+            .execute(Request::new(r#"{ user(id: "1") { id name } }"#))
+            .await;
+        assert!(resp.is_ok());
+        let spans = exporter.get_finished_spans().unwrap();
+        assert_eq!(
+            spans.len(),
+            4,
+            "{field_spans:?} must emit only request/parse/validate/execute spans"
+        );
+        exporter.reset();
+    }
+
+    for field_spans in [FieldSpans::MaxDepth(1), FieldSpans::ResolversMaxDepth(1)] {
+        let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .field_spans(field_spans.clone());
+        assert!(
+            inst.phases().contains(InstrumentationPhases::FIELD),
+            "{field_spans:?} must include InstrumentationPhases::FIELD"
+        );
+        assert!(
+            inst.field_wrapper().is_some(),
+            "{field_spans:?} must return a field wrapper"
+        );
+    }
 }

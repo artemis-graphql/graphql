@@ -1062,18 +1062,20 @@ fn complete_object_owned(
     let fields = &obj_plan.fields;
 
     let in_place = !obj_plan.any_alias
-        && parent_map.len() >= fields.len()
-        && if obj_plan.has_typename {
-            parent_map.as_slice()[..fields.len()]
-                .iter()
-                .zip(fields.iter())
-                .all(|((k, _), f)| k == f.field_name(obj))
-        } else {
-            parent_map.as_slice()[..fields.len()]
-                .iter()
-                .zip(fields.iter())
-                .all(|((k, _), f)| k == &obj_fields[f.field_idx as usize].0)
-        };
+        && parent_map.try_as_slice().is_some_and(|parent_slice| {
+            parent_slice.len() >= fields.len()
+                && if obj_plan.has_typename {
+                    parent_slice[..fields.len()]
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|((k, _), f)| k == f.field_name(obj))
+                } else {
+                    parent_slice[..fields.len()]
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|((k, _), f)| k == &obj_fields[f.field_idx as usize].0)
+                }
+        });
 
     let mut bubbled = false;
 

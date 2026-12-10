@@ -188,6 +188,7 @@ impl Drop for PooledSignal {
 /// any more (it registered it nowhere, or whatever held it dropped it
 /// without waking it): such a future can never complete, so instead of
 /// waiting for ever the call fails ("the future can never complete").
+#[track_caller]
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = pin!(future);
     let guard = PooledSignal::acquire();

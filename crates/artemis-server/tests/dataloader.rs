@@ -43,7 +43,7 @@ impl BatchLoader for PostAuthor {
     type Key = i64;
     type Value = i64;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {
@@ -60,7 +60,7 @@ impl BatchLoader for Authors {
     type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
@@ -256,7 +256,7 @@ fn loader_configuration_and_named_loaders() {
         .sdl("type Query { authors(ids: [Int!]!): [String] }")
         .loader_with_config(
             Authors(recorder.clone()),
-            LoaderConfig::new().with_max_batch_size(2),
+            LoaderConfig::new().max_batch_size(2),
         )
         .loader_factory_named("other", move || DataLoader::new(Authors(recorder.clone())))
         .query("authors", |ctx| {

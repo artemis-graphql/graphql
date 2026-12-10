@@ -51,7 +51,7 @@ model's table by a unit test.
 
 - [`RequestTrace.tla`](RequestTrace.tla) models one request's trace state:
   the decision in `on_request_start`, what it stores (`RequestTraceContext`
-  in request data, `RequestTrace` as per-request state), what resolvers see
+  in request data, `RequestState` as per-request state), what resolvers see
   as `Context::current()` (and so what `current_context`,
   `current_span_context` and `inject_current_context` return), and the
   request span's lifecycle under artemis-core's hook guarantees (exactly
@@ -154,7 +154,7 @@ npx --yes tla@0.0.11 -continue \
 - `span_transition`, `SpanGuard` or `SpanHandle` (`src/lifecycle.rs`)
   change, a hook starts a span without creating its guard in the same step,
   or a new span site is added (`SpanLifecycle.tla`).
-- `request_mode`, `RequestFacts`, the `RequestTrace` modes, or what a hook
+- `request_mode`, `RequestFacts`, the `RequestState` modes, or what a hook
   attaches as current change; artemis-core changes its request hook
   guarantees; a new tracer or parent behaviour matters (for example a
   propagator that extracts suppression) (`RequestTrace.tla`).

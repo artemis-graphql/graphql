@@ -236,18 +236,23 @@ impl SubgraphBuilder {
 
     /// Transform the SDL, build the executable schema, and validate it.
     pub fn build(self) -> Result<Subgraph, FederationError> {
-        if !self.diagnostics.is_empty() {
-            return Err(FederationError::new(self.diagnostics));
-        }
         let transformed = match self.transformed {
-            None => TransformedSubgraph::from_documents(self.docs)?,
-            Some(transformed) if self.docs.is_empty() => transformed,
+            None => {
+                if !self.diagnostics.is_empty() {
+                    return Err(FederationError::new(self.diagnostics));
+                }
+                TransformedSubgraph::from_documents(self.docs)?
+            }
+            Some(transformed) if self.docs.is_empty() && self.diagnostics.is_empty() => transformed,
             Some(_) => {
-                return Err(FederationError::single(
-                    DiagnosticCode::InvalidGraphQL,
-                    "SDL was added to a SubgraphBuilder that builds from an already \
-                     transformed subgraph (add_transformed); add all SDL before transforming",
+                let mut diagnostics = Vec::with_capacity(self.diagnostics.len() + 1);
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::ConflictingSchemaSource,
+                    "cannot combine add_sdl/add_ast with add_transformed on the same \
+                     SubgraphBuilder; add all SDL before calling transform",
                 ));
+                diagnostics.extend(self.diagnostics);
+                return Err(FederationError::new(diagnostics));
             }
         };
         let metadata = Arc::new(transformed.metadata);
