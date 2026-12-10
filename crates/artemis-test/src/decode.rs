@@ -10,7 +10,7 @@ use artemis_core::incremental::{
     CompletedResult, IncrementalParts, IncrementalResult, PendingResult,
 };
 use artemis_core::json::{self, TopLevel};
-use artemis_core::{ErrorLocation, GraphQLError, OrderedMap, PathSegment, Value};
+use artemis_core::{GraphQLError, OrderedMap, PathSegment, SourceLocation, Value};
 use artemis_server::Response;
 
 /// Decode a JSON response (`{"data", "errors", "extensions"}`, plus the
@@ -176,7 +176,7 @@ pub fn error_from_value(value: Value) -> Result<GraphQLError, String> {
             else {
                 return Err(format!("invalid location {}", loc.to_json_string()));
             };
-            error.locations.push(ErrorLocation::new(line, column));
+            error.locations.push(SourceLocation::new(line, column));
         }
     }
     if let Some(p) = obj.shift_remove("path") {

@@ -55,7 +55,7 @@ fn write_operation(out: &mut String, op: &ast::OperationDefinition) {
                     out.push_str(", ");
                 }
                 out.push('$');
-                out.push_str(var.variable.as_str());
+                out.push_str(var.name.as_str());
                 out.push_str(": ");
                 write_type(out, &var.ty);
                 if let Some(default) = &var.default_value {
@@ -106,7 +106,7 @@ fn write_selection_set(out: &mut String, ss: &ast::SelectionSet) {
             }
             ast::Selection::FragmentSpread(spread) => {
                 out.push_str("...");
-                out.push_str(spread.fragment_name.as_str());
+                out.push_str(spread.name.as_str());
                 write_directives(out, &spread.directives);
             }
             ast::Selection::InlineFragment(inline) => {

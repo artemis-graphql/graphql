@@ -41,7 +41,7 @@ async fn default_request_rejects_unbounded_tokens_comments_source_and_nesting() 
     let req = ExecutionRequest::new("{ a }");
     assert_eq!(req.parse_options, DEFAULT_PARSE_OPTIONS);
     assert_eq!(
-        DEFAULT_PARSE_OPTIONS.max_source_length,
+        DEFAULT_PARSE_OPTIONS.max_source_bytes,
         Some(DEFAULT_MAX_SOURCE_LENGTH)
     );
     assert_eq!(DEFAULT_PARSE_OPTIONS.max_tokens, Some(DEFAULT_MAX_TOKENS));
@@ -99,8 +99,8 @@ async fn default_request_rejects_unbounded_tokens_comments_source_and_nesting() 
         resp.errors
     );
 
-    // 4. Deep input-value nesting: > DEFAULT_PARSE_OPTIONS.max_depth (256), even at selection depth 1.
-    let depth = DEFAULT_PARSE_OPTIONS.max_depth + 1;
+    // 4. Deep input-value nesting: > DEFAULT_PARSE_OPTIONS.max_nesting_depth (256), even at selection depth 1.
+    let depth = DEFAULT_PARSE_OPTIONS.max_nesting_depth + 1;
     let deep_value = format!("{{ echo(x: {}1{}) }}", "[".repeat(depth), "]".repeat(depth));
     let resp = execute(&schema, ExecutionRequest::new(deep_value)).await;
     assert!(
@@ -155,13 +155,13 @@ async fn parse_options_are_enforced_across_all_entry_points_and_configurable() {
     let Err(inc_err) = execute_incremental(
         &schema,
         ExecutionRequest::new(inc_q).parse_options(ParseOptions {
-            max_source_length: Some(inc_q.len() - 1),
+            max_source_bytes: Some(inc_q.len() - 1),
             ..DEFAULT_PARSE_OPTIONS
         }),
     )
     .await
     else {
-        panic!("execute_incremental must reject query exceeding max_source_length");
+        panic!("execute_incremental must reject query exceeding max_source_bytes");
     };
     assert!(inc_err.data.is_none() && !inc_err.errors.is_empty());
 
@@ -212,10 +212,10 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
     assert!(cache.peek("{ a }").is_some());
 
     // Cache hit bypasses parsing completely: even with `max_tokens: Some(1)` and
-    // `max_source_length: Some(1)`, the cached AST is served without re-parsing.
+    // `max_source_bytes: Some(1)`, the cached AST is served without re-parsing.
     let impossible = ParseOptions {
         max_tokens: Some(1),
-        max_source_length: Some(1),
+        max_source_bytes: Some(1),
         ..DEFAULT_PARSE_OPTIONS
     };
     let hit = execute(

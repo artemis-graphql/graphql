@@ -3,44 +3,11 @@
 use std::fmt;
 use std::sync::Mutex;
 
-use artemis_parser::{Location, ParseError, Span};
+pub use artemis_parser::SourceLocation;
+use artemis_parser::{ParseError, Span};
 
 use crate::map::OrderedMap;
 use crate::value::Value;
-
-/// A 1-based line and column source location reported on a [`GraphQLError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ErrorLocation {
-    /// 1-based line number.
-    pub line: usize,
-    /// 1-based column number (Unicode scalar offset).
-    pub column: usize,
-}
-
-impl ErrorLocation {
-    /// Create a new 1-based source location.
-    pub const fn new(line: usize, column: usize) -> Self {
-        Self { line, column }
-    }
-
-    /// Compute a 1-based [`ErrorLocation`] from a source string and byte [`Span`].
-    pub fn from_span(source: &str, span: Span) -> Self {
-        let loc = Location::from_offset(source, span.start as usize);
-        Self {
-            line: loc.line,
-            column: loc.column,
-        }
-    }
-}
-
-impl From<Location> for ErrorLocation {
-    fn from(loc: Location) -> Self {
-        Self {
-            line: loc.line,
-            column: loc.column,
-        }
-    }
-}
 
 /// A single segment in a GraphQL execution error `path`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,7 +33,7 @@ pub struct GraphQLError {
     /// Human-readable error message.
     pub message: String,
     /// Optional 1-based source locations associated with this error.
-    pub locations: Vec<ErrorLocation>,
+    pub locations: Vec<SourceLocation>,
     /// Optional response path to the field that produced this error.
     pub path: Vec<PathSegment>,
     /// Optional extensions map (e.g. `code`, custom metadata).
@@ -85,7 +52,7 @@ impl GraphQLError {
     }
 
     /// Attach a source location.
-    pub fn with_location(mut self, location: ErrorLocation) -> Self {
+    pub fn with_location(mut self, location: SourceLocation) -> Self {
         self.locations.push(location);
         self
     }
@@ -93,7 +60,7 @@ impl GraphQLError {
     /// Attach a source location computed from `source` and `span`.
     pub fn with_span(mut self, source: Option<&str>, span: Span) -> Self {
         if let Some(src) = source {
-            self.locations.push(ErrorLocation::from_span(src, span));
+            self.locations.push(SourceLocation::from_span(src, span));
         }
         self
     }
@@ -114,7 +81,7 @@ impl GraphQLError {
     pub fn from_parse_error(err: &ParseError) -> Self {
         Self {
             message: err.message.clone(),
-            locations: vec![ErrorLocation::from(err.location)],
+            locations: vec![err.location],
             path: Vec::new(),
             extensions: OrderedMap::new(),
         }
@@ -250,7 +217,7 @@ impl FieldError {
     /// Convert into a [`GraphQLError`] with optional location and response path.
     pub fn into_graphql_error(
         self,
-        location: Option<ErrorLocation>,
+        location: Option<SourceLocation>,
         path: Vec<PathSegment>,
     ) -> GraphQLError {
         let mut locations = Vec::new();
@@ -361,8 +328,8 @@ impl<'s> ErrorSink<'s> {
 
     /// Translate a request-document span into a line/column location, if the
     /// source text is known.
-    pub fn location(&self, span: Span) -> Option<ErrorLocation> {
-        self.source.map(|s| ErrorLocation::from_span(s, span))
+    pub fn location(&self, span: Span) -> Option<SourceLocation> {
+        self.source.map(|s| SourceLocation::from_span(s, span))
     }
 
     /// Number of errors recorded so far.

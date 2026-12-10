@@ -321,7 +321,7 @@ impl<'a> MergeValidator<'a> {
                     self.collect_fields_rec(next_parent, &inline.selection_set, fields, frag_names);
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if !frag_names.contains(&fname) {
                         frag_names.push(fname);
                     }
@@ -341,7 +341,7 @@ impl<'a> MergeValidator<'a> {
                     Self::collect_direct_fragment_names(&inline.selection_set, out);
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    out.push(spread.fragment_name.as_str());
+                    out.push(spread.name.as_str());
                 }
             }
         }

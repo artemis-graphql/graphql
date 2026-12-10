@@ -26,7 +26,7 @@ use artemis_parser as ast;
 
 use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
 use crate::dispatch::JoinAll;
-use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
+use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{
     CompiledItemPlan, ExecCtx, ExecutionResponse, FieldOutcome, InstStates, NullBubble, StepResult,
     StreamItemsCompleted, complete_stream_items_step, delegate_complete_value,
@@ -940,7 +940,8 @@ pub(crate) fn start_group_step<'a>(
                         if err.locations.is_empty()
                             && let Some(src) = op.source
                         {
-                            err.locations.push(ErrorLocation::from_span(src, node.span));
+                            err.locations
+                                .push(SourceLocation::from_span(src, node.span));
                         }
                         let data = (!field_def.ty.is_non_null()).then(|| {
                             let mut map = OrderedMap::with_capacity(1);
@@ -1033,7 +1034,7 @@ fn finish_single_leaf_group<'a>(
     let non_null = field_def.ty.is_non_null();
     let outcome = match resolved.map(|rv| rv.value) {
         Err(err) => {
-            let loc = source.map(|src| ErrorLocation::from_span(src, span));
+            let loc = source.map(|src| SourceLocation::from_span(src, span));
             all_errors.push(err.into_graphql_error(loc, field_path));
             if non_null { None } else { Some(Value::Null) }
         }
@@ -1045,7 +1046,7 @@ fn finish_single_leaf_group<'a>(
                 ))
                 .with_path(field_path);
                 if let Some(src) = source {
-                    err = err.with_location(ErrorLocation::from_span(src, span));
+                    err = err.with_location(SourceLocation::from_span(src, span));
                 }
                 all_errors.push(err);
                 None
@@ -1056,7 +1057,7 @@ fn finish_single_leaf_group<'a>(
         Ok(val) => match serialize_leaf_value_owned(type_def, val) {
             Ok(serialized) => Some(serialized),
             Err(err) => {
-                let loc = source.map(|src| ErrorLocation::from_span(src, span));
+                let loc = source.map(|src| SourceLocation::from_span(src, span));
                 all_errors.push(err.into_graphql_error(loc, field_path));
                 if non_null { None } else { Some(Value::Null) }
             }
@@ -1185,7 +1186,7 @@ fn selection_set_has_no_custom_resolvers(
                 }
             }
             ast::Selection::FragmentSpread(spread) => {
-                let Some(frag) = op.fragments.get(spread.fragment_name.as_str()) else {
+                let Some(frag) = op.fragments.get(spread.name.as_str()) else {
                     return false;
                 };
                 if !selection_set_has_no_custom_resolvers(
@@ -1537,7 +1538,7 @@ pub(crate) fn start_stream_batch<'a>(
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
             let loc = op
                 .source
-                .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+                .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return StepResult::Ready(StreamDone {
                 items: Vec::new(),
@@ -1675,7 +1676,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
             let loc = op
                 .source
-                .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+                .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return StreamDone {
                 items: Vec::new(),

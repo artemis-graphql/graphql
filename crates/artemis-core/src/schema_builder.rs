@@ -817,7 +817,7 @@ fn apply_root_op_ref(
             root.operation_type.as_str()
         )));
     } else {
-        *slot = Some(root.named_type.as_str().to_owned());
+        *slot = Some(root.type_name.as_str().to_owned());
     }
 }
 
@@ -839,7 +839,7 @@ fn apply_root_op_owned(
             root.operation_type.as_str()
         )));
     } else {
-        *slot = Some(String::from(root.named_type.value));
+        *slot = Some(String::from(root.type_name.value));
     }
 }
 
@@ -1014,14 +1014,14 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
-            let interfaces = if o.implements.len() <= 1 {
-                o.implements
+            let interfaces = if o.interfaces.len() <= 1 {
+                o.interfaces
                     .into_iter()
                     .map(|i| String::from(i.value))
                     .collect()
             } else {
-                let mut interfaces = Vec::with_capacity(o.implements.len());
-                for iface in o.implements {
+                let mut interfaces = Vec::with_capacity(o.interfaces.len());
+                for iface in o.interfaces {
                     if interfaces
                         .iter()
                         .any(|existing: &String| existing == iface.as_str())
@@ -1074,14 +1074,14 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
-            let interfaces = if i.implements.len() <= 1 {
-                i.implements
+            let interfaces = if i.interfaces.len() <= 1 {
+                i.interfaces
                     .into_iter()
                     .map(|iface| String::from(iface.value))
                     .collect()
             } else {
-                let mut interfaces = Vec::with_capacity(i.implements.len());
-                for iface in i.implements {
+                let mut interfaces = Vec::with_capacity(i.interfaces.len());
+                for iface in i.interfaces {
                     if interfaces
                         .iter()
                         .any(|existing: &String| existing == iface.as_str())
@@ -1305,7 +1305,7 @@ fn apply_type_extension(
             );
         }
         (TypeDef::Object(o), ast::TypeExtension::Object(e)) => {
-            for iface in e.implements {
+            for iface in e.interfaces {
                 if o.interfaces.iter().any(|i| i == iface.as_str()) {
                     errors.push(GraphQLError::new(format!(
                         "Type \"{name}\" already implements \"{}\". It cannot also be implemented in this type extension.",
@@ -1339,7 +1339,7 @@ fn apply_type_extension(
             );
         }
         (TypeDef::Interface(i), ast::TypeExtension::Interface(e)) => {
-            for iface in e.implements {
+            for iface in e.interfaces {
                 if i.interfaces
                     .iter()
                     .any(|existing_i| existing_i == iface.as_str())
@@ -1572,11 +1572,11 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
-            let interfaces = if o.implements.len() <= 1 {
-                o.implements.iter().map(|i| i.as_str().to_owned()).collect()
+            let interfaces = if o.interfaces.len() <= 1 {
+                o.interfaces.iter().map(|i| i.as_str().to_owned()).collect()
             } else {
-                let mut interfaces = Vec::with_capacity(o.implements.len());
-                for iface in &o.implements {
+                let mut interfaces = Vec::with_capacity(o.interfaces.len());
+                for iface in &o.interfaces {
                     let iname = iface.as_str();
                     if interfaces.iter().any(|existing: &String| existing == iname) {
                         errors.push(GraphQLError::new(format!(
@@ -1621,14 +1621,14 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
-            let interfaces = if i.implements.len() <= 1 {
-                i.implements
+            let interfaces = if i.interfaces.len() <= 1 {
+                i.interfaces
                     .iter()
                     .map(|iface| iface.as_str().to_owned())
                     .collect()
             } else {
-                let mut interfaces = Vec::with_capacity(i.implements.len());
-                for iface in &i.implements {
+                let mut interfaces = Vec::with_capacity(i.interfaces.len());
+                for iface in &i.interfaces {
                     let parent = iface.as_str();
                     if interfaces
                         .iter()
@@ -1830,7 +1830,7 @@ fn apply_type_extension_ref(
                 .extend(e.directives.iter().map(convert_applied_directive));
         }
         (TypeDef::Object(o), ast::TypeExtension::Object(e)) => {
-            for iface in &e.implements {
+            for iface in &e.interfaces {
                 let iname = iface.as_str();
                 if o.interfaces.iter().any(|i| i == iname) {
                     errors.push(GraphQLError::new(format!(
@@ -1861,7 +1861,7 @@ fn apply_type_extension_ref(
                 .extend(e.directives.iter().map(convert_applied_directive));
         }
         (TypeDef::Interface(i), ast::TypeExtension::Interface(e)) => {
-            for iface in &e.implements {
+            for iface in &e.interfaces {
                 let iname = iface.as_str();
                 if i.interfaces.iter().any(|existing_i| existing_i == iname) {
                     errors.push(GraphQLError::new(format!(

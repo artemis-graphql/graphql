@@ -61,6 +61,7 @@ pub mod validation;
 pub mod value;
 
 pub use artemis_parser::ParseOptions;
+pub use artemis_parser::SourceLocation;
 pub use cache::{
     DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DocumentCache, DocumentCacheConfig, DocumentCacheStats,
@@ -68,7 +69,7 @@ pub use cache::{
 };
 pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
-pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
+pub use error::{ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
 pub use executor::{
     DEFAULT_MAX_COMMENTS, DEFAULT_MAX_SOURCE_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_PARSE_OPTIONS,
     ExecutionRequest, ExecutionResponse, OPERATION_NOT_ALLOWED_CODE, OperationTypes,

@@ -84,7 +84,7 @@ pub use futures_core::Stream;
 
 use crate::coerce::coerce_argument_values;
 use crate::dispatch::{BatchDispatcher, DispatchDriver};
-use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
+use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{
     EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
     RootFieldLocal, ValueInput, collect_fields, execute_operation_body,
@@ -849,7 +849,7 @@ struct Subscription<S> {
     /// no resolver maps it, so the default property resolver yields it.
     root_field: String,
     root_response_name: String,
-    root_location: Option<ErrorLocation>,
+    root_location: Option<SourceLocation>,
     /// Whether the event itself is the root field's value or `parent` for a
     /// custom root field resolver.
     root_event_mode: RootEventMode,
@@ -2106,7 +2106,7 @@ fn resolve_subscription_root_meta<'d>(
     };
     let field_node = nodes[0];
     let field_name = field_node.name.as_str();
-    let location = source.map(|s| ErrorLocation::from_span(s, field_node.span));
+    let location = source.map(|s| SourceLocation::from_span(s, field_node.span));
     let has_field_resolver = |registry: &crate::ResolverRegistry| {
         registry.get_field(&root_type.name, field_name).is_some()
     };
@@ -2129,7 +2129,7 @@ fn resolve_subscription_root_meta<'d>(
 struct RootFieldInfo {
     root_field: String,
     root_response_name: String,
-    root_location: Option<ErrorLocation>,
+    root_location: Option<SourceLocation>,
     root_event_mode: RootEventMode,
     compiled_plan: Option<CompiledSubPlan>,
 }

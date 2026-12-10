@@ -16,7 +16,7 @@ use crate::coerce::{
     serialize_leaf_value_owned,
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
-use crate::error::{ErrorLocation, ErrorSink, GraphQLError, PathSegment};
+use crate::error::{ErrorSink, GraphQLError, PathSegment, SourceLocation};
 use crate::incremental::{IncrementalParts, ListStreamResolver};
 use crate::instrumentation::{
     DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteContext, ExecuteControl,
@@ -71,21 +71,21 @@ pub const DEFAULT_MAX_COMMENTS: usize = 1_000;
 /// Unlike [`ast::ParseOptions::default`] (which leaves source length, token
 /// count, and comment count unbounded for general SDL / tooling use), request
 /// execution bounds every parser dimension by default:
-/// - `max_source_length`: `Some(DEFAULT_MAX_SOURCE_LENGTH)` (`1 MiB`)
+/// - `max_source_bytes`: `Some(DEFAULT_MAX_SOURCE_LENGTH)` (`1 MiB`)
 /// - `max_tokens`: `Some(DEFAULT_MAX_TOKENS)` (`15,000`)
 /// - `max_comments`: `Some(DEFAULT_MAX_COMMENTS)` (`1,000`)
-/// - `max_depth`: `256`
+/// - `max_nesting_depth`: `256`
 /// - `max_errors`: `100`
 /// - `allow_empty_selection_sets`: `true`
 ///
 /// Override per request via [`ExecutionRequest::parse_options`].
 pub const DEFAULT_PARSE_OPTIONS: ast::ParseOptions = ast::ParseOptions {
-    max_depth: 256,
+    max_nesting_depth: 256,
     max_errors: 100,
     allow_empty_selection_sets: true,
     max_tokens: Some(DEFAULT_MAX_TOKENS),
     max_comments: Some(DEFAULT_MAX_COMMENTS),
-    max_source_length: Some(DEFAULT_MAX_SOURCE_LENGTH),
+    max_source_bytes: Some(DEFAULT_MAX_SOURCE_LENGTH),
 };
 
 /// Request parameters for executing a GraphQL document against a [`Schema`].
@@ -816,7 +816,7 @@ impl ExecutionRequest {
     /// Configure the parser limits and grammar options used when parsing
     /// [`ExecutionRequest::query`] (default [`DEFAULT_PARSE_OPTIONS`]).
     ///
-    /// Exceeding any configured limit (`max_source_length`, `max_tokens`,
+    /// Exceeding any configured limit (`max_source_bytes`, `max_tokens`,
     /// `max_comments`, `max_depth`) aborts parsing and returns a normal GraphQL
     /// request error before validation or execution.
     pub fn parse_options(mut self, options: ast::ParseOptions) -> Self {
@@ -2142,8 +2142,8 @@ impl<'a> ExecCtx<'a> {
         self.errors.push(err);
     }
 
-    pub(crate) fn location(&self, span: ast::Span) -> Option<ErrorLocation> {
-        self.source.map(|s| ErrorLocation::from_span(s, span))
+    pub(crate) fn location(&self, span: ast::Span) -> Option<SourceLocation> {
+        self.source.map(|s| SourceLocation::from_span(s, span))
     }
 
     #[inline]
@@ -3678,7 +3678,7 @@ fn collect_fields_inner<'a, S: std::hash::BuildHasher>(
                     if !should_include_directives(schema, variables, source, &spread.directives) {
                         continue;
                     }
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if !visited_frags.insert(fname) {
                         continue;
                     }
@@ -4025,7 +4025,7 @@ fn collect_compiled_fields_inner<'a>(
                     ) {
                         continue;
                     }
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if !visited_frags.insert(fname) {
                         continue;
                     }
@@ -4483,7 +4483,7 @@ fn execute_selection_set_step<'a>(
         if ss.selections.len() == 1
             && let ast::Selection::FragmentSpread(spread) = &ss.selections[0]
             && spread.directives.is_empty()
-            && let Some(&frag) = ctx.fragments.get(spread.fragment_name.as_str())
+            && let Some(&frag) = ctx.fragments.get(spread.name.as_str())
             && does_fragment_type_apply(ctx.schema, object_type, frag.type_condition.as_str())
         {
             ss = &frag.selection_set;
@@ -7255,7 +7255,7 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
 /// borrows) so they can run as soon as the field's resolver completes.
 struct PendingFieldEnd<'a> {
     ends: DeferredFieldEnds,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     field_def: &'a FieldDef,
     response_name: &'a str,
     has_custom_resolver: bool,
@@ -7269,7 +7269,7 @@ struct WrappedFieldEntry<'a> {
     named_return_type: Option<&'a TypeDef>,
     leaf_kind: LeafKind<'a>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     base: WrappedFieldBase<'a>,
 }
 
@@ -7671,7 +7671,7 @@ struct WrappedFieldTemplate<'a> {
     named_return_type: Option<&'a TypeDef>,
     leaf_kind: LeafKind<'a>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     is_introspection: bool,
     resolver: Option<&'a Arc<dyn FieldResolver>>,
 }
@@ -8195,7 +8195,7 @@ fn complete_wrapped_field_result<'a>(
     named_return_type: Option<&'a TypeDef>,
     leaf_kind: LeafKind<'a>,
     precompiled_children: Option<&CompiledSelection<'a>>,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
     resolved: Result<ResolvedValue, crate::error::FieldError>,
@@ -11104,7 +11104,7 @@ impl<'a> CompiledItemPlan<'a> {
                     ))
                     .with_path(make_path(abs_idx));
                     if let Some(src) = source {
-                        err = err.with_location(crate::error::ErrorLocation::from_span(src, span));
+                        err = err.with_location(crate::error::SourceLocation::from_span(src, span));
                     }
                     errors.push(err);
                     first_failed.get_or_insert(i);
@@ -11114,7 +11114,7 @@ impl<'a> CompiledItemPlan<'a> {
             match serialize_leaf_value_owned(type_def, item) {
                 Ok(val) => *slot = val,
                 Err(err) => {
-                    let loc = source.map(|src| crate::error::ErrorLocation::from_span(src, span));
+                    let loc = source.map(|src| crate::error::SourceLocation::from_span(src, span));
                     errors.push(err.into_graphql_error(loc, make_path(abs_idx)));
                     if *item_non_null {
                         first_failed.get_or_insert(i);

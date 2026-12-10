@@ -94,7 +94,7 @@ pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
         let mut err = crate::error::GraphQLError::new(message);
         if let Some(source) = ctx.source {
             for span in spans {
-                err = err.with_location(crate::error::ErrorLocation::from_span(source, span));
+                err = err.with_location(crate::error::SourceLocation::from_span(source, span));
             }
         }
         ctx.errors.push(err);
@@ -123,7 +123,7 @@ fn collect_used_fragments<'a>(
                     stack.push(&inline.selection_set);
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    let name = spread.fragment_name.as_str();
+                    let name = spread.name.as_str();
                     if out.insert(name)
                         && let Some(entry) = fragments.get(name)
                     {

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::diagnostics::Diagnostics;
-use crate::error::{ErrorKind, ParseError};
+use crate::error::{ParseError, ParseErrorKind};
 use crate::span::Span;
 
 /// A lexical error, built only if someone will read it.
@@ -12,7 +12,7 @@ use crate::span::Span;
 /// `None` means the lexer met an error but was told not to build it: the
 /// parser's error list is full (`spec/Diagnostics.tla`), or the string literal
 /// it is in already holds its first error (`spec/StringScan.tla`). Building a
-/// [`ParseError`] computes its [`crate::Location`] by scanning the source, so
+/// [`ParseError`] computes its [`crate::SourceLocation`] by scanning the source, so
 /// building errors nobody reads made error-heavy documents quadratic.
 type LexError = Option<Box<ParseError>>;
 
@@ -92,8 +92,8 @@ impl TokenKind {
         )
     }
 
-    /// Return a human-readable description of this token kind for diagnostics.
-    pub const fn description(self) -> &'static str {
+    /// Return a human-readable representation of this token kind for error messages.
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bang => "'!'",
             Self::Dollar => "'$'",
@@ -121,7 +121,7 @@ impl TokenKind {
 
 impl fmt::Display for TokenKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.description())
+        f.write_str(self.as_str())
     }
 }
 
@@ -146,9 +146,9 @@ impl<'src> Token<'src> {
     pub fn decode_string(&self, source: &'src str) -> Result<Cow<'src, str>, ParseError> {
         match self.kind {
             TokenKind::String => decode_single_line_string(self.text, self.span, source),
-            TokenKind::BlockString => Ok(decode_block_string_cow(self.text)),
+            TokenKind::BlockString => Ok(decode_block_string(self.text)),
             _ => Err(ParseError::new(
-                ErrorKind::InvalidSyntax,
+                ParseErrorKind::InvalidSyntax,
                 format!("expected string token, found {}", self.kind),
                 self.span,
                 source,
@@ -417,20 +417,11 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// Create a new lexer enforcing a maximum number of comments.
+    /// Set the maximum number of `#` comments allowed before aborting lexing.
     #[inline]
-    pub const fn with_max_comments(source: &'src str, max_comments: Option<usize>) -> Self {
-        Self {
-            source,
-            bytes: source.as_bytes(),
-            pos: 0,
-            comment_count: 0,
-            max_comments: match max_comments {
-                Some(limit) => limit,
-                None => usize::MAX,
-            },
-            report: true,
-        }
+    pub const fn max_comments(mut self, max_comments: usize) -> Self {
+        self.max_comments = max_comments;
+        self
     }
 
     /// Return the number of `#` comments encountered so far.
@@ -457,14 +448,27 @@ impl<'src> Lexer<'src> {
         self.report = diag.wants();
     }
 
-    /// Build a lexical error if `report`, else return `None` without building
-    /// it (see [`LexError`]).
+    /// Build a lexical error if `self.report` is `true`, else return `None`
+    /// without building it (see [`LexError`]).
     #[cold]
     #[inline(never)]
     fn error<M: Into<String>>(
         &self,
+        kind: ParseErrorKind,
+        span: Span,
+        message: impl FnOnce() -> M,
+    ) -> LexError {
+        self.error_if(self.report, kind, span, message)
+    }
+
+    /// Build a lexical error if `report` is `true`, else return `None` without
+    /// building it (see [`LexError`]).
+    #[cold]
+    #[inline(never)]
+    fn error_if<M: Into<String>>(
+        &self,
         report: bool,
-        kind: ErrorKind,
+        kind: ParseErrorKind,
         span: Span,
         message: impl FnOnce() -> M,
     ) -> LexError {
@@ -563,7 +567,7 @@ impl<'src> Lexer<'src> {
             let text = if kind == TokenKind::Spread {
                 "..."
             } else {
-                &self.source[span.as_range()]
+                &self.source[span.to_range()]
             };
             return Ok(Token { kind, span, text });
         }
@@ -760,7 +764,7 @@ impl<'src> Lexer<'src> {
         self.pos = self.bytes.len();
         diag.raise(|| {
             ParseError::new(
-                ErrorKind::TokenLimitExceeded,
+                ParseErrorKind::TokenLimitExceeded,
                 format!("document contains more than {limit} tokens; parsing aborted"),
                 span,
                 self.source,
@@ -809,7 +813,7 @@ impl<'src> Lexer<'src> {
             let limit = self.max_comments;
             self.pos = len;
             let span = Span::from_usize(comment_start, comment_start + 1);
-            let err = self.error(self.report, ErrorKind::CommentLimitExceeded, span, || {
+            let err = self.error(ParseErrorKind::CommentLimitExceeded, span, || {
                 format!("document contains more than {limit} comments; parsing aborted")
             });
             return Err(CommentError::Limit(err, span));
@@ -825,8 +829,7 @@ impl<'src> Lexer<'src> {
                 let start = pos;
                 self.pos = pos + 1;
                 return Err(CommentError::Invalid(self.error(
-                    self.report,
-                    ErrorKind::UnexpectedCharacter,
+                    ParseErrorKind::UnexpectedCharacter,
                     Span::from_usize(start, self.pos),
                     || format!("invalid control character U+{b:04X} inside comment"),
                 )));
@@ -843,24 +846,21 @@ impl<'src> Lexer<'src> {
         if self.bytes.get(start..start + 2) == Some(b"..") {
             self.pos = start + 2;
             Err(self.error(
-                self.report,
-                ErrorKind::UnexpectedCharacter,
+                ParseErrorKind::UnexpectedCharacter,
                 Span::from_usize(start, self.pos),
                 || "unexpected \"..\", did you mean \"...\"?",
             ))
         } else if self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
             self.pos = start + 1;
             Err(self.error(
-                self.report,
-                ErrorKind::InvalidNumber,
+                ParseErrorKind::InvalidNumber,
                 Span::from_usize(start, self.pos),
                 || "invalid number, expected digit before '.'",
             ))
         } else {
             self.pos = start + 1;
             Err(self.error(
-                self.report,
-                ErrorKind::UnexpectedCharacter,
+                ParseErrorKind::UnexpectedCharacter,
                 Span::from_usize(start, self.pos),
                 || "unexpected character '.'",
             ))
@@ -871,8 +871,7 @@ impl<'src> Lexer<'src> {
     #[inline(never)]
     fn lex_single_quote_error(&self, start: usize) -> Result<(TokenKind, Span), LexError> {
         Err(self.error(
-            self.report,
-            ErrorKind::UnexpectedCharacter,
+            ParseErrorKind::UnexpectedCharacter,
             Span::from_usize(start, start + 1),
             || "unexpected single quote character ('), did you mean to use a double quote (\")?",
         ))
@@ -884,8 +883,7 @@ impl<'src> Lexer<'src> {
         let ch = self.source[start..].chars().next().unwrap_or('\0');
         self.pos = start + ch.len_utf8();
         Err(self.error(
-            self.report,
-            ErrorKind::UnexpectedCharacter,
+            ParseErrorKind::UnexpectedCharacter,
             Span::from_usize(start, self.pos),
             || format!("unexpected character {}", format_char_for_error(ch)),
         ))
@@ -905,8 +903,7 @@ impl<'src> Lexer<'src> {
         if pos >= len || !bytes[pos].is_ascii_digit() {
             self.pos = pos;
             return Err(self.error(
-                self.report,
-                ErrorKind::InvalidNumber,
+                ParseErrorKind::InvalidNumber,
                 Span::from_usize(pos, (pos + 1).min(len)),
                 || "invalid number, expected digit after '-'",
             ));
@@ -921,8 +918,7 @@ impl<'src> Lexer<'src> {
                 }
                 self.pos = pos;
                 return Err(self.error(
-                    self.report,
-                    ErrorKind::InvalidNumber,
+                    ParseErrorKind::InvalidNumber,
                     Span::from_usize(err_pos, pos),
                     || "invalid number, unexpected digit after '0'",
                 ));
@@ -941,8 +937,7 @@ impl<'src> Lexer<'src> {
             if pos >= len || !bytes[pos].is_ascii_digit() {
                 self.pos = pos;
                 return Err(self.error(
-                    self.report,
-                    ErrorKind::InvalidNumber,
+                    ParseErrorKind::InvalidNumber,
                     Span::from_usize(pos, (pos + 1).min(len)),
                     || "invalid number, expected digit after '.'",
                 ));
@@ -963,8 +958,7 @@ impl<'src> Lexer<'src> {
             if pos >= len || !bytes[pos].is_ascii_digit() {
                 self.pos = pos;
                 return Err(self.error(
-                    self.report,
-                    ErrorKind::InvalidNumber,
+                    ParseErrorKind::InvalidNumber,
                     Span::from_usize(pos, (pos + 1).min(len)),
                     || "invalid number, expected digit in exponent",
                 ));
@@ -983,8 +977,7 @@ impl<'src> Lexer<'src> {
             pos += 1;
             self.pos = pos;
             return Err(self.error(
-                self.report,
-                ErrorKind::InvalidNumber,
+                ParseErrorKind::InvalidNumber,
                 Span::from_usize(err_start, pos),
                 || {
                     format!(
@@ -1040,12 +1033,12 @@ impl<'src> Lexer<'src> {
 
         loop {
             // Each arm consumes input, then names the event and its error. The
-            // error is built (by `self.error`) only if `scan.builds(..)`.
+            // error is built (by `self.error_if`) only if `literal.builds(..)`.
             let (event, err) = if self.pos >= len {
                 let span = Span::from_usize(self.pos, self.pos);
-                let err = self.error(
+                let err = self.error_if(
                     literal.builds(self.report),
-                    ErrorKind::UnterminatedString,
+                    ParseErrorKind::UnterminatedString,
                     span,
                     || "unterminated string literal",
                 );
@@ -1066,9 +1059,9 @@ impl<'src> Lexer<'src> {
                     }
                     b'\n' | b'\r' => {
                         let span = Span::from_usize(self.pos, self.pos);
-                        let err = self.error(
+                        let err = self.error_if(
                             literal.builds(self.report),
-                            ErrorKind::UnterminatedString,
+                            ParseErrorKind::UnterminatedString,
                             span,
                             || "unterminated string literal",
                         );
@@ -1082,9 +1075,9 @@ impl<'src> Lexer<'src> {
                     _ => {
                         let bad_start = self.pos;
                         self.pos += 1;
-                        let err = self.error(
+                        let err = self.error_if(
                             literal.builds(self.report),
-                            ErrorKind::UnexpectedCharacter,
+                            ParseErrorKind::UnexpectedCharacter,
                             Span::from_usize(bad_start, self.pos),
                             || format!("invalid character U+{b:04X} within string"),
                         );
@@ -1118,9 +1111,9 @@ impl<'src> Lexer<'src> {
         let esc_start = self.pos;
         self.pos += 1;
         if self.pos >= self.bytes.len() || matches!(self.bytes[self.pos], b'\n' | b'\r') {
-            return EscapeOutcome::Unterminated(self.error(
+            return EscapeOutcome::Unterminated(self.error_if(
                 report,
-                ErrorKind::UnterminatedString,
+                ParseErrorKind::UnterminatedString,
                 Span::from_usize(self.pos, self.pos),
                 || "unterminated string literal",
             ));
@@ -1141,9 +1134,9 @@ impl<'src> Lexer<'src> {
             _ => {
                 let ch = self.source[self.pos..].chars().next().unwrap_or('\0');
                 self.pos += ch.len_utf8();
-                EscapeOutcome::Error(self.error(
+                EscapeOutcome::Error(self.error_if(
                     report,
-                    ErrorKind::InvalidEscape,
+                    ParseErrorKind::InvalidEscape,
                     Span::from_usize(esc_start, self.pos),
                     || format!("invalid escape sequence '\\{ch}'"),
                 ))
@@ -1174,9 +1167,9 @@ impl<'src> Lexer<'src> {
             }
 
             if self.pos >= len || bytes[self.pos] != b'}' {
-                return Err(self.error(
+                return Err(self.error_if(
                     report,
-                    ErrorKind::InvalidEscape,
+                    ParseErrorKind::InvalidEscape,
                     Span::from_usize(esc_start, self.pos),
                     || "invalid Unicode escape sequence, expected '}'",
                 ));
@@ -1185,9 +1178,9 @@ impl<'src> Lexer<'src> {
             self.pos += 1; // consume '}'
 
             if digits_start == digits_end || overflow || char::from_u32(value).is_none() {
-                return Err(self.error(
+                return Err(self.error_if(
                     report,
-                    ErrorKind::InvalidEscape,
+                    ParseErrorKind::InvalidEscape,
                     Span::from_usize(esc_start, self.pos),
                     || {
                         format!(
@@ -1202,9 +1195,9 @@ impl<'src> Lexer<'src> {
 
         // Fixed-width \uXXXX
         let Some(code_unit) = self.read_hex4() else {
-            return Err(self.error(
+            return Err(self.error_if(
                 report,
-                ErrorKind::InvalidEscape,
+                ParseErrorKind::InvalidEscape,
                 Span::from_usize(esc_start, self.pos),
                 || "invalid Unicode escape sequence, expected 4 hex digits",
             ));
@@ -1222,18 +1215,18 @@ impl<'src> Lexer<'src> {
                 }
                 self.pos = saved;
             }
-            return Err(self.error(
+            return Err(self.error_if(
                 report,
-                ErrorKind::InvalidEscape,
+                ParseErrorKind::InvalidEscape,
                 Span::from_usize(esc_start, self.pos),
                 || format!("unpaired high surrogate '\\u{code_unit:04X}'"),
             ));
         }
 
         if (0xDC00..=0xDFFF).contains(&code_unit) {
-            return Err(self.error(
+            return Err(self.error_if(
                 report,
-                ErrorKind::InvalidEscape,
+                ParseErrorKind::InvalidEscape,
                 Span::from_usize(esc_start, self.pos),
                 || format!("unpaired low surrogate '\\u{code_unit:04X}'"),
             ));
@@ -1309,8 +1302,7 @@ impl<'src> Lexer<'src> {
     fn unterminated_block_string(&self, pos: usize) -> Result<(TokenKind, Span), LexError> {
         let span = Span::from_usize(pos, pos);
         Err(self.error(
-            self.report,
-            ErrorKind::UnterminatedString,
+            ParseErrorKind::UnterminatedString,
             span,
             || "unterminated block string literal",
         ))
@@ -1325,8 +1317,7 @@ impl<'src> Lexer<'src> {
         let bad_b = bytes[bad_start];
         self.pos += 1;
         let first_error = self.error(
-            self.report,
-            ErrorKind::UnexpectedCharacter,
+            ParseErrorKind::UnexpectedCharacter,
             Span::from_usize(bad_start, self.pos),
             || format!("invalid character U+{bad_b:04X} within block string"),
         );
@@ -1367,7 +1358,7 @@ pub(crate) fn decode_single_line_string<'src>(
         .and_then(|s| s.strip_suffix('"'))
         .ok_or_else(|| {
             ParseError::new(
-                ErrorKind::UnterminatedString,
+                ParseErrorKind::UnterminatedString,
                 "unterminated string literal",
                 span,
                 source,
@@ -1417,7 +1408,7 @@ fn decode_escape(
     let len = bytes.len();
     if i >= len {
         return Err(ParseError::new(
-            ErrorKind::InvalidEscape,
+            ParseErrorKind::InvalidEscape,
             "incomplete escape sequence",
             span,
             source,
@@ -1463,7 +1454,7 @@ fn decode_escape(
         }
         _ => {
             return Err(ParseError::new(
-                ErrorKind::InvalidEscape,
+                ParseErrorKind::InvalidEscape,
                 "invalid escape sequence",
                 span,
                 source,
@@ -1504,7 +1495,7 @@ fn decode_unicode_escape(
 
     let ch = char::from_u32(code_point).ok_or_else(|| {
         ParseError::new(
-            ErrorKind::InvalidEscape,
+            ParseErrorKind::InvalidEscape,
             "invalid Unicode scalar value",
             span,
             source,
@@ -1563,7 +1554,7 @@ pub fn dedent_block_string_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
 /// Decode a GraphQL block string literal (including outer `"""` delimiters)
 /// according to the specification `BlockStringValue` algorithm, borrowing when
 /// possible to avoid allocations for single-line block strings.
-pub(crate) fn decode_block_string_cow(raw: &str) -> Cow<'_, str> {
+pub(crate) fn decode_block_string(raw: &str) -> Cow<'_, str> {
     let inner = raw
         .strip_prefix("\"\"\"")
         .and_then(|s| s.strip_suffix("\"\"\""))
