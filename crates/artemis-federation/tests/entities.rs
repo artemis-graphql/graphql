@@ -94,9 +94,9 @@ impl std::future::Future for YieldOnce {
 fn build(rec: &Arc<Recording>) -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_resolver("A", Arc::clone(rec))
-        .entity_resolver("B", Arc::clone(rec) as Arc<dyn EntityResolver>)
-        .entity_resolver_fn("Node", |_ctx, rep| {
+        .entity_resolver_impl("A", Arc::clone(rec))
+        .entity_resolver_impl("B", Arc::clone(rec) as Arc<dyn EntityResolver>)
+        .sync_entity_resolver("Node", |_ctx, rep| {
             let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
             Ok(if id.starts_with('1') {
                 Value::object([
@@ -115,7 +115,7 @@ fn build(rec: &Arc<Recording>) -> Subgraph {
                 Value::object([("id", Value::from(id))])
             })
         })
-        .entity_resolver("N1", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
         .build()
         .unwrap_or_else(|e| panic!("{e}"))
 }
@@ -305,7 +305,7 @@ fn per_representation_errors_do_not_fail_the_batch() {
 fn single_type(resolver: impl EntityResolver + 'static) -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_resolver("A", resolver)
+        .entity_resolver_impl("A", resolver)
         .build()
         .unwrap()
 }
@@ -437,10 +437,11 @@ fn entity_context_exposes_request_data() {
     struct Tenant(&'static str);
     let subgraph = SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_resolver_fn("A", |ctx, rep| {
-            let tenant = ctx.data::<Tenant>().map_or("none", |t| t.0);
+        .sync_entity_resolver("A", |ctx, rep| {
+            let tenant = ctx.data_opt::<Tenant>().map_or("none", |t| t.0);
             assert_eq!(ctx.type_name, "A");
-            assert!(ctx.schema.get_type("A").is_some());
+            assert_eq!(rep.type_name(), "A");
+            assert!(ctx.schema.type_def("A").is_some());
             let mut fields = rep.into_fields();
             fields.insert("name".to_owned(), Value::from(tenant));
             Ok(Value::Object(fields))
@@ -450,7 +451,7 @@ fn entity_context_exposes_request_data() {
     let req = artemis_core::ExecutionRequest::new(
         r#"{ _entities(representations: [{ __typename: "A", id: "1" }]) { ... on A { name } } }"#,
     )
-    .with_data(Tenant("acme"));
+    .data(Tenant("acme"));
     let response = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
@@ -465,10 +466,10 @@ fn entity_context_exposes_request_data() {
 fn async_batch_resolver_with_dataloader_style_keys() {
     let subgraph = SubgraphBuilder::new()
         .add_sdl(SDL)
-        .entity_batch_resolver_fn("A", |ctx, reps| {
+        .async_entity_batch_resolver("A", |ctx, reps| {
             let key = ctx
                 .schema
-                .get_type("A")
+                .type_def("A")
                 .map(|_| artemis_federation::FieldSet::parse("id").unwrap())
                 .unwrap();
             let keys: Vec<Value> = reps.iter().map(|r| r.key(&key).unwrap()).collect();

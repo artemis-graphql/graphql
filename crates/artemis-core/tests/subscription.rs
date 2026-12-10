@@ -17,11 +17,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE;
 use artemis_core::{
     BatchDispatcher, BoxFuture, EventContext, EventScope, ExecutionId, ExecutionInfo,
     ExecutionRequest, ExecutionResponse, FieldError, FieldInstrumentationContext, GraphQLError,
-    Instrumentation, MaxComplexityInstrumentation, MaxDepthInstrumentation, RequestData,
-    SUBSCRIPTION_NEEDS_STREAM, Schema, SchemaBuilder, Value, execute, subscription,
+    Instrumentation, MaxComplexityInstrumentation, MaxDepthInstrumentation, RequestData, Schema,
+    SchemaBuilder, Value, execute, subscription,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use support::subscribe;
@@ -59,7 +60,10 @@ fn schema_with(sources: Arc<Mutex<Vec<support::Receiver>>>) -> Schema {
         .sync_subscription("Subscription", "maybeTick", move |_| t2())
         .sync_subscription("Subscription", "count", move |_| t3())
         .sync_resolver("Tick", "label", |ctx| {
-            let prefix = ctx.arg("prefix").and_then(Value::as_str).unwrap_or("");
+            let prefix = ctx
+                .arg_value("prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let n = ctx.parent.as_object().and_then(|o| o.get("n")).cloned();
             Ok(match n {
                 Some(Value::Int(n)) => Value::from(format!("{prefix}{n}")),
@@ -314,7 +318,7 @@ async fn dropping_a_stream_mid_execution_cancels_the_execution_and_drops_the_sou
     let hooks = Arc::new(ExecHooks::default());
     let mut stream = subscribe(
         &schema,
-        ExecutionRequest::new("subscription { slow }").with_instrumentation(hooks.clone()),
+        ExecutionRequest::new("subscription { slow }").instrumentation(hooks.clone()),
     )
     .await
     .unwrap();
@@ -351,8 +355,8 @@ async fn subscribe_resolver_sees_coerced_arguments_and_variables() {
     let schema = SchemaBuilder::new()
         .add_sdl(SDL)
         .sync_subscription("Subscription", "tick", move |ctx| {
-            let from = ctx.arg("from").and_then(Value::as_i64).unwrap();
-            let step = ctx.arg("step").and_then(Value::as_i64).unwrap();
+            let from = ctx.arg_value("from").and_then(Value::as_i64).unwrap();
+            let step = ctx.arg_value("step").and_then(Value::as_i64).unwrap();
             seen2.lock().unwrap().push((from, step, ctx.path.to_vec()));
             Ok(subscription::event_stream(subscription::iter(
                 (0..2).map(move |i| Ok(tick(from + i * step))),
@@ -427,7 +431,7 @@ async fn each_event_is_its_own_execution_for_instrumentation() {
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("subscription { tick(step: 1) { n } }")
-            .with_instrumentation(hooks.clone()),
+            .instrumentation(hooks.clone()),
     )
     .await
     .unwrap();
@@ -456,7 +460,7 @@ async fn depth_and_complexity_limits_reject_the_subscription() {
     let err = subscribe(
         &schema,
         ExecutionRequest::new("subscription { tick(step: 1) { n } }")
-            .with_instrumentation(Arc::new(MaxDepthInstrumentation::new(1))),
+            .instrumentation(Arc::new(MaxDepthInstrumentation::new(1))),
     )
     .await
     .unwrap_err();
@@ -465,7 +469,7 @@ async fn depth_and_complexity_limits_reject_the_subscription() {
     let err = subscribe(
         &schema,
         ExecutionRequest::new("subscription { tick(step: 1) { n label doubled } }")
-            .with_instrumentation(Arc::new(MaxComplexityInstrumentation::new(2))),
+            .instrumentation(Arc::new(MaxComplexityInstrumentation::new(2))),
     )
     .await
     .unwrap_err();
@@ -578,7 +582,7 @@ async fn dataloaders_batch_within_an_event_and_are_fresh_per_event() {
     });
     let mut stream = subscribe(
         &schema,
-        ExecutionRequest::new("subscription { group { id name } }").with_event_scope(scope.clone()),
+        ExecutionRequest::new("subscription { group { id name } }").event_scope(scope.clone()),
     )
     .await
     .unwrap();
@@ -609,8 +613,8 @@ async fn without_an_event_scope_the_request_dispatcher_is_shared_by_events() {
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("subscription { group { id name } }")
-            .with_data_arc(Arc::clone(&registry))
-            .with_dispatcher(Arc::new(Dispatch(registry))),
+            .data_arc(Arc::clone(&registry))
+            .dispatcher(Arc::new(Dispatch(registry))),
     )
     .await
     .unwrap();
@@ -632,7 +636,10 @@ async fn execute_rejects_a_subscription_without_subscribing() {
     let response = execute(&schema, ExecutionRequest::new("subscription { count }")).await;
     assert!(response.data.is_none());
     assert_eq!(response.errors.len(), 1);
-    assert_eq!(response.errors[0].message, SUBSCRIPTION_NEEDS_STREAM);
+    assert_eq!(
+        response.errors[0].message,
+        SUBSCRIPTION_NEEDS_STREAM_MESSAGE
+    );
     // The subscribe resolver did not run: the source was never taken.
     tx.close();
     let mut stream = subscribe(&schema, ExecutionRequest::new("subscription { count }"))
@@ -895,7 +902,7 @@ async fn compiled_plan_still_invokes_event_scope_per_event() {
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("subscription { n }")
-            .with_event_scope(Arc::new(CountingScope(Arc::clone(&calls)))),
+            .event_scope(Arc::new(CountingScope(Arc::clone(&calls)))),
     )
     .await
     .unwrap();
@@ -998,8 +1005,8 @@ async fn resolver_only_event_scope_and_inactive_dispatcher_are_skipped_for_compi
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("subscription { n }")
-            .with_event_scope(Arc::new(ResolverOnlyScope(Arc::clone(&scope_calls))))
-            .with_dispatcher(Arc::new(InactiveDispatcher(Arc::clone(&pending_checks)))),
+            .event_scope(Arc::new(ResolverOnlyScope(Arc::clone(&scope_calls))))
+            .dispatcher(Arc::new(InactiveDispatcher(Arc::clone(&pending_checks)))),
     )
     .await
     .unwrap();

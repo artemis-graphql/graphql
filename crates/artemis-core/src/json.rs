@@ -23,7 +23,7 @@
 //! The decoder never produces [`Value::Enum`]. It rejects everything
 //! RFC 8259 does not allow (trailing commas, comments, leading zeros, lone
 //! surrogates in `\u` escapes, unescaped control characters, trailing
-//! content) and limits nesting depth ([`DEFAULT_MAX_DEPTH`]) so hostile
+//! content) and limits nesting depth ([`DEFAULT_MAX_NESTING`]) so hostile
 //! input cannot exhaust the stack.
 //!
 //! ```
@@ -46,7 +46,7 @@ use crate::map::OrderedMap;
 use crate::value::Value;
 
 /// Default maximum nesting depth of arrays and objects accepted by [`parse`].
-pub const DEFAULT_MAX_DEPTH: usize = 128;
+pub const DEFAULT_MAX_NESTING: usize = 128;
 
 /// A JSON syntax error: what went wrong and the byte offset where it was
 /// detected.
@@ -81,13 +81,13 @@ impl fmt::Display for JsonError {
 impl std::error::Error for JsonError {}
 
 /// Parse a complete JSON text into a [`Value`], allowing
-/// [`DEFAULT_MAX_DEPTH`] levels of nesting.
+/// [`DEFAULT_MAX_NESTING`] levels of nesting.
 pub fn parse(input: &str) -> Result<Value, JsonError> {
-    parse_with_max_depth(input, DEFAULT_MAX_DEPTH)
+    parse_with_max_depth(input, DEFAULT_MAX_NESTING)
 }
 
 /// Parse UTF-8 bytes (e.g. an HTTP body) into a [`Value`], allowing
-/// [`DEFAULT_MAX_DEPTH`] levels of nesting.
+/// [`DEFAULT_MAX_NESTING`] levels of nesting.
 pub fn parse_slice(input: &[u8]) -> Result<Value, JsonError> {
     match std::str::from_utf8(input) {
         Ok(s) => parse(s),
@@ -132,7 +132,7 @@ pub enum TopLevel {
 /// [`JsonError`] [`parse_slice`] would report, and `member` may already
 /// have seen the members before it. When the top level is not an object,
 /// `member` is never called and the value is returned as
-/// [`TopLevel::Other`]. Nesting is limited to [`DEFAULT_MAX_DEPTH`], the
+/// [`TopLevel::Other`]. Nesting is limited to [`DEFAULT_MAX_NESTING`], the
 /// top-level object counting as one level.
 ///
 /// ```
@@ -160,7 +160,7 @@ pub fn parse_object_members(
         Ok(s) => s,
         Err(e) => return Err(JsonError::new("invalid UTF-8", e.valid_up_to())),
     };
-    let mut parser = Parser::new(input, DEFAULT_MAX_DEPTH);
+    let mut parser = Parser::new(input, DEFAULT_MAX_NESTING);
     parser.skip_ws();
     let top = if parser.peek() == Some(b'{') {
         parser.object_with(Parser::string_cow, |key, value| member(&key, value))?;
@@ -835,13 +835,13 @@ mod tests {
     #[test]
     fn limits_depth() {
         let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        assert!(parse(&deep(DEFAULT_MAX_DEPTH)).is_ok());
+        assert!(parse(&deep(DEFAULT_MAX_NESTING)).is_ok());
         assert_eq!(
-            err(&deep(DEFAULT_MAX_DEPTH + 1)).message(),
+            err(&deep(DEFAULT_MAX_NESTING + 1)).message(),
             "nesting too deep"
         );
         // Depth is released when containers close, so siblings do not add up.
-        let siblings = format!("[{}]", vec![deep(DEFAULT_MAX_DEPTH - 1); 3].join(","));
+        let siblings = format!("[{}]", vec![deep(DEFAULT_MAX_NESTING - 1); 3].join(","));
         assert!(parse(&siblings).is_ok());
         assert!(parse_with_max_depth("1", 0).is_ok());
         assert!(parse_with_max_depth("{}", 0).is_err());
@@ -1032,10 +1032,10 @@ mod tests {
         assert_eq!((e.message(), e.offset()), ("invalid UTF-8", 2));
         // The top-level object counts towards the depth limit.
         let deep = |n: usize| format!("{{\"a\":{}{}}}", "[".repeat(n), "]".repeat(n));
-        assert!(members(&deep(DEFAULT_MAX_DEPTH - 1)).is_ok());
+        assert!(members(&deep(DEFAULT_MAX_NESTING - 1)).is_ok());
         assert_eq!(
-            members(&deep(DEFAULT_MAX_DEPTH)).unwrap_err(),
-            parse(&deep(DEFAULT_MAX_DEPTH)).unwrap_err()
+            members(&deep(DEFAULT_MAX_NESTING)).unwrap_err(),
+            parse(&deep(DEFAULT_MAX_NESTING)).unwrap_err()
         );
     }
 

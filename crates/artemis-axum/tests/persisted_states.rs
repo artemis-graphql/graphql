@@ -13,8 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse};
 use artemis_core::json;
 use artemis_server::{
-    ApqConfig, OperationManifest, PERSISTED_QUERY_NOT_SUPPORTED_CODE, Server,
-    TrustedOperationsConfig, Value, sha256_hex,
+    ApqConfig, OperationManifest, Server, TrustedOperationsConfig, Value, codes, sha256_hex,
 };
 use axum::Router;
 use axum::body::Body;
@@ -119,7 +118,7 @@ async fn an_empty_query_is_a_request_error_not_an_apq_signal() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body.to_json_string());
         assert_ne!(
             code(&body).as_deref(),
-            Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            Some(codes::PERSISTED_QUERY_NOT_SUPPORTED),
             "{}",
             body.to_json_string()
         );
@@ -133,7 +132,7 @@ async fn an_empty_query_is_a_request_error_not_an_apq_signal() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         code(&body).as_deref(),
-        Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE)
+        Some(codes::PERSISTED_QUERY_NOT_SUPPORTED)
     );
 }
 
@@ -151,7 +150,7 @@ async fn an_empty_query_is_a_request_error_through_the_extractor() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{}", body.to_json_string());
     assert_ne!(
         code(&body).as_deref(),
-        Some(PERSISTED_QUERY_NOT_SUPPORTED_CODE)
+        Some(codes::PERSISTED_QUERY_NOT_SUPPORTED)
     );
 }
 
@@ -165,8 +164,8 @@ async fn the_extractor_refuses_a_persisted_mutation_over_get() {
     }
     let bumps = Arc::new(AtomicUsize::new(0));
     let manifest = OperationManifest::new()
-        .with_operation("bump-op", BUMP)
-        .with_operation("hello-op", "{ hello }");
+        .operation("bump-op", BUMP)
+        .operation("hello-op", "{ hello }");
     let server = builder(&bumps)
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
         .build()
@@ -208,10 +207,7 @@ async fn the_extractor_refuses_an_apq_mutation_over_get() {
         request.execute(&server).await
     }
     let bumps = Arc::new(AtomicUsize::new(0));
-    let server = builder(&bumps)
-        .automatic_persisted_queries(ApqConfig::default())
-        .build()
-        .unwrap();
+    let server = builder(&bumps).apq(ApqConfig::default()).build().unwrap();
     let app: Router = Router::new()
         .route("/graphql", get(handler).post(handler))
         .with_state(server);
@@ -251,10 +247,7 @@ async fn the_extractor_refuses_an_apq_mutation_over_get() {
 #[tokio::test]
 async fn a_mutation_registered_between_the_check_and_execution_is_not_run_over_get() {
     let bumps = Arc::new(AtomicUsize::new(0));
-    let server = builder(&bumps)
-        .automatic_persisted_queries(ApqConfig::default())
-        .build()
-        .unwrap();
+    let server = builder(&bumps).apq(ApqConfig::default()).build().unwrap();
     let ext = format!(
         r#"{{"persistedQuery":{{"version":1,"sha256Hash":"{}"}}}}"#,
         sha256_hex(BUMP.as_bytes())
@@ -412,7 +405,7 @@ mod ws {
         .await;
         assert!(frame.contains(r#""type":"error""#), "{frame}");
         assert!(
-            !frame.contains(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            !frame.contains(codes::PERSISTED_QUERY_NOT_SUPPORTED),
             "{frame}"
         );
     }
@@ -421,7 +414,7 @@ mod ws {
     async fn the_context_hook_runs_before_the_unsupported_answer_over_websocket() {
         let bumps = Arc::new(AtomicUsize::new(0));
         let ws = GraphQLWs::new(builder(&bumps).build().unwrap())
-            .context(|_, _| Err(vec![GraphQLError::new("unauthenticated")]));
+            .on_operation(|_, _| Err(vec![GraphQLError::new("unauthenticated")]));
         let frame = exchange(ws, r#"{"documentId":"x"}"#).await;
         assert!(frame.contains("unauthenticated"), "{frame}");
         // Without a hook the probe is still answered NOT_SUPPORTED.
@@ -431,7 +424,7 @@ mod ws {
         )
         .await;
         assert!(
-            frame.contains(PERSISTED_QUERY_NOT_SUPPORTED_CODE),
+            frame.contains(codes::PERSISTED_QUERY_NOT_SUPPORTED),
             "{frame}"
         );
     }
@@ -460,7 +453,7 @@ async fn an_apq_retry_under_multipart_is_labelled_graphql_response_json() {
     let bumps = Arc::new(AtomicUsize::new(0));
     let server = builder(&bumps)
         .incremental_delivery(true)
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     let service = GraphQL::new(server).multipart(true);

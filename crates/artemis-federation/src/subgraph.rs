@@ -14,8 +14,9 @@ use crate::entity::{
     AnyCoercer, EntitiesResolver, EntityBatchResult, EntityContext, EntityResolver,
     EntityResolverRegistry, Representation,
 };
-use crate::error::{Diagnostic, ErrorCode, FederationError};
-use crate::transform::{SubgraphMetadata, TransformedSubgraph, parse_sdl, transform};
+use crate::error::{Diagnostic, DiagnosticCode, FederationError};
+use crate::metadata::SubgraphMetadata;
+use crate::transform::{TransformedSubgraph, parse_sdl};
 use crate::validate::validate_subgraph;
 
 /// Builds a [`Subgraph`].
@@ -30,7 +31,7 @@ use crate::validate::validate_subgraph;
 ///         type Query { me: User }
 ///         type User @key(fields: "id") { id: ID! name: String }
 ///     "#)
-///     .entity_resolver_fn("User", |_ctx, rep| {
+///     .sync_entity_resolver("User", |_ctx, rep| {
 ///         let id = rep.get("id").cloned().unwrap_or(Value::Null);
 ///         Ok(Value::object([("id", id), ("name", Value::from("Ada"))]))
 ///     })
@@ -80,20 +81,20 @@ impl SubgraphBuilder {
         self
     }
 
-    /// Build from the result of [`transform`](fn@crate::transform) instead of
-    /// transforming SDL at build time, for callers that need the
-    /// [`SubgraphMetadata`] before building (for example to check their
-    /// own registrations against the entities) and would otherwise run the
-    /// transform twice.
+    /// Build from a [`TransformedSubgraph`] (from [`TransformedSubgraph::from_sdl`]
+    /// or [`TransformedSubgraph::from_documents`]) instead of transforming SDL
+    /// at build time, for callers that need the [`SubgraphMetadata`] before
+    /// building (for example to check their own registrations against the
+    /// entities) and would otherwise run the transform twice.
     ///
     /// The builder then takes its SDL from `transformed` only: also adding
     /// SDL with [`add_sdl`](Self::add_sdl) or [`add_ast`](Self::add_ast)
     /// fails the build.
     ///
     /// ```
-    /// use artemis_federation::{SubgraphBuilder, transform_sdl};
+    /// use artemis_federation::{SubgraphBuilder, TransformedSubgraph};
     ///
-    /// let transformed = transform_sdl(r#"
+    /// let transformed = TransformedSubgraph::from_sdl(r#"
     ///     extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
     ///     type Query { me: User }
     ///     type User @key(fields: "id") { id: ID! }
@@ -101,7 +102,7 @@ impl SubgraphBuilder {
     /// assert!(transformed.metadata.entity("User").is_some());
     /// let subgraph = SubgraphBuilder::new()
     ///     .add_transformed(transformed)
-    ///     .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
+    ///     .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
     ///     .build()
     ///     .expect("valid subgraph");
     /// assert!(subgraph.sdl().contains("type User"));
@@ -132,13 +133,13 @@ impl SubgraphBuilder {
     }
 
     /// Register a [`FieldResolver`] for `type_name.field_name`.
-    pub fn field_resolver(
+    pub fn resolver_impl(
         self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> Self {
-        self.map_schema_builder(|b| b.field_resolver(type_name, field_name, resolver))
+        self.map_schema_builder(|b| b.resolver_impl(type_name, field_name, resolver))
     }
 
     /// Register a synchronous field resolver closure.
@@ -169,12 +170,12 @@ impl SubgraphBuilder {
     }
 
     /// Register a [`TypeResolver`] for an interface or union.
-    pub fn type_resolver(
+    pub fn type_resolver_impl(
         self,
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
     ) -> Self {
-        self.map_schema_builder(|b| b.type_resolver(abstract_type, resolver))
+        self.map_schema_builder(|b| b.type_resolver_impl(abstract_type, resolver))
     }
 
     /// Register a custom scalar coercer.
@@ -188,34 +189,34 @@ impl SubgraphBuilder {
 
     /// Register an [`EntityResolver`] (owned, `Arc<R>`, or
     /// `Arc<dyn EntityResolver>`) for entity type `type_name`.
-    pub fn entity_resolver(
+    pub fn entity_resolver_impl(
         mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
     ) -> Self {
-        self.entity_resolvers.register(type_name, resolver);
+        self.entity_resolvers.register_impl(type_name, resolver);
         self
     }
 
     /// Register a synchronous per-representation entity resolver closure.
-    pub fn entity_resolver_fn<F>(mut self, type_name: impl Into<String>, f: F) -> Self
+    pub fn sync_entity_resolver<F>(mut self, type_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(EntityContext<'_>, Representation) -> Result<Value, FieldError>
             + Send
             + Sync
             + 'static,
     {
-        self.entity_resolvers.register_fn(type_name, f);
+        self.entity_resolvers.register_sync(type_name, f);
         self
     }
 
     /// Register an async batch entity resolver closure.
-    pub fn entity_batch_resolver_fn<F, Fut>(mut self, type_name: impl Into<String>, f: F) -> Self
+    pub fn async_entity_batch_resolver<F, Fut>(mut self, type_name: impl Into<String>, f: F) -> Self
     where
         F: Fn(EntityContext<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = EntityBatchResult> + Send + 'static,
     {
-        self.entity_resolvers.register_batch_fn(type_name, f);
+        self.entity_resolvers.register_async_batch(type_name, f);
         self
     }
 
@@ -240,13 +241,13 @@ impl SubgraphBuilder {
                 if !self.diagnostics.is_empty() {
                     return Err(FederationError::new(self.diagnostics));
                 }
-                transform(self.docs)?
+                TransformedSubgraph::from_documents(self.docs)?
             }
             Some(transformed) if self.docs.is_empty() && self.diagnostics.is_empty() => transformed,
             Some(_) => {
                 let mut diagnostics = Vec::with_capacity(self.diagnostics.len() + 1);
                 diagnostics.push(Diagnostic::new(
-                    ErrorCode::ConflictingSchemaSource,
+                    DiagnosticCode::ConflictingSchemaSource,
                     "cannot combine add_sdl/add_ast with add_transformed on the same \
                      SubgraphBuilder; add all SDL before calling transform",
                 ));
@@ -262,14 +263,14 @@ impl SubgraphBuilder {
             match metadata.entity(type_name) {
                 Some(e) if e.is_resolvable() => {}
                 Some(_) => diagnostics.push(Diagnostic::new(
-                    ErrorCode::UnknownEntityType,
+                    DiagnosticCode::UnknownEntityType,
                     format!(
                         "An entity resolver is registered for \"{type_name}\", but all of its \
                          keys are resolvable: false"
                     ),
                 )),
                 None => diagnostics.push(Diagnostic::new(
-                    ErrorCode::UnknownEntityType,
+                    DiagnosticCode::UnknownEntityType,
                     format!(
                         "An entity resolver is registered for \"{type_name}\", which is not an \
                          entity type (no @key) in this subgraph"
@@ -281,7 +282,7 @@ impl SubgraphBuilder {
             for e in metadata.entities.values() {
                 if e.is_resolvable() && self.entity_resolvers.get(&e.name).is_none() {
                     diagnostics.push(Diagnostic::new(
-                        ErrorCode::MissingEntityResolver,
+                        DiagnosticCode::MissingEntityResolver,
                         format!("Entity type \"{}\" has no entity resolver", e.name),
                     ));
                 }
@@ -292,7 +293,7 @@ impl SubgraphBuilder {
         let service_sdl = Arc::clone(&sdl);
         let mut builder = self
             .schema_builder
-            .add_ast_owned(transformed.document)
+            .add_ast(transformed.document)
             .scalar_coercer("_Any", AnyCoercer)
             .sync_resolver(query.clone(), "_service", move |_| {
                 Ok(Value::object([(
@@ -300,8 +301,8 @@ impl SubgraphBuilder {
                     Value::String(service_sdl.to_string()),
                 )]))
             });
-        if metadata.has_entities() {
-            builder = builder.field_resolver(
+        if metadata.has_entity_union() {
+            builder = builder.resolver_impl(
                 query,
                 "_entities",
                 EntitiesResolver {

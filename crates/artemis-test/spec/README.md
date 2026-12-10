@@ -223,7 +223,7 @@ blank line; a body that ends inside a frame is an error) and
 ### `SseStream.tla`: `SseStream` dual-API and early-return lifecycle (src/http.rs)
 
 Models `SseStream`'s full caller-visible lifecycle across both `next_event()`
-/ `rest()` and `next_response()` against any server body up to `MaxItems`
+/ `collect()` and `next_response()` against any server body up to `MaxItems`
 events (clean EOF or truncated partial frame). The explicit machine is
 `http::SseStreamState` (`Open`, `Completed`, `ProtocolError`, `Ended`,
 `EndedInvalid`, `FramingError`) moved only by `http::sse_stream_transition`

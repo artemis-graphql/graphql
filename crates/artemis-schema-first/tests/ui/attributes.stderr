@@ -1,4 +1,4 @@
-error: unknown argument `nmae` for #[query] (did you mean `name`?); expected one of: `name`, `schema`, `crate`
+error: unknown argument `nmae` for #[query]; expected one of: `schema`, `crate`
  --> tests/ui/attributes.rs:6:9
   |
 6 | #[query(nmae = "hello")]
@@ -34,7 +34,7 @@ error: set `schema` on #[resolvers], not on a method
 31 |     #[query(schema = "x.graphql")]
    |             ^^^^^^
 
-error: #[mutation]: a method takes one registration attribute
+error: #[mutation]: a method takes one marker attribute
   --> tests/ui/attributes.rs:37:5
    |
 37 |     #[mutation]

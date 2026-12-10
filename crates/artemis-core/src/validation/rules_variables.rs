@@ -42,29 +42,29 @@ pub(crate) fn check_operation_var_defs(
     let mut dummy_usages = Vec::new();
 
     for (i, vd) in vds.iter().enumerate() {
-        let vname = vd.variable.as_str();
+        let vname = vd.name.as_str();
         // 5.8.1 UniqueVariableNames
         if let Some(set) = &mut seen_large {
             if !set.insert(vname) {
                 errors.push((
                     format!("There can be only one variable named \"${vname}\"."),
-                    vd.variable.span,
+                    vd.name.span,
                 ));
             }
         } else {
             if seen_small[..i].contains(&vname) {
                 errors.push((
                     format!("There can be only one variable named \"${vname}\"."),
-                    vd.variable.span,
+                    vd.name.span,
                 ));
             }
             seen_small[i] = vname;
         }
 
         // 5.5.1.2 KnownTypeNames + 5.8.2 VariablesAreInputTypes (single schema lookup)
-        let named_node = vd.ty.named_type();
+        let named_node = vd.ty.type_name();
         let named_str = named_node.as_str();
-        let is_valid_input = match schema.get_type(named_str) {
+        let is_valid_input = match schema.type_def(named_str) {
             None => {
                 errors.push((format!("Unknown type \"{named_str}\"."), named_node.span));
                 false
@@ -113,7 +113,7 @@ pub(crate) fn check_operation_var_usages(
     let mut var_defs: OrderedMap<&str, (&ast::VariableDefinition, bool)> =
         OrderedMap::with_capacity(vds.len());
     for vd in vds {
-        let name = vd.variable.as_str();
+        let name = vd.name.as_str();
         if !var_defs.contains_key(name) {
             var_defs.push_unique(name, (vd, false));
         }
@@ -166,7 +166,7 @@ pub(crate) fn check_operation_var_usages(
 
     // 5.8.4 NoUnusedVariables
     for vd in vds {
-        let vname = vd.variable.as_str();
+        let vname = vd.name.as_str();
         let is_used = var_defs.get(vname).is_some_and(|&(_, used)| used);
         if !is_used {
             let op_suffix = op
@@ -230,7 +230,7 @@ pub(crate) fn collect_value_var_usages<'a>(
         }
         ast::ValueKind::Object(fields) => {
             let input_obj = expected_ty.and_then(|ty| match ty.nullable_type() {
-                TypeRef::Named(name) => schema.get_type(name).and_then(TypeDef::as_input_object),
+                TypeRef::Named(name) => schema.type_def(name).and_then(TypeDef::as_input_object),
                 _ => None,
             });
             let is_one_of = input_obj.is_some_and(|io| io.is_one_of);

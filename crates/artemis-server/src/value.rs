@@ -476,7 +476,7 @@ pub fn input_field<T: FromValue>(
 /// conversion errors name `type_name.field`.
 #[inline]
 pub fn object_field<T: FromValue>(value: &Value, type_name: &str, field: &str) -> Result<T, Error> {
-    match value.get_field(field) {
+    match value.field(field) {
         Some(f) => T::from_object_field(f).map_err(|e| field_error(type_name, field, &e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
     }

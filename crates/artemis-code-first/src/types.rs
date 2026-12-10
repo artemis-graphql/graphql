@@ -18,7 +18,7 @@ use artemis_server::{
 /// without emitting a duplicate type definition. When the SDL-defined type
 /// already has a Rust struct deriving `SimpleObject` / `InputObject` / `Enum` /
 /// `Scalar`, prefer using that struct directly together with
-/// [`crate::CodeFirstSchemaBuilder::external_type`].
+/// [`crate::SchemaBuilder::external_type`].
 pub trait ExternalType {
     /// The exact GraphQL type name defined in the external SDL.
     const NAME: &'static str;

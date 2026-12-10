@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_server::{
-    ApqConfig, OPERATION_NOT_ALLOWED_CODE, OperationManifest, OperationStore, OperationTypes,
-    OrderedMap, PERSISTED_QUERY_NOT_FOUND_CODE, Request, Response, Server, ServerBuilder,
-    StoredOperation, TrustedOperationsConfig, Value, sha256_hex, stream,
+    ApqConfig, FederatedTracingOptions, OperationManifest, OperationStore, OperationTypes,
+    OrderedMap, Request, Response, Server, ServerBuilder, StoredOperation, TrustedOperationsConfig,
+    Value, codes, sha256_hex, stream,
 };
 
 const BUMP: &str = "mutation { bump }";
@@ -59,7 +59,7 @@ fn assert_refused(response: &Response) {
     assert!(response.data.is_none(), "{}", response.to_json_string());
     assert_eq!(
         code(response),
-        Some(OPERATION_NOT_ALLOWED_CODE),
+        Some(codes::OPERATION_NOT_ALLOWED),
         "{}",
         response.to_json_string()
     );
@@ -120,18 +120,18 @@ fn configurations() -> Vec<(Persisted, bool, bool)> {
 fn server(bumps: &Arc<AtomicUsize>, p: Persisted, cache: bool, observer: bool) -> Server {
     let manifest = || {
         OperationManifest::new()
-            .with_operation("bump-op", BUMP)
-            .with_operation("hello-op", "{ hello }")
+            .operation("bump-op", BUMP)
+            .operation("hello-op", "{ hello }")
     };
     let mut b = builder(bumps);
     b = match p {
-        Persisted::Apq => b.automatic_persisted_queries(ApqConfig::default()),
+        Persisted::Apq => b.apq(ApqConfig::default()),
         Persisted::Permissive => {
             b.trusted_operations(TrustedOperationsConfig::permissive(manifest()))
         }
         Persisted::PermissiveApq => b
             .trusted_operations(TrustedOperationsConfig::permissive(manifest()))
-            .automatic_persisted_queries(ApqConfig::default()),
+            .apq(ApqConfig::default()),
         Persisted::CustomStore => {
             let doc = Arc::new(artemis_parser::parse(BUMP).into_result().unwrap());
             b.trusted_operations(TrustedOperationsConfig::permissive_store(Arc::new(Store(
@@ -178,7 +178,11 @@ async fn execute_refuses_a_mutation_on_every_route() {
             let register = Request::new(BUMP).extensions(apq(BUMP));
             assert_refused(&server.execute(restricted(register)).await);
             let lookup = server.execute(Request::new("").extensions(apq(BUMP))).await;
-            assert_eq!(code(&lookup), Some(PERSISTED_QUERY_NOT_FOUND_CODE), "{row}");
+            assert_eq!(
+                code(&lookup),
+                Some(codes::PERSISTED_QUERY_NOT_FOUND),
+                "{row}"
+            );
             // Registered unrestricted, the hit (`ValidatedHit`) is refused.
             let register = Request::new(BUMP).extensions(apq(BUMP));
             assert_ran(&server.execute(register).await);
@@ -260,8 +264,8 @@ async fn streams_refuse_a_mutation_and_run_a_subscription() {
 async fn a_traced_request_is_refused_too() {
     let bumps = Arc::new(AtomicUsize::new(0));
     let server = builder(&bumps)
-        .federated_tracing(true)
-        .automatic_persisted_queries(ApqConfig::default())
+        .federated_tracing(FederatedTracingOptions::new())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     assert_refused(&server.execute(restricted(Request::new(BUMP))).await);

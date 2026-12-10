@@ -9,9 +9,7 @@
 use artemis_axum::GraphQL;
 use artemis_core::Instrumentation;
 use artemis_opentelemetry::OpenTelemetryInstrumentation;
-use artemis_server::{
-    ApqConfig, PERSISTED_QUERY_NOT_SUPPORTED_CODE, Server, ServerBuilder, sha256_hex,
-};
+use artemis_server::{ApqConfig, Server, ServerBuilder, codes, sha256_hex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use opentelemetry::trace::TracerProvider;
@@ -61,7 +59,7 @@ fn the_instrumentation_supplies_no_documents() {
     assert!(!builder().build().unwrap().handles_persisted_requests());
     assert!(
         builder()
-            .automatic_persisted_queries(ApqConfig::default())
+            .apq(ApqConfig::default())
             .build()
             .unwrap()
             .handles_persisted_requests()
@@ -72,14 +70,14 @@ fn the_instrumentation_supplies_no_documents() {
 async fn a_hash_only_request_is_answered_not_supported() {
     let (status, body) = post(builder().build().unwrap(), hash_only()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains(PERSISTED_QUERY_NOT_SUPPORTED_CODE), "{body}");
+    assert!(
+        body.contains(codes::PERSISTED_QUERY_NOT_SUPPORTED),
+        "{body}"
+    );
     assert!(!body.contains("expected a definition"), "{body}");
 
     // With APQ installed too, the hash is looked up (and not found).
-    let server = builder()
-        .automatic_persisted_queries(ApqConfig::default())
-        .build()
-        .unwrap();
+    let server = builder().apq(ApqConfig::default()).build().unwrap();
     let (status, body) = post(server, hash_only()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("PERSISTED_QUERY_NOT_FOUND"), "{body}");

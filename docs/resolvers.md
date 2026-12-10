@@ -121,7 +121,7 @@ Tester::new(server)
       .assert_data(r#"{"product":{"warehouseLabel":"Warehouse east-1"}}"#);
   ```
 
-  Named `async fn` resolvers adapt directly to `AsyncResolver` /
+  Named `async fn` resolvers adapt directly to `AsyncFieldResolver` /
   `AsyncStreamResolver` / `AsyncEntityResolver` with zero extra boxing or
   dynamic dispatch beyond that borrowing path, and route field resolvers
   through `FieldResolver::resolve_owned` (`OwnedResolveContext`). Compared to
@@ -138,13 +138,13 @@ Tester::new(server)
     median latency (`107.0 µs` vs `89.0 µs`; each non-root call clones the
     parent `Value::Object` map into `OwnedResolveContext`).
 
-  Keep the default detached closure form (or `DetachedAsyncResolver`) for hot
+  Keep the default detached closure form (or `DetachedFieldResolver`) for hot
   non-root fields. In Rust 2024, a stream-returning `async fn` using
   `impl Stream<Item = …> + Send` must add `+ use<>` (or return a concrete
   stream type such as `stream::Iter` or `EventStream`) so the returned stream
   does not capture `&Ctx<'_>`'s lifetimes.
 - For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
-  `.await`, use `resolver_impl` (`AsyncResolver`, `DetachedAsyncResolver`, or
+  `.await`, use `resolver_impl` (`AsyncFieldResolver`, `DetachedFieldResolver`, or
   `artemis_core::FieldResolver`).
 - Output structs deriving `SimpleObject` implement `TypedObject` and
   `IntoValue`: the executor carries the struct directly as `Value::Typed`
@@ -304,9 +304,9 @@ are shared across every Artemis tier — `artemis-code-first` re-exports the exa
 same macros. Each derive emits both the `artemis-server` value conversions and
 `artemis_server::schema` metadata, so a type derived once works in runtime
 closures, `#[resolvers]`, `artemis-codegenerator`'s `Config::map_type`, and
-`CodeFirstSchema` (without needing to depend on `artemis-code-first`).
-Parameter role attributes (`#[arg]`, `#[key]`, `#[data]`, `#[local]`,
-`#[loader]`, `#[parent]`, `#[ctx]`) and `#[entity]` / `#[entity_key]` syntax
+`artemis_code_first::Schema` (without needing to depend on `artemis-code-first`).
+Parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[local]`,
+`#[loader]`, `#[parent]`) and `#[entity]` / `#[entity_key]` syntax
 are identical between `#[resolvers]` and `artemis-code-first`'s `#[object]`.
 
 ## Code generation
@@ -321,7 +321,7 @@ use artemis_codegenerator::{Config, Generator};
 
 let code = Generator::new()
     .schema_str("books.graphql", "type Query { book(id: ID!): Book } type Book { id: ID! title: String! }")
-    .config(Config::new().resolve_async("Query.book"))
+    .config(Config::new().resolver_async("Query.book"))
     .render()
     .unwrap();
 assert!(code.contains("pub trait QueryResolvers"));
@@ -329,13 +329,13 @@ assert!(code.contains("pub struct QueryBookArgs"));
 assert!(code.contains("-> impl Future<Output = Result<Option<Book>, Error>> + Send;"));
 ```
 
-Async resolvers are configured with `Config::resolve_async`,
+Async resolvers are configured with `Config::resolver_async`,
 `Config::entity_async`, `Config::list_stream_async`, and
 `Config::subscription_event_async`:
 
 - Every async resolver method — root fields (`Query`, `Mutation`,
   `Subscription`), non-root object fields receiving `parent: &T`, federation
-  entities, and async list streams — returns
+  entities, and list streams — returns
   `impl Future<Output = Result<T, Error>> + Send` and is implemented as plain
   `async fn`, borrowing `&self`, `&Ctx<'_>` (or `&EntityCtx<'_>`), and
   `parent: &T` across `.await` with no `Box::pin` and no `use<'a>`.

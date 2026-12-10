@@ -15,8 +15,8 @@
 \*     `loader = L` with a default type; rejects `batch` / `from_representation`
 \*     as type names.
 \* (4) Naming forms (`decide_stream` and `decide_naming` in `src/forms.rs`):
-\*     `#[query]`/`#[mutation]`, `#[subscription]`, `#[resolver]` and helpers
-\*     `#[arg]`/`#[key]`/`#[loader]`/`#[parent]`.
+\*     `#[query]`/`#[mutation]`, `#[subscription]`, `#[resolver]` and parameter
+\*     attributes `#[arg]`/`#[field]`/`#[loader]`/`#[parent]`.
 \* (5) Derive options: an input field's `#[graphql(..)]` (`default`, `default = e`,
 \*     `skip`, `name`) and two enum variants with one GraphQL name.
 EXTENDS Integers, Sequences, FiniteSets
@@ -105,6 +105,8 @@ Split ==
     ELSE IF Len(npos) = 1 THEN [ok |-> TRUE, p1 |-> npos[1], stream |-> FALSE]
     ELSE IF npos[2] = "stream" /\ npos[1] # "stream"
          THEN [ok |-> TRUE, p1 |-> npos[1], stream |-> TRUE]
+    ELSE IF npos[1] = "stream" /\ npos[2] # "stream"
+         THEN [ok |-> TRUE, p1 |-> npos[2], stream |-> TRUE]
     ELSE [ok |-> FALSE, p1 |-> "none", stream |-> FALSE]
 
 P1 == IF Streams(marker) THEN Split.p1
@@ -112,20 +114,21 @@ P1 == IF Streams(marker) THEN Split.p1
       ELSE IF npos[1] = "stream" THEN "T" ELSE npos[1]
 
 NamingOutcome ==
-    IF nameN > 1 \/ Len(npos) > MaxPos(marker) THEN NErr
+    IF nameN > 0 \/ Len(npos) > MaxPos(marker) THEN NErr
     ELSE IF Streams(marker) /\ ~Split.ok THEN NErr
     ELSE LET p1 == P1
              st == Streams(marker) /\ Split.stream IN
     CASE marker \in {"query", "subscription", "helper"} ->
-            IF p1 = "str" THEN (IF nameN > 0 THEN NErr ELSE NOk("pos", st, "none"))
+            IF p1 = "str" THEN NOk("pos", st, "none")
             ELSE IF p1 \in {"T", "dot"} THEN NErr
-            ELSE IF nameN > 0 THEN NOk("name", st, "none") ELSE NOk("default", st, "none")
+            ELSE NOk("default", st, "none")
       [] marker = "resolver" ->
             LET t == IF p1 \in {"T", "dot"} THEN "pos" ELSE "default" IN
-            IF p1 = "dot" THEN (IF nameN > 0 THEN NErr ELSE NOk("pos", st, t))
+            IF p1 = "dot" THEN NOk("pos", st, t)
+            ELSE IF p1 = "str" /\ dflt THEN NOk("pos", st, t)
             ELSE IF p1 = "str" THEN NErr
             ELSE IF p1 = "none" /\ ~dflt THEN NErr
-            ELSE IF nameN > 0 THEN NOk("name", st, t) ELSE NOk("default", st, t)
+            ELSE NOk("default", st, t)
 
 \* (5) `input_object` / `enumeration` derive options
 FieldOutcome ==
@@ -186,10 +189,9 @@ NoDuplicateEntityKey ==
     /\ (table = "entity_key" /\ (loaderN > 1 \/ loaderNameN > 1)) => entityKey.err
 
 \* Naming rules
-NoDuplicateName == (table = "naming" /\ nameN > 1) => naming.err
-NameNotDropped == (table = "naming" /\ ~naming.err /\ nameN > 0) => naming.src = "name"
+NoNameKey == (table = "naming" /\ nameN > 0) => naming.err
 InNPos(x) == \E i \in 1..Len(npos) : npos[i] = x
-StreamIsNeverAType == (table = "naming" /\ ~naming.err /\ marker = "resolver" /\ naming.ty = "pos") => npos[1] # "stream"
+StreamIsNeverAType == (table = "naming" /\ ~naming.err /\ marker = "resolver" /\ naming.ty = "pos") => (Split.p1 \in {"T", "dot"})
 StreamHonoured == (table = "naming" /\ ~naming.err /\ Streams(marker) /\ InNPos("stream")) => naming.stream
 StreamOnlyWhereItStreams == (table = "naming" /\ naming.stream) => Streams(marker)
 
@@ -206,7 +208,7 @@ ProbeEntityKey == ~(table = "entity_key" /\ ~entityKey.err /\ entityKey.mode = "
 ProbeEntityDefaultType == ~(table = "entity_fn" /\ ~entityFn.err /\ entityFn.ty = "D")
 ProbeEntityError == ~(table = "entity_fn" /\ entityFn.err)
 ProbeNamePos == ~(table = "naming" /\ ~naming.err /\ naming.src = "pos")
-ProbeNameKey == ~(table = "naming" /\ ~naming.err /\ naming.src = "name")
+ProbeResolverStrDefaultType == ~(table = "naming" /\ ~naming.err /\ marker = "resolver" /\ naming.src = "pos" /\ naming.ty = "default")
 ProbeNameDefault == ~(table = "naming" /\ ~naming.err /\ naming.src = "default")
 ProbeNameError == ~(table = "naming" /\ naming.err)
 ProbeStreamRoot == ~(table = "naming" /\ ~naming.err /\ naming.stream /\ marker = "query" /\ naming.src = "pos")

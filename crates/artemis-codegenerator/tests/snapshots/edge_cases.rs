@@ -22,9 +22,9 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    AsFieldValue, AsyncResolver, Ctx, FromValue, IntoValue, ObjectField, OrderedMap, Registration,
-    ServerBuilder, TakeFieldValue, TypedObject, codes, enum_value, input_field, input_field_or_else,
-    input_object, unknown_enum_value,
+    AsFieldValue, AsyncFieldResolver, Ctx, FromValue, IntoValue, ObjectField, OrderedMap,
+    Registration, ServerBuilder, TakeFieldValue, TypedObject, codes, enum_value, input_field,
+    input_field_or_else, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -49,7 +49,7 @@ pub enum Kind {
 #[allow(deprecated)]
 impl Kind {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Alpha => "ALPHA",
             Self::Beta => "BETA",
@@ -74,13 +74,13 @@ impl FromValue for Kind {
 
 impl IntoValue for Kind {
     fn into_value(self) -> ::artemis_server::Value {
-        ::artemis_server::Value::Enum(self.graphql_name().to_owned())
+        ::artemis_server::Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Kind {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1160,7 +1160,7 @@ pub enum Named {
 
 impl Named {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Person(_) => "Person",
         }
@@ -1175,11 +1175,11 @@ impl From<Person> for Named {
 
 impl IntoValue for Named {
     fn into_value(self) -> ::artemis_server::Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Person(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -1226,7 +1226,7 @@ pub enum Node {
 
 impl Node {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Person(_) => "Person",
             Self::Robot(_) => "Robot",
@@ -1248,12 +1248,12 @@ impl From<Robot> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> ::artemis_server::Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -1291,7 +1291,7 @@ pub enum SearchResult {
 
 impl SearchResult {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Person(_) => "Person",
             Self::Robot(_) => "Robot",
@@ -1320,13 +1320,13 @@ impl From<Keywords> for SearchResult {
 
 impl IntoValue for SearchResult {
     fn into_value(self) -> ::artemis_server::Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
             Self::Keywords(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -1512,7 +1512,7 @@ pub trait MutationResolvers {
     ) -> Result<::core::option::Option<bool>, ::artemis_server::Error>;
 }
 
-/// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait PersonResolvers {
     /// Resolves `Person.friends: [Person!]!`.
     fn friends(
@@ -1625,7 +1625,7 @@ pub trait QueryResolvers {
     fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, ::artemis_server::Error>;
 }
 
-/// Resolvers of `Tree`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Tree`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait TreeResolvers {
     /// Resolves `Tree.children: [Tree!]!`.
     fn children(
@@ -1817,120 +1817,130 @@ enum Kind {
 "#)
 }
 
-/// Register the resolvers of [`MutationResolvers`] with `builder`.
-pub fn register_mutation<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`MutationResolvers`] as a [`Registration`].
+pub fn register_mutation<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: MutationResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Mutation", "mutate", move |ctx| {
-        resolvers.mutate(&ctx, MutationMutateArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Mutation", "mutate", move |ctx| {
+            resolvers.mutate(&ctx, MutationMutateArgs::from_ctx(&ctx)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`PersonResolvers`] with `builder`.
-pub fn register_person<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`PersonResolvers`] as a [`Registration`].
+pub fn register_person<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: PersonResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Person", "friends", move |ctx| {
-        resolvers.friends(&ctx, ctx.parent::<Person>()?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Person", "friends", move |ctx| {
+            resolvers.friends(&ctx, ctx.parent::<Person>()?)
+        })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
 #[allow(deprecated)]
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "type", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.r#type(&ctx)
-        })
-        .resolver("Query", "self", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.self_(&ctx, QuerySelfArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "search", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "node", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.node(&ctx, QueryNodeArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "named", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.named(&ctx)
-        })
-        .resolver("Query", "matrix", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.matrix(&ctx)
-        })
-        .resolver("Query", "deep", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.deep(&ctx, QueryDeepArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "defaults", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.defaults(&ctx, QueryDefaultsArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "pick", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "legacy", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.legacy(&ctx)
-        })
-        .resolver("Query", "modern", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.modern(&ctx)
-        })
-        .resolver("Query", "Value", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.value(&ctx)
-        })
-        .resolver("Query", "options", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.options(&ctx)
-        })
-        .resolver("Query", "errors", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.errors(&ctx)
-        })
-        .resolver("Query", "profiles", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.profiles(&ctx)
-        })
-        .resolver("Query", "otherProfiles", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.other_profiles(&ctx)
-        })
-        .resolver("Query", "selfType", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.self_type(&ctx)
-        })
-        .resolver("Query", "kind", move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?))
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "type", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.r#type(&ctx)
+            })
+            .resolver("Query", "self", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.self_(&ctx, QuerySelfArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "search", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "node", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.node(&ctx, QueryNodeArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "named", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.named(&ctx)
+            })
+            .resolver("Query", "matrix", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.matrix(&ctx)
+            })
+            .resolver("Query", "deep", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.deep(&ctx, QueryDeepArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "defaults", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.defaults(&ctx, QueryDefaultsArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "pick", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "legacy", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.legacy(&ctx)
+            })
+            .resolver("Query", "modern", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.modern(&ctx)
+            })
+            .resolver("Query", "Value", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.value(&ctx)
+            })
+            .resolver("Query", "options", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.options(&ctx)
+            })
+            .resolver("Query", "errors", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.errors(&ctx)
+            })
+            .resolver("Query", "profiles", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.profiles(&ctx)
+            })
+            .resolver("Query", "otherProfiles", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.other_profiles(&ctx)
+            })
+            .resolver("Query", "selfType", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.self_type(&ctx)
+            })
+            .resolver("Query", "kind", move |ctx| {
+                resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
+            })
+    }
 }
 
-/// Register the resolvers of [`TreeResolvers`] with `builder`.
-pub fn register_tree<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`TreeResolvers`] as a [`Registration`].
+pub fn register_tree<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: TreeResolvers + Send + Sync + 'static,
 {
-    builder.resolver_impl("Tree", "children", {
-        struct __Handler<__R>(Arc<__R>);
-        impl<__R: TreeResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
-            type Output = Vec<Tree>;
-            async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Tree>, ::artemis_server::Error> {
-                let parent = ctx.parent::<Tree>()?;
-                self.0.children(ctx, parent).await
+    move |builder: ServerBuilder| {
+        builder.resolver_impl("Tree", "children", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: TreeResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
+                type Output = Vec<Tree>;
+                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Tree>, ::artemis_server::Error> {
+                    let parent = ctx.parent::<Tree>()?;
+                    self.0.children(ctx, parent).await
+                }
             }
-        }
-        __Handler(resolvers)
-    })
+            __Handler(resolvers)
+        })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -1941,11 +1951,11 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_mutation(Arc::clone(&resolvers), builder);
-        let builder = register_person(Arc::clone(&resolvers), builder);
-        let builder = register_query(Arc::clone(&resolvers), builder);
-        register_tree(resolvers, builder)
+        register_schema(builder)
+            .register(register_mutation(Arc::clone(&resolvers)))
+            .register(register_person(Arc::clone(&resolvers)))
+            .register(register_query(Arc::clone(&resolvers)))
+            .register(register_tree(resolvers))
     }
 }
 

@@ -26,8 +26,8 @@ TLA+ specifications for the state machines in `artemis-server`.
   on or off, declared, undeclared), and the registration
   of a root subscription field declared in the second source (a subscribe
   resolver; none; a field resolver instead; an event resolver alone; or a
-  subscribe resolver plus `subscription_impl` on a query field), which
-  decides the three subscription diagnostics (`SUBSCRIPTION_FIELD_RESOLVER`,
+  subscribe resolver targeting a non-subscription field), which
+  decides the three subscription diagnostics (`RESOLVER_ON_SUBSCRIPTION_FIELD`,
   `NOT_A_SUBSCRIPTION_FIELD`, `MISSING_SUBSCRIBE_RESOLVER`). It checks that an
   incomplete SDL only reports schema-independent problems
   (`NoNoiseOnIncompleteSdl`), that `FEDERATION_DISABLED` and
@@ -207,7 +207,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   the `built` option), kept as evidence. It reports:
   - `NoNoiseOnIncompleteSdl` (S-1): a read error did not make the schema
     unknown (`schema_known = syntax_ok && !docs.is_empty()`), so with an
-    unreadable `sdl_file` the registrations were checked, and the schema
+    unreadable `sdl_path` the registrations were checked, and the schema
     built, against the other sources: `UNKNOWN_TYPE` for types in the
     unread file, `INVALID_SCHEMA` for references to them, `UNKNOWN_DIRECTIVE`
     for directives it declares.

@@ -140,7 +140,7 @@ fn subgraph(live: &Live, in_place: Option<Vec<String>>) -> Subgraph {
                 Ok(Value::from("b"))
             }
         })
-        .entity_resolver_fn("E", move |_ctx, rep| {
+        .sync_entity_resolver("E", move |_ctx, rep| {
             let id = rep.get("id").cloned().unwrap_or(Value::Null);
             Ok(if let Some(keys) = &in_place {
                 Value::object(keys.iter().map(|k| {
@@ -168,7 +168,7 @@ fn request(query: &str, instrumented: bool) -> ExecutionRequest {
     };
     let mut req = ExecutionRequest::new(query).variables(vars);
     if instrumented {
-        req = req.with_instrumentation(Arc::new(Noop));
+        req = req.instrumentation(Arc::new(Noop));
     }
     req
 }

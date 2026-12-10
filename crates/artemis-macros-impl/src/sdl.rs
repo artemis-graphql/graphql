@@ -65,7 +65,7 @@ impl TypeRef {
 
     /// The innermost named type.
     pub fn named(&self) -> &str {
-        self.0.named_type().as_str()
+        self.0.type_name().as_str()
     }
 
     /// Whether the type is non-null at the top level.
@@ -370,7 +370,7 @@ impl SchemaIndex {
 
     fn roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
-            let name = Some(r.named_type.value);
+            let name = Some(r.type_name.value);
             match r.operation_type {
                 ast::OperationType::Query => self.query = name,
                 ast::OperationType::Mutation => self.mutation = name,
@@ -896,7 +896,7 @@ pub fn parse_crate_config(toml: &str) -> Result<Option<Vec<String>>, String> {
 
 /// Files of `path`: itself, or every `.graphql` / `.graphqls` / `.gql`
 /// file under a directory (recursively, in path order), like
-/// `ServerBuilder::sdl_file`, collecting each file's `(mtime, size)` stamp
+/// `ServerBuilder::sdl_path`, collecting each file's `(mtime, size)` stamp
 /// from the same `metadata` call.
 fn collect_files(
     path: &Path,

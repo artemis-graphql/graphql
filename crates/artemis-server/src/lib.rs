@@ -8,7 +8,7 @@
 //! error mappers. [`ServerBuilder::build`] checks every registration
 //! against the schema and fails at startup — listing every problem at once
 //! — when a resolver names a type or field that does not exist, when a
-//! field that needs a resolver has none (see [`ResolverRequirements`]),
+//! field that needs a resolver has none (see [`Requirements`]),
 //! when something is registered twice, or when a federation entity has no
 //! entity resolver.
 //!
@@ -50,7 +50,8 @@
 //!   [`ServerBuilder::resolver`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
-//!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
+//!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]) or
+//!   explicitly exposed.
 //!
 //! Everything is plain method calls — no macros are needed. Front-end
 //! crates such as `artemis-schema-first` (proc macros with compile-time
@@ -142,46 +143,40 @@ mod subscription;
 mod value;
 
 pub use artemis_core::{
-    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
-    CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE, Cancellation,
+    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig, Cancellation,
     CancelledFuture, DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig,
     DocumentCacheStats, DocumentKey, FieldError, LocalContext, LocalContextTree,
-    LocalContextUpdate, ManifestError, ManifestOperation, OPERATION_NOT_ALLOWED_CODE, ObjectField,
-    OperationManifest, OperationStore, OperationTypes, OrderedMap,
-    PERSISTED_QUERY_HASH_MISMATCH_CODE, PERSISTED_QUERY_HASH_MISMATCH_MESSAGE,
-    PERSISTED_QUERY_NOT_FOUND_CODE, PERSISTED_QUERY_NOT_FOUND_MESSAGE,
-    PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_NOT_SUPPORTED_CODE,
-    PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE, PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
-    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PathSegment, PersistedOperations,
-    REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, ResolvedValue, Sha256, StoredOperation, Timer,
-    TrustedOperationsConfig, TypedObject, Value, encode_sha256_hex, is_timeout_response,
-    parse_sha256_hex, persisted_query_not_found_response, persisted_query_not_supported_response,
-    request_timeout_error, request_timeout_response, sha256, sha256_hex,
+    LocalContextUpdate, ManifestError, ManifestOperation, ObjectField, OperationManifest,
+    OperationStore, OperationTypes, OrderedMap, PathSegment, PersistedOperations, ResolvedValue,
+    Sha256, StoredOperation, Timer, TrustedOperationsConfig, TypedObject, Value,
+    is_timeout_response, persisted_query_not_found_response,
+    persisted_query_not_supported_response, request_timeout_error, request_timeout_response,
+    sha256, sha256_hex,
 };
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
-    FederatedTraceRequest, FederatedTracingErrors, FederatedTracingInstrumentation,
-    FederatedTracingOptions, Representation,
+    FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,
+    FederatedTracingRequest, Representation,
 };
-pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
+pub use builder::{FederationMode, Requirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
-pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 pub use entity::AsyncEntityResolver;
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
 pub use handler::{
-    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, FieldItem, FieldOutput,
-    IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver,
-    ResolveOutput, StreamOutput, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
+    FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
+    IntoSubscriptionResolver, SubscriptionOutput, marker,
 };
 pub use id::Id;
-pub use local::{IntoResolveOutput, WithLocal};
+pub use local::{IntoResolvedValue, WithLocal};
 pub use registration::Registration;
 pub use resolver::{
-    AsyncResolver, DetachedAsyncResolver, MapResult, PropertyResolver, map_future_err,
+    AsyncFieldResolver, DetachedFieldResolver, MapResult, PropertyResolver, map_future_err,
     map_future_ok,
 };
 pub use server::{Request, Response, Server};

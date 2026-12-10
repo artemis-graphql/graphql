@@ -106,12 +106,12 @@ async fn collect(server: &Server, query: &str) -> Vec<String> {
         .execute_incremental()
         .await
     {
-        Err(response) => vec![response.json()],
+        Err(response) => vec![response.to_json_string()],
         Ok(stream) => stream
             .collect()
             .await
             .iter()
-            .map(TestResponse::json)
+            .map(TestResponse::to_json_string)
             .collect(),
     }
 }
@@ -266,7 +266,7 @@ fn list_stream_registrations_are_verified() {
                 Some("Subscription.s".to_owned())
             ),
             (
-                DiagnosticCode::SubscriptionFieldResolver,
+                DiagnosticCode::ResolverOnSubscriptionField,
                 Some("Subscription.s".to_owned())
             ),
             (

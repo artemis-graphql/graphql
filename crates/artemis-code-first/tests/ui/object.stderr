@@ -30,7 +30,7 @@ error: `#[graphql(...)]` on a parameter only applies to GraphQL arguments
 58 |     fn graphql_on_data(#[data] #[graphql(default = 1)] db: &Db) -> i64 {
    |                                ^
 
-error: a field resolver returns one value, not a stream: add `#[graphql(stream)]` for an async list, or use `#[object(subscription)]` for a subscription root
+error: a field resolver returns one value, not a stream: add `#[graphql(stream)]` for a list stream, or use `#[object(subscription)]` for a subscription root
   --> tests/ui/object.rs:68:30
    |
 68 |     fn misplaced_stream() -> impl Stream<Item = i64> + Send + 'static {

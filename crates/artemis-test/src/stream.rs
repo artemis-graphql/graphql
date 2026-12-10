@@ -253,7 +253,7 @@ impl TestStream {
     }
 
     /// The underlying stream.
-    pub fn into_inner(self) -> ResponseStream {
+    pub fn into_response_stream(self) -> ResponseStream {
         self.inner
     }
 }
@@ -285,7 +285,7 @@ pub(crate) fn render(responses: &[TestResponse]) -> String {
     for (i, r) in responses.iter().enumerate() {
         out.push_str(&format!(
             "  [{i}] {}\n",
-            crate::path::truncate(&r.json(), 2000)
+            crate::path::truncate(&r.to_json_string(), 2000)
         ));
     }
     if out.is_empty() {

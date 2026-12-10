@@ -22,19 +22,19 @@ error: a resolver cannot be generic: the macro must name every argument type
 28 | fn generic<T>(value: T) -> i32 {
    |            ^
 
-error: `#[key]` is for #[entity] functions; use `#[arg]` for arguments
-  --> tests/ui/parameters.rs:33:20
+error: `#[field]` is for #[entity] functions; use `#[arg]` for arguments
+  --> tests/ui/parameters.rs:33:22
    |
-33 | fn key_in_resolver(#[key] id: String) -> i32 {
-   |                    ^^^^^^
+33 | fn field_in_resolver(#[field] id: String) -> i32 {
+   |                      ^^^^^^^^
 
-error: #[entity] functions take representation fields: use `#[key]`
+error: #[entity] functions take representation fields: use `#[field]`
   --> tests/ui/parameters.rs:38:18
    |
 38 | fn arg_in_entity(#[arg] id: String) -> Value {
    |                  ^^^^^^
 
-error: `#[arg]`: a parameter takes one role attribute
+error: `#[arg]`: a parameter takes one parameter attribute
   --> tests/ui/parameters.rs:43:22
    |
 43 | fn two_roles(#[data] #[arg] id: String) -> i32 {

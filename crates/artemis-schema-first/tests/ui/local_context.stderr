@@ -88,13 +88,13 @@ error: async functions return a `'static` future, so they cannot borrow from the
 104 | async fn sub_async_lctx_ref(lc: &LocalContext) -> impl Stream<Item = i32> + Send + use<> {
     |                                 ^^^^^^^^^^^^^
 
-error: `#[data]`: a parameter takes one role attribute
+error: `#[data]`: a parameter takes one parameter attribute
    --> tests/ui/local_context.rs:109:34
     |
 109 | fn duplicate_local_data(#[local] #[data] t: &Tenant) -> i32 {
     |                                  ^^^^^^^
 
-error: `#[local]`: a parameter takes one role attribute
+error: `#[local]`: a parameter takes one parameter attribute
    --> tests/ui/local_context.rs:114:35
     |
 114 | fn duplicate_local_local(#[local] #[local] t: &Tenant) -> i32 {
@@ -106,7 +106,7 @@ error: unexpected argument for #[local]
 119 | fn local_with_arg(#[local("tenant")] t: &Tenant) -> i32 {
     |                           ^^^^^^^^
 
-error: unknown argument `nmae` for #[query] (did you mean `name`?); expected one of: `name`
+error: unknown argument `nmae` for #[query]; it takes no `key = value` arguments
    --> tests/ui/local_context.rs:128:13
     |
 128 |     #[query(nmae = "x")]

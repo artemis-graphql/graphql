@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
 use artemis_core::{
-    BoxFuture, ExecuteContext, ExecuteControl, ExecutionRequest, ExecutionResponse,
+    BoxFuture, ExecuteAction, ExecuteContext, ExecutionRequest, ExecutionResponse,
     FieldTimingInstrumentation, FieldWrapContext, FieldWrapper, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
     ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext, ResolveFuture,
@@ -90,8 +90,8 @@ impl Instrumentation for ExecuteContinueWrapper {
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
-        ExecuteControl::Continue(ctx, next)
+    ) -> ExecuteAction<'a> {
+        ExecuteAction::Continue(ctx, next)
     }
 }
 
@@ -105,8 +105,8 @@ impl Instrumentation for ExecuteFutureWrapper {
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
-        ExecuteControl::future(async move { next.run(ctx).await })
+    ) -> ExecuteAction<'a> {
+        ExecuteAction::future(async move { next.run(ctx).await })
     }
 }
 

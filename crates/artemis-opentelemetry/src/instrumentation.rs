@@ -5,12 +5,11 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use artemis_core::{
-    BoxFuture, EventStream, ExecuteContext, ExecuteControl, ExecutionResponse, FieldDef,
-    FieldError, FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation,
-    InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    ObjectType, ParseContext, ParseResult, PathSegment, RequestAction, RequestContext,
-    RequestEndContext, ResolveFuture, ResolvedValue, SubscribeContext, TypeRef, ValidateContext,
-    ValidateResult, Value,
+    BoxFuture, EventStream, ExecuteAction, ExecuteContext, ExecutionResponse, FieldDef, FieldError,
+    FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation, InstrumentationPhases,
+    NextExecute, NextField, NextParse, NextSubscribe, NextValidate, ObjectType, ParseContext,
+    ParseResult, PathSegment, RequestAction, RequestContext, RequestEndContext, ResolveFuture,
+    ResolvedValue, SubscribeContext, TypeRef, ValidateContext, ValidateResult, Value,
 };
 use artemis_parser as ast;
 use opentelemetry::global::{self, BoxedTracer};
@@ -22,9 +21,9 @@ use crate::propagation::{RequestTraceContext, resolve_parent_context};
 use crate::sanitize::sanitize_document;
 use crate::semconv;
 
-/// Metadata passed to a custom [`FieldSpans::Custom`] predicate.
+/// Metadata for a field considered by a [`FieldSpans::Filter`] predicate.
 #[derive(Clone, Copy)]
-pub struct FieldSpanFilter<'a> {
+pub struct FieldSpanCandidate<'a> {
     /// Concrete parent object type.
     pub parent_type: &'a ObjectType,
     /// Schema field definition.
@@ -37,43 +36,43 @@ pub struct FieldSpanFilter<'a> {
 }
 
 /// Predicate deciding whether a field gets its own OpenTelemetry span.
-pub type FieldSpanFilterFn = Arc<dyn Fn(&FieldSpanFilter<'_>) -> bool + Send + Sync>;
+pub type FieldSpanFilter = Arc<dyn Fn(&FieldSpanCandidate<'_>) -> bool + Send + Sync>;
 
 /// Controls which GraphQL fields receive child spans under `graphql.execute` /
 /// `graphql.subscription.event`.
 ///
-/// Field spans are **off by default** ([`FieldSpans::Disabled`]) because
+/// Field spans are **off by default** ([`FieldSpans::Off`]) because
 /// creating a span per resolved field adds significant overhead on list-heavy
-/// queries. When disabled, `artemis-core` keeps its zero-overhead per-field
+/// queries. When off, `artemis-core` keeps its zero-overhead per-field
 /// fast paths completely intact.
 #[derive(Clone, Default)]
 pub enum FieldSpans {
     /// Emit no per-field spans (default).
     #[default]
-    Disabled,
+    Off,
     /// Emit spans only for fields backed by a custom registered resolver
     /// (skipping default property lookups and introspection).
-    NonTrivial,
+    Resolvers,
     /// Emit spans for all fields at nesting depth `<= max_depth` (root fields
     /// have depth `1`; list indices do not increase depth).
     MaxDepth(usize),
     /// Emit spans only for custom-resolved fields at nesting depth `<= max_depth`.
-    NonTrivialMaxDepth(usize),
+    ResolversMaxDepth(usize),
     /// Emit a span for every resolved field.
     All,
     /// Emit spans for fields matching a user-supplied predicate.
-    Custom(FieldSpanFilterFn),
+    Filter(FieldSpanFilter),
 }
 
 impl fmt::Debug for FieldSpans {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Disabled => f.write_str("Disabled"),
-            Self::NonTrivial => f.write_str("NonTrivial"),
+            Self::Off => f.write_str("Off"),
+            Self::Resolvers => f.write_str("Resolvers"),
             Self::MaxDepth(d) => f.debug_tuple("MaxDepth").field(d).finish(),
-            Self::NonTrivialMaxDepth(d) => f.debug_tuple("NonTrivialMaxDepth").field(d).finish(),
+            Self::ResolversMaxDepth(d) => f.debug_tuple("ResolversMaxDepth").field(d).finish(),
             Self::All => f.write_str("All"),
-            Self::Custom(_) => f.write_str("Custom(..)"),
+            Self::Filter(_) => f.write_str("Filter(..)"),
         }
     }
 }
@@ -83,7 +82,7 @@ impl FieldSpans {
     const fn is_enabled(&self) -> bool {
         !matches!(
             self,
-            Self::Disabled | Self::MaxDepth(0) | Self::NonTrivialMaxDepth(0)
+            Self::Off | Self::MaxDepth(0) | Self::ResolversMaxDepth(0)
         )
     }
 
@@ -96,12 +95,12 @@ impl FieldSpans {
         depth: usize,
     ) -> bool {
         match self {
-            Self::Disabled => false,
-            Self::NonTrivial => has_custom_resolver,
+            Self::Off => false,
+            Self::Resolvers => has_custom_resolver,
             Self::MaxDepth(max) => depth <= *max,
-            Self::NonTrivialMaxDepth(max) => has_custom_resolver && depth <= *max,
+            Self::ResolversMaxDepth(max) => has_custom_resolver && depth <= *max,
             Self::All => true,
-            Self::Custom(pred) => pred(&FieldSpanFilter {
+            Self::Filter(pred) => pred(&FieldSpanCandidate {
                 parent_type,
                 field_def,
                 has_custom_resolver,
@@ -167,9 +166,9 @@ impl OpenTelemetryOptions {
         self
     }
 
-    /// When `true` and `graphql.operation.name` is present, name the root
-    /// server span `{graphql.operation.type} {graphql.operation.name}` instead
-    /// of `{graphql.operation.type}`.
+    /// When `true` and `graphql.operation.name` is present, name the request
+    /// span `{graphql.operation.type} {graphql.operation.name}` instead of
+    /// `{graphql.operation.type}`.
     ///
     /// Defaults to `false` per the OpenTelemetry GraphQL semantic conventions
     /// (operation names are client-supplied and can increase span-name
@@ -244,7 +243,7 @@ where
         self
     }
 
-    /// Configure whether the root span name includes `graphql.operation.name`.
+    /// Configure whether the request span name includes `graphql.operation.name`.
     pub const fn include_operation_name_in_span_name(mut self, include: bool) -> Self {
         self.options.include_operation_name_in_span_name = include;
         self
@@ -261,24 +260,25 @@ where
         &self,
         request_cx: &Context,
         document: &ast::Document,
-        requested_op_name: Option<&str>,
-        known_op_type: Option<ast::OperationType>,
+        requested_operation_name: Option<&str>,
+        known_operation_type: Option<ast::OperationType>,
     ) -> Option<StringValue> {
-        let selected = selected_operation(document, requested_op_name);
-        let op_type = known_op_type.or_else(|| selected.map(|op| op.operation_type));
-        let op_name = requested_op_name
+        let selected = selected_operation(document, requested_operation_name);
+        let operation_type = known_operation_type.or_else(|| selected.map(|op| op.operation_type));
+        let operation_name = requested_operation_name
             .or_else(|| selected.and_then(|op| op.name.as_ref().map(ast::Name::as_str)));
 
-        let op_name_val = op_name.map(|name| StringValue::from(Arc::<str>::from(name)));
+        let operation_name_val =
+            operation_name.map(|name| StringValue::from(Arc::<str>::from(name)));
 
         let span = request_cx.span();
         if !span.is_recording() {
-            return op_name_val;
+            return operation_name_val;
         }
-        if let Some(ty) = op_type {
-            let ty_str = op_type_str(ty);
+        if let Some(ty) = operation_type {
+            let ty_str = ty.as_str();
             span.set_attribute(KeyValue::new(semconv::GRAPHQL_OPERATION_TYPE, ty_str));
-            if let (Some(name), Some(name_val)) = (op_name, op_name_val.as_ref()) {
+            if let (Some(name), Some(name_val)) = (operation_name, operation_name_val.as_ref()) {
                 span.set_attribute(KeyValue::new(
                     semconv::GRAPHQL_OPERATION_NAME,
                     name_val.clone(),
@@ -295,7 +295,7 @@ where
             } else {
                 span.update_name(ty_str);
             }
-        } else if let Some(name_val) = op_name_val.as_ref() {
+        } else if let Some(name_val) = operation_name_val.as_ref() {
             span.set_attribute(KeyValue::new(
                 semconv::GRAPHQL_OPERATION_NAME,
                 name_val.clone(),
@@ -308,7 +308,7 @@ where
                 sanitize_document(document),
             ));
         }
-        op_name_val
+        operation_name_val
     }
 
     /// The operation name shared by the request span and its phase spans,
@@ -317,8 +317,8 @@ where
         &self,
         request: &TracedRequest,
         document: &ast::Document,
-        requested_op_name: Option<&str>,
-        known_op_type: Option<ast::OperationType>,
+        requested_operation_name: Option<&str>,
+        known_operation_type: Option<ast::OperationType>,
     ) -> Option<StringValue> {
         request
             .operation_name
@@ -326,8 +326,8 @@ where
                 self.apply_operation_metadata(
                     &request.request_cx,
                     document,
-                    requested_op_name,
-                    known_op_type,
+                    requested_operation_name,
+                    known_operation_type,
                 )
             })
             .clone()
@@ -359,7 +359,7 @@ struct CachedFieldMeta {
 /// Per-request state, set in `on_request_start` for the
 /// [`RequestMode::Traced`] and [`RequestMode::PassThrough`] modes (none for
 /// [`RequestMode::Skip`], which opts out of every hook).
-enum RequestTrace {
+enum RequestState {
     Traced(TracedRequest),
     /// The caller's context, attached while resolvers run.
     PassThrough(Context),
@@ -490,7 +490,7 @@ where
         ctx: FieldWrapContext<'a>,
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
-        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
+        let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return next.resolve(ctx);
         };
 
@@ -587,18 +587,19 @@ where
         let parent_cx = resolve_parent_context(ctx.data());
         let mut builder = self
             .tracer
-            .span_builder(semconv::DEFAULT_OPERATION_SPAN_NAME)
+            .span_builder(semconv::SPAN_REQUEST_FALLBACK)
             .with_kind(SpanKind::Server);
 
-        let has_op = ctx.operation_name().is_some();
+        let has_operation_name = ctx.operation_name().is_some();
         let has_raw_doc =
             self.options.document_recording == DocumentRecording::Raw && !ctx.query().is_empty();
-        if has_op || has_raw_doc {
-            let mut attrs = Vec::with_capacity(usize::from(has_op) + usize::from(has_raw_doc));
-            if let Some(op_name) = ctx.operation_name() {
+        if has_operation_name || has_raw_doc {
+            let mut attrs =
+                Vec::with_capacity(usize::from(has_operation_name) + usize::from(has_raw_doc));
+            if let Some(operation_name) = ctx.operation_name() {
                 attrs.push(KeyValue::new(
                     semconv::GRAPHQL_OPERATION_NAME,
-                    op_name.to_owned(),
+                    operation_name.to_owned(),
                 ));
             }
             if has_raw_doc {
@@ -625,7 +626,7 @@ where
                 // `Context::current()`.
                 ctx.data_mut()
                     .insert(RequestTraceContext(request_cx.clone()));
-                ctx.set_state(RequestTrace::Traced(TracedRequest::new(request_cx)));
+                ctx.set_state(RequestState::Traced(TracedRequest::new(request_cx)));
                 RequestAction::Continue
             }
             RequestMode::PassThrough => {
@@ -635,7 +636,7 @@ where
                 drop(span);
                 ctx.data_mut()
                     .insert(RequestTraceContext(parent_cx.clone()));
-                ctx.set_state(RequestTrace::PassThrough(parent_cx));
+                ctx.set_state(RequestState::PassThrough(parent_cx));
                 RequestAction::Continue
             }
             RequestMode::Skip => {
@@ -649,7 +650,7 @@ where
     }
 
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
+        let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return next.run(ctx);
         };
         let guard = self.start_detached(state, semconv::SPAN_PARSE);
@@ -673,7 +674,7 @@ where
         ctx: ValidateContext<'a>,
         next: NextValidate<'a>,
     ) -> ValidateResult {
-        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
+        let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return next.run(ctx);
         };
         let _ = self.operation_name(state, ctx.document, ctx.operation_name, None);
@@ -688,31 +689,31 @@ where
         ctx: SubscribeContext<'a>,
         next: NextSubscribe<'a>,
     ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
-        let state = match ctx.state::<RequestTrace>() {
-            Some(RequestTrace::Traced(state)) => state,
-            Some(RequestTrace::PassThrough(parent_cx)) => {
+        let state = match ctx.state::<RequestState>() {
+            Some(RequestState::Traced(state)) => state,
+            Some(RequestState::PassThrough(parent_cx)) => {
                 let parent_cx = parent_cx.clone();
                 return Box::pin(async move { next.run(ctx).with_context(parent_cx).await });
             }
             None => return next.run(ctx),
         };
-        let cached_op_name = self.operation_name(
+        let cached_operation_name = self.operation_name(
             state,
             ctx.document,
             ctx.operation_name,
             Some(ctx.operation.operation_type),
         );
-        let op_name_val = cached_op_name.or_else(|| {
+        let operation_name_val = cached_operation_name.or_else(|| {
             ctx.operation_name
                 .or_else(|| ctx.operation.name.as_ref().map(ast::Name::as_str))
                 .map(|name| StringValue::from(Arc::<str>::from(name)))
         });
-        let mut attrs = Vec::with_capacity(1 + usize::from(op_name_val.is_some()));
+        let mut attrs = Vec::with_capacity(1 + usize::from(operation_name_val.is_some()));
         attrs.push(KeyValue::new(
             semconv::GRAPHQL_OPERATION_TYPE,
-            op_type_str(ctx.operation.operation_type),
+            ctx.operation.operation_type.as_str(),
         ));
-        if let Some(name_val) = op_name_val {
+        if let Some(name_val) = operation_name_val {
             attrs.push(KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name_val));
         }
 
@@ -739,18 +740,18 @@ where
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
-        let state = match ctx.state::<RequestTrace>() {
-            Some(RequestTrace::Traced(state)) => state,
-            Some(RequestTrace::PassThrough(parent_cx)) => {
+    ) -> ExecuteAction<'a> {
+        let state = match ctx.state::<RequestState>() {
+            Some(RequestState::Traced(state)) => state,
+            Some(RequestState::PassThrough(parent_cx)) => {
                 let parent_cx = parent_cx.clone();
-                return ExecuteControl::future(async move {
+                return ExecuteAction::future(async move {
                     next.run(ctx).with_context(parent_cx).await
                 });
             }
-            None => return ExecuteControl::Continue(ctx, next),
+            None => return ExecuteAction::Continue(ctx, next),
         };
-        let op_name_val = self.operation_name(
+        let operation_name_val = self.operation_name(
             state,
             ctx.info.document,
             ctx.info.operation_name,
@@ -763,12 +764,12 @@ where
             semconv::SPAN_EXECUTE
         };
 
-        let mut attrs = Vec::with_capacity(1 + usize::from(op_name_val.is_some()));
+        let mut attrs = Vec::with_capacity(1 + usize::from(operation_name_val.is_some()));
         attrs.push(KeyValue::new(
             semconv::GRAPHQL_OPERATION_TYPE,
-            op_type_str(ctx.info.operation_type),
+            ctx.info.operation_type.as_str(),
         ));
-        if let Some(name_val) = op_name_val {
+        if let Some(name_val) = operation_name_val {
             attrs.push(KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name_val));
         }
 
@@ -781,7 +782,7 @@ where
         let exec_cx = state.request_cx.with_span(span);
         let guard = SpanGuard::open(exec_cx.clone());
 
-        ExecuteControl::future(async move {
+        ExecuteAction::future(async move {
             let resp = next.run(ctx).with_context(exec_cx).await;
             finish_with_errors(guard, semconv::ERROR_TYPE_EXECUTE, &resp.errors);
             resp
@@ -803,7 +804,7 @@ where
         ctx: &RequestEndContext<'_>,
         response: Option<&mut ExecutionResponse>,
     ) {
-        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
+        let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return;
         };
         // artemis-core runs exactly one of `on_request_end` and
@@ -815,19 +816,11 @@ where
     }
 
     fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
-        let Some(RequestTrace::Traced(state)) = ctx.state::<RequestTrace>() else {
+        let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return;
         };
         // Dropping the open guard ends the span with `graphql.cancelled`.
         drop(SpanGuard::open(state.request_cx.clone()));
-    }
-}
-
-const fn op_type_str(op_type: ast::OperationType) -> &'static str {
-    match op_type {
-        ast::OperationType::Query => "query",
-        ast::OperationType::Mutation => "mutation",
-        ast::OperationType::Subscription => "subscription",
     }
 }
 

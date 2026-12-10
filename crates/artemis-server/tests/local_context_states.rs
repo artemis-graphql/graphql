@@ -107,12 +107,12 @@ fn nested_with_local_matches_list_with_local_precedence_and_clear_semantics() {
 
 #[test]
 fn with_local_empty_with_noop_update_stays_none() {
-    use artemis_server::IntoResolveOutput;
+    use artemis_server::IntoResolvedValue;
 
     let rv = WithLocal::empty(Value::Null)
         .with_update(LocalContextUpdate::ExtendMany(OrderedMap::new()))
-        .into_resolve_output();
-    assert!(rv.local_context.is_none());
+        .into_resolved_value();
+    assert!(rv.local_updates.is_none());
 }
 
 #[test]
@@ -121,7 +121,7 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
     use std::sync::Arc;
 
     use artemis_core::{LocalContext, LocalContextTree, ResolvedValue};
-    use artemis_server::IntoResolveOutput;
+    use artemis_server::IntoResolvedValue;
 
     let noop = LocalContextTree::Scoped {
         update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
@@ -131,17 +131,17 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
     // All-noop / empty items collapse to local_context == None.
     let all_noop = vec![
         WithLocal::empty(ResolvedValue::new(Value::Int(0))),
-        WithLocal::empty(ResolvedValue::with_tree(
+        WithLocal::empty(ResolvedValue::with_local_updates(
             Value::Int(1),
             Some(Box::new(noop.clone())),
         )),
     ]
-    .into_resolve_output();
+    .into_resolved_value();
     assert_eq!(
         all_noop.value,
         Value::List(vec![Value::Int(0), Value::Int(1)])
     );
-    assert!(all_noop.local_context.is_none());
+    assert!(all_noop.local_updates.is_none());
 
     // Mixed plain, noop, and non-canonical 1-entry ExtendMany stays aligned and canonical.
     let mut single_map = OrderedMap::new();
@@ -155,11 +155,11 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
     };
     let mixed = vec![
         None,
-        Some(WithLocal::empty(ResolvedValue::with_tree(
+        Some(WithLocal::empty(ResolvedValue::with_local_updates(
             Value::Int(1),
             Some(Box::new(noop)),
         ))),
-        Some(WithLocal::empty(ResolvedValue::with_tree(
+        Some(WithLocal::empty(ResolvedValue::with_local_updates(
             Value::Int(2),
             Some(Box::new(single_tree)),
         ))),
@@ -168,7 +168,7 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
             RowNote("three"),
         )),
     ]
-    .into_resolve_output();
+    .into_resolved_value();
     assert_eq!(
         mixed.value,
         Value::List(vec![
@@ -178,7 +178,7 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
             Value::Int(3),
         ])
     );
-    let tree = mixed.local_context.expect("expected List tree");
+    let tree = mixed.local_updates.expect("expected List tree");
     let (_, items) = tree.split_for_value(&LocalContext::new());
     let items = items.expect("list items");
     assert_eq!(items.len(), 4);

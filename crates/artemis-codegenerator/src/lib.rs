@@ -19,7 +19,8 @@
 //!   `{Type}Entity` trait per entity
 //!   with a typed reference resolver — **a missing method, or one with the
 //!   wrong argument, parent or return type, does not compile**;
-//! - `register(resolvers)`, an `artemis_server::Registration` that adds
+//! - `register(resolvers)` (and per-type `register_<type>(Arc<R>)`
+//!   functions), returning `impl artemis_server::Registration`, that add
 //!   the SDL, the scalar coercions and every resolver to a
 //!   `ServerBuilder`.
 //!
@@ -27,7 +28,7 @@
 //! makes the builder calls (`sdl_named`, `resolver`, `resolver_impl`,
 //! `subscription`, `subscription_impl`, `subscription_event`,
 //! `subscription_event_impl`, `list_stream_impl`, `entity`,
-//! `entity_impl`, `scalar`, `default_resolver`) a hand-written server
+//! `entity_impl`, `scalar`, `property_field`) a hand-written server
 //! would.
 //!
 //! # Use
@@ -55,7 +56,7 @@
 //!         .config(
 //!             Config::new()
 //!                 .scalar("DateTime", ScalarType::new("crate::DateTime"))
-//!                 .resolve_async("Product.warehouse")
+//!                 .resolver_async("Product.warehouse")
 //!                 .entity_async("Product"),
 //!         )
 //!         .generate()?;
@@ -159,9 +160,9 @@
 //! ## Which fields are methods
 //!
 //! The fields that need code are the ones `artemis-server`'s
-//! `ResolverRequirements` requires by default: root fields and fields with
+//! `Requirements` requires by default: root fields and fields with
 //! arguments, never federation `@external` fields. Every other field is a
-//! struct field. [`Config::resolve`] and [`Config::resolve_async`] make a
+//! struct field. [`Config::resolver`] and [`Config::resolver_async`] make a
 //! field a method (a computed field, or one loaded through a dataloader);
 //! [`Config::property`] keeps a field with arguments on the struct.
 //!
@@ -202,7 +203,7 @@
 //! }
 //! ```
 //!
-//! ## Async lists
+//! ## List streams
 //!
 //! [`Config::list_stream`] (or [`Config::list_stream_async`]) makes a list
 //! field's method return an unboxed stream of the list's items rather than the
@@ -230,7 +231,7 @@
 //! Every async trait method — root fields (`Query`, `Mutation`,
 //! `Subscription` subscribe and event methods), non-root object fields
 //! receiving `parent: &T`, federation entities ([`Config::entity_async`]),
-//! and async list streams ([`Config::list_stream_async`]) — uses
+//! and list streams ([`Config::list_stream_async`]) — uses
 //! return-position `impl Future<Output = Result<T, Error>> + Send`.
 //! Implement them as plain `async fn`: the future can borrow `&self`,
 //! `&Ctx<'_>` (or `&EntityCtx<'_>`), and `parent: &T` across `.await`
@@ -242,7 +243,7 @@
 //!
 //! ## Names
 //!
-//! Types and enum values become `UpperCamelCase`, fields and arguments
+//! Types and enum values become `PascalCase`, fields and arguments
 //! `snake_case` ([`naming`]); Rust keywords become raw identifiers
 //! (`r#type`) or get a trailing underscore (`self_`), names that collide
 //! after conversion get numeric suffixes, and runtime items whose names a

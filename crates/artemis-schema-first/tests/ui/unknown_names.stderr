@@ -23,7 +23,7 @@ error: `Node` is an interface, and resolvers are registered on object types; reg
    |                ^^^^
 
 error: `Mutation` has no field `removeBook`
-  --> tests/ui/unknown_names.rs:32:23
+  --> tests/ui/unknown_names.rs:32:16
    |
-32 |     #[mutation(name = "removeBook")]
-   |                       ^^^^^^^^^^^^
+32 |     #[mutation("removeBook")]
+   |                ^^^^^^^^^^^^

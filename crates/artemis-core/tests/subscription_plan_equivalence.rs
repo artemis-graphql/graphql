@@ -1786,11 +1786,11 @@ async fn instrumentation_forces_the_executor_with_identical_responses() {
     for limits in [false, true] {
         let hooks = Arc::new(Hooks::default());
         let probe = Arc::new(SubscriptionPlanProbe::observe());
-        let mut request = ExecutionRequest::new(query).with_instrumentation(hooks.clone());
+        let mut request = ExecutionRequest::new(query).instrumentation(hooks.clone());
         if limits {
             request = request
-                .with_instrumentation(Arc::new(artemis_core::MaxDepthInstrumentation::new(10)))
-                .with_instrumentation(Arc::new(artemis_core::MaxComplexityInstrumentation::new(
+                .instrumentation(Arc::new(artemis_core::MaxDepthInstrumentation::new(10)))
+                .instrumentation(Arc::new(artemis_core::MaxComplexityInstrumentation::new(
                     100,
                 )));
         }
@@ -1821,7 +1821,7 @@ async fn limits_are_enforced_at_subscribe_time() {
     ] {
         let probe = Arc::new(SubscriptionPlanProbe::observe());
         let mut request =
-            ExecutionRequest::new("subscription { box { leaf { i } } }").with_instrumentation(inst);
+            ExecutionRequest::new("subscription { box { leaf { i } } }").instrumentation(inst);
         request.data.insert(Events(vec![json("{}")]));
         request.data.insert_arc(Arc::clone(&probe));
         let error = subscribe(&schema, request).await.unwrap_err();

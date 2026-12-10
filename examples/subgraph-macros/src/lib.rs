@@ -60,7 +60,7 @@ impl InventoryResolvers {
         Ok(products.load(sku.into_inner()).await?)
     }
 
-    /// Products in SKU order, as an async list: with `@stream` each is
+    /// Products in SKU order, as a list stream: with `@stream` each is
     /// sent as the stream yields it.
     #[query(stream)]
     fn products(
@@ -127,7 +127,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .app_data_arc(Arc::clone(inventory))
         .loader(ProductLoader(Arc::clone(inventory)))
         .loader(WarehouseLoader(Arc::clone(inventory)))
-        .map_error::<InventoryError>()
+        .map_error_impl::<InventoryError>()
         .register((DateTime::register_scalar, InventoryResolvers))
         .build()
 }

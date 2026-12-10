@@ -31,15 +31,12 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use crate::error::GraphQLError;
+use crate::error::{GraphQLError, codes};
 use crate::executor::ExecutionResponse;
 use crate::incremental::IncrementalParts;
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
 use crate::value::Value;
-
-/// Well-known `extensions.code` for a request aborted by a timeout.
-pub const REQUEST_TIMEOUT_CODE: &str = "REQUEST_TIMEOUT";
 
 /// Default GraphQL error message for a timed-out request.
 pub const REQUEST_TIMEOUT_MESSAGE: &str = "Request timed out.";
@@ -47,7 +44,7 @@ pub const REQUEST_TIMEOUT_MESSAGE: &str = "Request timed out.";
 /// Build the standard GraphQL error for a timed-out request.
 pub fn request_timeout_error() -> GraphQLError {
     GraphQLError::new(REQUEST_TIMEOUT_MESSAGE)
-        .with_extension("code", Value::from(REQUEST_TIMEOUT_CODE))
+        .with_extension("code", Value::from(codes::REQUEST_TIMEOUT))
 }
 
 /// Build the standard error-only [`ExecutionResponse`] for a timed-out request.
@@ -73,14 +70,14 @@ pub(crate) fn incremental_timeout_response() -> ExecutionResponse {
 }
 
 /// Return `true` if `response` is a timeout response (`data` is absent and an
-/// error carries `extensions.code == REQUEST_TIMEOUT_CODE`).
+/// error carries `extensions.code == codes::REQUEST_TIMEOUT`).
 pub fn is_timeout_response(response: &ExecutionResponse) -> bool {
     response.data.is_none()
         && response.errors.iter().any(|e| {
             e.extensions
                 .get("code")
                 .and_then(Value::as_str)
-                .is_some_and(|code| code == REQUEST_TIMEOUT_CODE)
+                .is_some_and(|code| code == codes::REQUEST_TIMEOUT)
         })
 }
 
@@ -548,7 +545,20 @@ impl TimeoutBudget {
 /// Combine an optional explicit `deadline` and an optional `timeout` duration.
 ///
 /// When both are present, the stricter (earlier) deadline wins.
+#[inline]
 pub fn resolve_timeout(
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+) -> Option<TimeoutBudget> {
+    if deadline.is_none() && timeout.is_none() {
+        return None;
+    }
+    resolve_timeout_slow(deadline, timeout)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_timeout_slow(
     deadline: Option<Instant>,
     timeout: Option<Duration>,
 ) -> Option<TimeoutBudget> {
@@ -757,7 +767,7 @@ mod tests {
         assert_eq!(resp.errors[0].message, REQUEST_TIMEOUT_MESSAGE);
         assert_eq!(
             resp.errors[0].extensions.get("code"),
-            Some(&Value::String(REQUEST_TIMEOUT_CODE.to_owned()))
+            Some(&Value::String(codes::REQUEST_TIMEOUT.to_owned()))
         );
         assert!(is_timeout_response(&resp));
         assert!(!is_timeout_response(&ExecutionResponse::new(

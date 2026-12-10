@@ -1017,7 +1017,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_variable_definition(&mut self, var: &VariableDefinition) {
         self.print_description(var.description.as_ref());
         self.write_ascii(b'$');
-        self.write_compact(&var.variable.value);
+        self.write_compact(&var.name.value);
         self.write_str(if COMPACT { ":" } else { ": " });
         self.print_type(&var.ty);
         if let Some(default) = &var.default_value {
@@ -1129,7 +1129,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_fragment_spread(&mut self, spread: &FragmentSpread) {
         self.write_str("...");
-        self.write_compact(&spread.fragment_name.value);
+        self.write_compact(&spread.name.value);
         if !spread.directives.is_empty() {
             self.print_directives(&spread.directives);
         }
@@ -1528,7 +1528,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             }
             self.write_str(op.operation_type.as_str());
             self.write_str(if COMPACT { ":" } else { ": " });
-            self.write_compact(&op.named_type.value);
+            self.write_compact(&op.type_name.value);
         }
         self.indent_level -= 1;
         if !COMPACT {
@@ -1558,8 +1558,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_object_definition(&mut self, obj: &ObjectTypeDefinition) {
         self.print_description(obj.description.as_ref());
         self.out.write_prefixed_compact(b"type ", &obj.name.value);
-        if !obj.implements.is_empty() {
-            self.print_implements(&obj.implements);
+        if !obj.interfaces.is_empty() {
+            self.print_implements(&obj.interfaces);
         }
         if !obj.directives.is_empty() {
             self.print_directives(&obj.directives);
@@ -1573,8 +1573,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         self.print_description(iface.description.as_ref());
         self.out
             .write_prefixed_compact(b"interface ", &iface.name.value);
-        if !iface.implements.is_empty() {
-            self.print_implements(&iface.implements);
+        if !iface.interfaces.is_empty() {
+            self.print_implements(&iface.interfaces);
         }
         if !iface.directives.is_empty() {
             self.print_directives(&iface.directives);
@@ -1897,8 +1897,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_object_extension(&mut self, ext: &ObjectTypeExtension) {
         self.out
             .write_prefixed_compact(b"extend type ", &ext.name.value);
-        if !ext.implements.is_empty() {
-            self.print_implements(&ext.implements);
+        if !ext.interfaces.is_empty() {
+            self.print_implements(&ext.interfaces);
         }
         if !ext.directives.is_empty() {
             self.print_directives(&ext.directives);
@@ -1911,8 +1911,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_interface_extension(&mut self, ext: &InterfaceTypeExtension) {
         self.write_str("extend interface ");
         self.write_compact(&ext.name.value);
-        if !ext.implements.is_empty() {
-            self.print_implements(&ext.implements);
+        if !ext.interfaces.is_empty() {
+            self.print_implements(&ext.interfaces);
         }
         if !ext.directives.is_empty() {
             self.print_directives(&ext.directives);
@@ -1947,26 +1947,28 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 impl fmt::Display for SchemaCoordinate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Type { name, .. } => f.write_str(&name.value),
+            Self::Type { type_name, .. } => f.write_str(&type_name.value),
             Self::Member {
-                name, member_name, ..
-            } => write!(f, "{}.{}", name.value, member_name.value),
+                type_name,
+                member_name,
+                ..
+            } => write!(f, "{}.{}", type_name.value, member_name.value),
             Self::Argument {
-                name,
-                field_name,
+                type_name,
+                member_name,
                 argument_name,
                 ..
             } => write!(
                 f,
                 "{}.{}({}:)",
-                name.value, field_name.value, argument_name.value
+                type_name.value, member_name.value, argument_name.value
             ),
-            Self::Directive { name, .. } => write!(f, "@{}", name.value),
+            Self::Directive { directive_name, .. } => write!(f, "@{}", directive_name.value),
             Self::DirectiveArgument {
-                name,
+                directive_name,
                 argument_name,
                 ..
-            } => write!(f, "@{}({}:)", name.value, argument_name.value),
+            } => write!(f, "@{}({}:)", directive_name.value, argument_name.value),
         }
     }
 }

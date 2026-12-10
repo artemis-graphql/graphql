@@ -1,12 +1,12 @@
 //! End-to-end HTTP tests for Apollo federated tracing (`ftv1`) through
 //! `artemis-axum`: automatic header translation in [`GraphQL`] and
-//! [`GraphQLRequest::execute`] when `.federated_tracing(true)` is enabled,
+//! [`GraphQLRequest::execute`] when `.federated_tracing(...)` is enabled,
 //! [`GraphQLRequest::federated_trace`] for [`GraphQLRequest::into_parts`], and
-//! the [`federated_trace_request`] helper for custom handlers.
+//! the [`federated_tracing_request`] helper for custom handlers.
 
-use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse, federated_trace_request};
+use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse, federated_tracing_request};
 use artemis_core::{Value, json};
-use artemis_server::Server;
+use artemis_server::{FederatedTracingOptions, Server};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -105,7 +105,7 @@ fn federated_server() -> Server {
                 ("name", Value::String(format!("Widget {upc}"))),
             ]))
         })
-        .federated_tracing(true)
+        .federated_tracing(FederatedTracingOptions::new())
         .build()
         .expect("valid federated server")
 }
@@ -269,12 +269,12 @@ async fn graphql_request_extractor_forwards_ftv1_header_automatically() {
     let wrong_bytes = wrong_resp.into_body().collect().await.unwrap().to_bytes();
     assert!(decode_response_ftv1(&wrong_bytes).is_none());
 
-    // 4. Server without federated tracing enabled does not attach FederatedTraceRequest.
+    // 4. Server without federated tracing enabled does not attach FederatedTracingRequest.
     let untraced_server = Server::builder()
         .sdl("type Query { hasTrace: Boolean! }")
         .query("hasTrace", |ctx| {
             Ok(ctx
-                .data_opt::<artemis_server::FederatedTraceRequest>()
+                .data_opt::<artemis_server::FederatedTracingRequest>()
                 .is_some())
         })
         .build()
@@ -345,7 +345,7 @@ async fn graphql_request_extractor_with_helper_produces_ftv1_trace() {
         req: GraphQLRequest,
     ) -> GraphQLResponse {
         let (mut request, format) = req.into_parts();
-        if let Some(trace) = federated_trace_request(&headers) {
+        if let Some(trace) = federated_tracing_request(&headers) {
             request = request.data(trace);
         }
         GraphQLResponse::new(server.execute(request).await, format)

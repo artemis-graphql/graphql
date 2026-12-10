@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use artemis_core::{FieldResolver, ResolveContext, ResolveFuture, ScalarCoercer};
 use artemis_server::{
-    AsFieldValue, DirectiveLocation, DirectiveSite, Error, FieldError, FromValue, Id, IntoValue,
+    AsFieldValue, DirectiveSite, DirectiveTarget, Error, FieldError, FromValue, Id, IntoValue,
     MapResult, ObjectField, Request, Server, TakeFieldValue, Value, codes,
 };
 use common::{data, json, run};
@@ -181,11 +181,9 @@ fn prefix_wiring(
     site: &DirectiveSite<'_>,
     next: Arc<dyn FieldResolver>,
 ) -> Result<Arc<dyn FieldResolver>, String> {
-    let prefix = site
+    let prefix: String = site
         .arg("with")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("@prefix on {} needs a string `with:`", site.coordinate()))?
-        .to_owned();
+        .map_err(|_| format!("@prefix on {} needs a string `with:`", site.coordinate()))?;
     Ok(Arc::new(MapResult::new(next, move |r| {
         r.map(|v| match v {
             Value::String(s) => Value::String(format!("{prefix}{s}")),
@@ -203,7 +201,7 @@ struct Authorized {
 impl FieldResolver for Authorized {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let allowed = ctx
-            .data::<Roles>()
+            .data_opt::<Roles>()
             .is_some_and(|r| r.0.contains(&self.role.as_str()));
         if allowed {
             self.next.resolve(ctx)
@@ -219,12 +217,12 @@ fn auth_wiring(
     next: Arc<dyn FieldResolver>,
 ) -> Result<Arc<dyn FieldResolver>, String> {
     let role = site
-        .arg("role")
+        .arg_value("role")
         .and_then(Value::as_str)
         .ok_or("@auth needs role:")?
         .to_owned();
     // Object-level applications wrap outside field-level ones.
-    assert!(site.location == DirectiveLocation::Object || site.field.name == "about");
+    assert!(site.location == DirectiveTarget::Object || site.field.name == "about");
     Ok(Arc::new(Authorized { role, next }))
 }
 

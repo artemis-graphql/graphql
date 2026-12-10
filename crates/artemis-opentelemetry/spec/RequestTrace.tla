@@ -2,7 +2,7 @@
 \* Explicit model of one request's trace state in OpenTelemetryInstrumentation
 \* (src/instrumentation.rs, src/lifecycle.rs): the decision in
 \* `on_request_start` between three modes, what each stores
-\* (`RequestTraceContext` in request data, `RequestTrace` as per-request
+\* (`RequestTraceContext` in request data, `RequestState` as per-request
 \* state), what resolvers then see as `Context::current()`, and the request
 \* span's lifecycle under artemis-core's hook guarantees (docs/limits.md:
 \* exactly one of on_request_end and on_request_cancelled after Continue;

@@ -1,6 +1,6 @@
 [package]
 name = "artemis-schema-first"
-description = "Schema-first proc macros for artemis-server: #[resolvers] / #[resolver] / #[query] / #[mutation] / #[subscription] / #[entity] registration with typed argument and context extraction, derives for input objects, enums and scalars, and compile-time checks against the SDL"
+description = "Schema-first proc macros for artemis-server: #[resolvers] / #[resolver] / #[query] / #[mutation] / #[subscription] / #[entity] / #[entity_key] registration with typed argument and context extraction, derives for output objects (SimpleObject), input objects, enums and scalars, and compile-time checks against the SDL"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

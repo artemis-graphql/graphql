@@ -55,7 +55,7 @@ pub enum Domain0Status {
 
 impl Domain0Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -77,13 +77,13 @@ impl FromValue for Domain0Status {
 
 impl IntoValue for Domain0Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain0Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -108,7 +108,7 @@ pub enum Domain10Status {
 
 impl Domain10Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -130,13 +130,13 @@ impl FromValue for Domain10Status {
 
 impl IntoValue for Domain10Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain10Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -161,7 +161,7 @@ pub enum Domain11Status {
 
 impl Domain11Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -183,13 +183,13 @@ impl FromValue for Domain11Status {
 
 impl IntoValue for Domain11Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain11Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -214,7 +214,7 @@ pub enum Domain12Status {
 
 impl Domain12Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -236,13 +236,13 @@ impl FromValue for Domain12Status {
 
 impl IntoValue for Domain12Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain12Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -267,7 +267,7 @@ pub enum Domain13Status {
 
 impl Domain13Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -289,13 +289,13 @@ impl FromValue for Domain13Status {
 
 impl IntoValue for Domain13Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain13Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -320,7 +320,7 @@ pub enum Domain14Status {
 
 impl Domain14Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -342,13 +342,13 @@ impl FromValue for Domain14Status {
 
 impl IntoValue for Domain14Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain14Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -373,7 +373,7 @@ pub enum Domain15Status {
 
 impl Domain15Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -395,13 +395,13 @@ impl FromValue for Domain15Status {
 
 impl IntoValue for Domain15Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain15Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -426,7 +426,7 @@ pub enum Domain16Status {
 
 impl Domain16Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -448,13 +448,13 @@ impl FromValue for Domain16Status {
 
 impl IntoValue for Domain16Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain16Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -479,7 +479,7 @@ pub enum Domain17Status {
 
 impl Domain17Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -501,13 +501,13 @@ impl FromValue for Domain17Status {
 
 impl IntoValue for Domain17Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain17Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -532,7 +532,7 @@ pub enum Domain18Status {
 
 impl Domain18Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -554,13 +554,13 @@ impl FromValue for Domain18Status {
 
 impl IntoValue for Domain18Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain18Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -585,7 +585,7 @@ pub enum Domain19Status {
 
 impl Domain19Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -607,13 +607,13 @@ impl FromValue for Domain19Status {
 
 impl IntoValue for Domain19Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain19Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -638,7 +638,7 @@ pub enum Domain1Status {
 
 impl Domain1Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -660,13 +660,13 @@ impl FromValue for Domain1Status {
 
 impl IntoValue for Domain1Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain1Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -691,7 +691,7 @@ pub enum Domain20Status {
 
 impl Domain20Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -713,13 +713,13 @@ impl FromValue for Domain20Status {
 
 impl IntoValue for Domain20Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain20Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -744,7 +744,7 @@ pub enum Domain21Status {
 
 impl Domain21Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -766,13 +766,13 @@ impl FromValue for Domain21Status {
 
 impl IntoValue for Domain21Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain21Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -797,7 +797,7 @@ pub enum Domain22Status {
 
 impl Domain22Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -819,13 +819,13 @@ impl FromValue for Domain22Status {
 
 impl IntoValue for Domain22Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain22Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -850,7 +850,7 @@ pub enum Domain23Status {
 
 impl Domain23Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -872,13 +872,13 @@ impl FromValue for Domain23Status {
 
 impl IntoValue for Domain23Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain23Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -903,7 +903,7 @@ pub enum Domain24Status {
 
 impl Domain24Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -925,13 +925,13 @@ impl FromValue for Domain24Status {
 
 impl IntoValue for Domain24Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain24Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -956,7 +956,7 @@ pub enum Domain2Status {
 
 impl Domain2Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -978,13 +978,13 @@ impl FromValue for Domain2Status {
 
 impl IntoValue for Domain2Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain2Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1009,7 +1009,7 @@ pub enum Domain3Status {
 
 impl Domain3Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1031,13 +1031,13 @@ impl FromValue for Domain3Status {
 
 impl IntoValue for Domain3Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain3Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1062,7 +1062,7 @@ pub enum Domain4Status {
 
 impl Domain4Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1084,13 +1084,13 @@ impl FromValue for Domain4Status {
 
 impl IntoValue for Domain4Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain4Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1115,7 +1115,7 @@ pub enum Domain5Status {
 
 impl Domain5Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1137,13 +1137,13 @@ impl FromValue for Domain5Status {
 
 impl IntoValue for Domain5Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain5Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1168,7 +1168,7 @@ pub enum Domain6Status {
 
 impl Domain6Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1190,13 +1190,13 @@ impl FromValue for Domain6Status {
 
 impl IntoValue for Domain6Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain6Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1221,7 +1221,7 @@ pub enum Domain7Status {
 
 impl Domain7Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1243,13 +1243,13 @@ impl FromValue for Domain7Status {
 
 impl IntoValue for Domain7Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain7Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1274,7 +1274,7 @@ pub enum Domain8Status {
 
 impl Domain8Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1296,13 +1296,13 @@ impl FromValue for Domain8Status {
 
 impl IntoValue for Domain8Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain8Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -1327,7 +1327,7 @@ pub enum Domain9Status {
 
 impl Domain9Status {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -1349,13 +1349,13 @@ impl FromValue for Domain9Status {
 
 impl IntoValue for Domain9Status {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Domain9Status {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -10346,7 +10346,7 @@ pub enum Node {
 
 impl Node {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Domain0Entity(_) => "Domain0Entity",
             Self::Domain10Entity(_) => "Domain10Entity",
@@ -10529,7 +10529,7 @@ impl From<Domain9Entity> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Domain0Entity(v) => v.into_value(),
             Self::Domain10Entity(v) => v.into_value(),
@@ -10557,7 +10557,7 @@ impl IntoValue for Node {
             Self::Domain8Entity(v) => v.into_value(),
             Self::Domain9Entity(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -12392,7 +12392,7 @@ impl QueryDomain24ListArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// Resolvers of `Domain0Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain0Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain0EntityResolvers {
     /// Resolves `Domain0Entity.tags: [String!]!`.
     fn tags(
@@ -12413,7 +12413,7 @@ pub trait Domain0EntityEntity {
     ) -> Result<Option<Domain0Entity>, Error>;
 }
 
-/// Resolvers of `Domain10Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain10Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain10EntityResolvers {
     /// Resolves `Domain10Entity.tags: [String!]!`.
     fn tags(
@@ -12434,7 +12434,7 @@ pub trait Domain10EntityEntity {
     ) -> Result<Option<Domain10Entity>, Error>;
 }
 
-/// Resolvers of `Domain11Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain11Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain11EntityResolvers {
     /// Resolves `Domain11Entity.tags: [String!]!`.
     fn tags(
@@ -12455,7 +12455,7 @@ pub trait Domain11EntityEntity {
     ) -> Result<Option<Domain11Entity>, Error>;
 }
 
-/// Resolvers of `Domain12Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain12Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain12EntityResolvers {
     /// Resolves `Domain12Entity.tags: [String!]!`.
     fn tags(
@@ -12476,7 +12476,7 @@ pub trait Domain12EntityEntity {
     ) -> Result<Option<Domain12Entity>, Error>;
 }
 
-/// Resolvers of `Domain13Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain13Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain13EntityResolvers {
     /// Resolves `Domain13Entity.tags: [String!]!`.
     fn tags(
@@ -12497,7 +12497,7 @@ pub trait Domain13EntityEntity {
     ) -> Result<Option<Domain13Entity>, Error>;
 }
 
-/// Resolvers of `Domain14Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain14Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain14EntityResolvers {
     /// Resolves `Domain14Entity.tags: [String!]!`.
     fn tags(
@@ -12518,7 +12518,7 @@ pub trait Domain14EntityEntity {
     ) -> Result<Option<Domain14Entity>, Error>;
 }
 
-/// Resolvers of `Domain15Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain15Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain15EntityResolvers {
     /// Resolves `Domain15Entity.tags: [String!]!`.
     fn tags(
@@ -12539,7 +12539,7 @@ pub trait Domain15EntityEntity {
     ) -> Result<Option<Domain15Entity>, Error>;
 }
 
-/// Resolvers of `Domain16Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain16Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain16EntityResolvers {
     /// Resolves `Domain16Entity.tags: [String!]!`.
     fn tags(
@@ -12560,7 +12560,7 @@ pub trait Domain16EntityEntity {
     ) -> Result<Option<Domain16Entity>, Error>;
 }
 
-/// Resolvers of `Domain17Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain17Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain17EntityResolvers {
     /// Resolves `Domain17Entity.tags: [String!]!`.
     fn tags(
@@ -12581,7 +12581,7 @@ pub trait Domain17EntityEntity {
     ) -> Result<Option<Domain17Entity>, Error>;
 }
 
-/// Resolvers of `Domain18Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain18Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain18EntityResolvers {
     /// Resolves `Domain18Entity.tags: [String!]!`.
     fn tags(
@@ -12602,7 +12602,7 @@ pub trait Domain18EntityEntity {
     ) -> Result<Option<Domain18Entity>, Error>;
 }
 
-/// Resolvers of `Domain19Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain19Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain19EntityResolvers {
     /// Resolves `Domain19Entity.tags: [String!]!`.
     fn tags(
@@ -12623,7 +12623,7 @@ pub trait Domain19EntityEntity {
     ) -> Result<Option<Domain19Entity>, Error>;
 }
 
-/// Resolvers of `Domain1Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain1Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain1EntityResolvers {
     /// Resolves `Domain1Entity.tags: [String!]!`.
     fn tags(
@@ -12644,7 +12644,7 @@ pub trait Domain1EntityEntity {
     ) -> Result<Option<Domain1Entity>, Error>;
 }
 
-/// Resolvers of `Domain20Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain20Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain20EntityResolvers {
     /// Resolves `Domain20Entity.tags: [String!]!`.
     fn tags(
@@ -12665,7 +12665,7 @@ pub trait Domain20EntityEntity {
     ) -> Result<Option<Domain20Entity>, Error>;
 }
 
-/// Resolvers of `Domain21Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain21Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain21EntityResolvers {
     /// Resolves `Domain21Entity.tags: [String!]!`.
     fn tags(
@@ -12686,7 +12686,7 @@ pub trait Domain21EntityEntity {
     ) -> Result<Option<Domain21Entity>, Error>;
 }
 
-/// Resolvers of `Domain22Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain22Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain22EntityResolvers {
     /// Resolves `Domain22Entity.tags: [String!]!`.
     fn tags(
@@ -12707,7 +12707,7 @@ pub trait Domain22EntityEntity {
     ) -> Result<Option<Domain22Entity>, Error>;
 }
 
-/// Resolvers of `Domain23Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain23Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain23EntityResolvers {
     /// Resolves `Domain23Entity.tags: [String!]!`.
     fn tags(
@@ -12728,7 +12728,7 @@ pub trait Domain23EntityEntity {
     ) -> Result<Option<Domain23Entity>, Error>;
 }
 
-/// Resolvers of `Domain24Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain24Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain24EntityResolvers {
     /// Resolves `Domain24Entity.tags: [String!]!`.
     fn tags(
@@ -12749,7 +12749,7 @@ pub trait Domain24EntityEntity {
     ) -> Result<Option<Domain24Entity>, Error>;
 }
 
-/// Resolvers of `Domain2Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain2Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain2EntityResolvers {
     /// Resolves `Domain2Entity.tags: [String!]!`.
     fn tags(
@@ -12770,7 +12770,7 @@ pub trait Domain2EntityEntity {
     ) -> Result<Option<Domain2Entity>, Error>;
 }
 
-/// Resolvers of `Domain3Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain3Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain3EntityResolvers {
     /// Resolves `Domain3Entity.tags: [String!]!`.
     fn tags(
@@ -12791,7 +12791,7 @@ pub trait Domain3EntityEntity {
     ) -> Result<Option<Domain3Entity>, Error>;
 }
 
-/// Resolvers of `Domain4Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain4Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain4EntityResolvers {
     /// Resolves `Domain4Entity.tags: [String!]!`.
     fn tags(
@@ -12812,7 +12812,7 @@ pub trait Domain4EntityEntity {
     ) -> Result<Option<Domain4Entity>, Error>;
 }
 
-/// Resolvers of `Domain5Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain5Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain5EntityResolvers {
     /// Resolves `Domain5Entity.tags: [String!]!`.
     fn tags(
@@ -12833,7 +12833,7 @@ pub trait Domain5EntityEntity {
     ) -> Result<Option<Domain5Entity>, Error>;
 }
 
-/// Resolvers of `Domain6Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain6Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain6EntityResolvers {
     /// Resolves `Domain6Entity.tags: [String!]!`.
     fn tags(
@@ -12854,7 +12854,7 @@ pub trait Domain6EntityEntity {
     ) -> Result<Option<Domain6Entity>, Error>;
 }
 
-/// Resolvers of `Domain7Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain7Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain7EntityResolvers {
     /// Resolves `Domain7Entity.tags: [String!]!`.
     fn tags(
@@ -12875,7 +12875,7 @@ pub trait Domain7EntityEntity {
     ) -> Result<Option<Domain7Entity>, Error>;
 }
 
-/// Resolvers of `Domain8Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain8Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain8EntityResolvers {
     /// Resolves `Domain8Entity.tags: [String!]!`.
     fn tags(
@@ -12896,7 +12896,7 @@ pub trait Domain8EntityEntity {
     ) -> Result<Option<Domain8Entity>, Error>;
 }
 
-/// Resolvers of `Domain9Entity`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Domain9Entity`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait Domain9EntityResolvers {
     /// Resolves `Domain9Entity.tags: [String!]!`.
     fn tags(
@@ -14673,788 +14673,890 @@ type Query {
 "#)
 }
 
-/// Register the resolvers of [`Domain0EntityResolvers`] with `builder`.
-pub fn register_domain0_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain0EntityResolvers`] as a [`Registration`].
+pub fn register_domain0_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain0EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain0Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain0Entity>()?, Domain0EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain0Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain0Entity>()?;
+            let args = Domain0EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain0EntityEntity`] with `builder`.
-pub fn register_domain0_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain0EntityEntity`] as a [`Registration`].
+pub fn register_domain0_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain0EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain0Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain0EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain0Entity", move |ctx, representation| {
+            let key = Domain0EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain10EntityResolvers`] with `builder`.
-pub fn register_domain10_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain10EntityResolvers`] as a [`Registration`].
+pub fn register_domain10_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain10EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain10Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain10Entity>()?;
-        let args = Domain10EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain10Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain10Entity>()?;
+            let args = Domain10EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain10EntityEntity`] with `builder`.
-pub fn register_domain10_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain10EntityEntity`] as a [`Registration`].
+pub fn register_domain10_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain10EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain10Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain10EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain10Entity", move |ctx, representation| {
+            let key = Domain10EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain11EntityResolvers`] with `builder`.
-pub fn register_domain11_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain11EntityResolvers`] as a [`Registration`].
+pub fn register_domain11_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain11EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain11Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain11Entity>()?;
-        let args = Domain11EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain11Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain11Entity>()?;
+            let args = Domain11EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain11EntityEntity`] with `builder`.
-pub fn register_domain11_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain11EntityEntity`] as a [`Registration`].
+pub fn register_domain11_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain11EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain11Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain11EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain11Entity", move |ctx, representation| {
+            let key = Domain11EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain12EntityResolvers`] with `builder`.
-pub fn register_domain12_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain12EntityResolvers`] as a [`Registration`].
+pub fn register_domain12_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain12EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain12Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain12Entity>()?;
-        let args = Domain12EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain12Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain12Entity>()?;
+            let args = Domain12EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain12EntityEntity`] with `builder`.
-pub fn register_domain12_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain12EntityEntity`] as a [`Registration`].
+pub fn register_domain12_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain12EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain12Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain12EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain12Entity", move |ctx, representation| {
+            let key = Domain12EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain13EntityResolvers`] with `builder`.
-pub fn register_domain13_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain13EntityResolvers`] as a [`Registration`].
+pub fn register_domain13_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain13EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain13Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain13Entity>()?;
-        let args = Domain13EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain13Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain13Entity>()?;
+            let args = Domain13EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain13EntityEntity`] with `builder`.
-pub fn register_domain13_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain13EntityEntity`] as a [`Registration`].
+pub fn register_domain13_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain13EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain13Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain13EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain13Entity", move |ctx, representation| {
+            let key = Domain13EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain14EntityResolvers`] with `builder`.
-pub fn register_domain14_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain14EntityResolvers`] as a [`Registration`].
+pub fn register_domain14_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain14EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain14Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain14Entity>()?;
-        let args = Domain14EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain14Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain14Entity>()?;
+            let args = Domain14EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain14EntityEntity`] with `builder`.
-pub fn register_domain14_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain14EntityEntity`] as a [`Registration`].
+pub fn register_domain14_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain14EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain14Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain14EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain14Entity", move |ctx, representation| {
+            let key = Domain14EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain15EntityResolvers`] with `builder`.
-pub fn register_domain15_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain15EntityResolvers`] as a [`Registration`].
+pub fn register_domain15_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain15EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain15Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain15Entity>()?;
-        let args = Domain15EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain15Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain15Entity>()?;
+            let args = Domain15EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain15EntityEntity`] with `builder`.
-pub fn register_domain15_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain15EntityEntity`] as a [`Registration`].
+pub fn register_domain15_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain15EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain15Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain15EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain15Entity", move |ctx, representation| {
+            let key = Domain15EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain16EntityResolvers`] with `builder`.
-pub fn register_domain16_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain16EntityResolvers`] as a [`Registration`].
+pub fn register_domain16_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain16EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain16Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain16Entity>()?;
-        let args = Domain16EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain16Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain16Entity>()?;
+            let args = Domain16EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain16EntityEntity`] with `builder`.
-pub fn register_domain16_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain16EntityEntity`] as a [`Registration`].
+pub fn register_domain16_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain16EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain16Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain16EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain16Entity", move |ctx, representation| {
+            let key = Domain16EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain17EntityResolvers`] with `builder`.
-pub fn register_domain17_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain17EntityResolvers`] as a [`Registration`].
+pub fn register_domain17_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain17EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain17Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain17Entity>()?;
-        let args = Domain17EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain17Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain17Entity>()?;
+            let args = Domain17EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain17EntityEntity`] with `builder`.
-pub fn register_domain17_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain17EntityEntity`] as a [`Registration`].
+pub fn register_domain17_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain17EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain17Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain17EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain17Entity", move |ctx, representation| {
+            let key = Domain17EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain18EntityResolvers`] with `builder`.
-pub fn register_domain18_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain18EntityResolvers`] as a [`Registration`].
+pub fn register_domain18_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain18EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain18Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain18Entity>()?;
-        let args = Domain18EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain18Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain18Entity>()?;
+            let args = Domain18EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain18EntityEntity`] with `builder`.
-pub fn register_domain18_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain18EntityEntity`] as a [`Registration`].
+pub fn register_domain18_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain18EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain18Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain18EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain18Entity", move |ctx, representation| {
+            let key = Domain18EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain19EntityResolvers`] with `builder`.
-pub fn register_domain19_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain19EntityResolvers`] as a [`Registration`].
+pub fn register_domain19_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain19EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain19Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain19Entity>()?;
-        let args = Domain19EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain19Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain19Entity>()?;
+            let args = Domain19EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain19EntityEntity`] with `builder`.
-pub fn register_domain19_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain19EntityEntity`] as a [`Registration`].
+pub fn register_domain19_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain19EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain19Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain19EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain19Entity", move |ctx, representation| {
+            let key = Domain19EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain1EntityResolvers`] with `builder`.
-pub fn register_domain1_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain1EntityResolvers`] as a [`Registration`].
+pub fn register_domain1_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain1EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain1Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain1Entity>()?, Domain1EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain1Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain1Entity>()?;
+            let args = Domain1EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain1EntityEntity`] with `builder`.
-pub fn register_domain1_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain1EntityEntity`] as a [`Registration`].
+pub fn register_domain1_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain1EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain1Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain1EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain1Entity", move |ctx, representation| {
+            let key = Domain1EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain20EntityResolvers`] with `builder`.
-pub fn register_domain20_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain20EntityResolvers`] as a [`Registration`].
+pub fn register_domain20_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain20EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain20Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain20Entity>()?;
-        let args = Domain20EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain20Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain20Entity>()?;
+            let args = Domain20EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain20EntityEntity`] with `builder`.
-pub fn register_domain20_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain20EntityEntity`] as a [`Registration`].
+pub fn register_domain20_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain20EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain20Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain20EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain20Entity", move |ctx, representation| {
+            let key = Domain20EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain21EntityResolvers`] with `builder`.
-pub fn register_domain21_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain21EntityResolvers`] as a [`Registration`].
+pub fn register_domain21_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain21EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain21Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain21Entity>()?;
-        let args = Domain21EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain21Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain21Entity>()?;
+            let args = Domain21EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain21EntityEntity`] with `builder`.
-pub fn register_domain21_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain21EntityEntity`] as a [`Registration`].
+pub fn register_domain21_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain21EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain21Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain21EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain21Entity", move |ctx, representation| {
+            let key = Domain21EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain22EntityResolvers`] with `builder`.
-pub fn register_domain22_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain22EntityResolvers`] as a [`Registration`].
+pub fn register_domain22_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain22EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain22Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain22Entity>()?;
-        let args = Domain22EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain22Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain22Entity>()?;
+            let args = Domain22EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain22EntityEntity`] with `builder`.
-pub fn register_domain22_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain22EntityEntity`] as a [`Registration`].
+pub fn register_domain22_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain22EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain22Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain22EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain22Entity", move |ctx, representation| {
+            let key = Domain22EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain23EntityResolvers`] with `builder`.
-pub fn register_domain23_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain23EntityResolvers`] as a [`Registration`].
+pub fn register_domain23_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain23EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain23Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain23Entity>()?;
-        let args = Domain23EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain23Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain23Entity>()?;
+            let args = Domain23EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain23EntityEntity`] with `builder`.
-pub fn register_domain23_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain23EntityEntity`] as a [`Registration`].
+pub fn register_domain23_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain23EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain23Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain23EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain23Entity", move |ctx, representation| {
+            let key = Domain23EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain24EntityResolvers`] with `builder`.
-pub fn register_domain24_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain24EntityResolvers`] as a [`Registration`].
+pub fn register_domain24_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain24EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain24Entity", "tags", move |ctx| {
-        let parent = ctx.parent::<Domain24Entity>()?;
-        let args = Domain24EntityTagsArgs::from_ctx(&ctx)?;
-        resolvers.tags(&ctx, parent, args)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain24Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain24Entity>()?;
+            let args = Domain24EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain24EntityEntity`] with `builder`.
-pub fn register_domain24_entity_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`Domain24EntityEntity`] as a [`Registration`].
+pub fn register_domain24_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain24EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain24Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain24EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain24Entity", move |ctx, representation| {
+            let key = Domain24EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain2EntityResolvers`] with `builder`.
-pub fn register_domain2_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain2EntityResolvers`] as a [`Registration`].
+pub fn register_domain2_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain2EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain2Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain2Entity>()?, Domain2EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain2Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain2Entity>()?;
+            let args = Domain2EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain2EntityEntity`] with `builder`.
-pub fn register_domain2_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain2EntityEntity`] as a [`Registration`].
+pub fn register_domain2_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain2EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain2Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain2EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain2Entity", move |ctx, representation| {
+            let key = Domain2EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain3EntityResolvers`] with `builder`.
-pub fn register_domain3_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain3EntityResolvers`] as a [`Registration`].
+pub fn register_domain3_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain3EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain3Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain3Entity>()?, Domain3EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain3Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain3Entity>()?;
+            let args = Domain3EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain3EntityEntity`] with `builder`.
-pub fn register_domain3_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain3EntityEntity`] as a [`Registration`].
+pub fn register_domain3_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain3EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain3Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain3EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain3Entity", move |ctx, representation| {
+            let key = Domain3EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain4EntityResolvers`] with `builder`.
-pub fn register_domain4_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain4EntityResolvers`] as a [`Registration`].
+pub fn register_domain4_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain4EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain4Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain4Entity>()?, Domain4EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain4Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain4Entity>()?;
+            let args = Domain4EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain4EntityEntity`] with `builder`.
-pub fn register_domain4_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain4EntityEntity`] as a [`Registration`].
+pub fn register_domain4_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain4EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain4Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain4EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain4Entity", move |ctx, representation| {
+            let key = Domain4EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain5EntityResolvers`] with `builder`.
-pub fn register_domain5_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain5EntityResolvers`] as a [`Registration`].
+pub fn register_domain5_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain5EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain5Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain5Entity>()?, Domain5EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain5Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain5Entity>()?;
+            let args = Domain5EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain5EntityEntity`] with `builder`.
-pub fn register_domain5_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain5EntityEntity`] as a [`Registration`].
+pub fn register_domain5_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain5EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain5Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain5EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain5Entity", move |ctx, representation| {
+            let key = Domain5EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain6EntityResolvers`] with `builder`.
-pub fn register_domain6_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain6EntityResolvers`] as a [`Registration`].
+pub fn register_domain6_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain6EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain6Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain6Entity>()?, Domain6EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain6Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain6Entity>()?;
+            let args = Domain6EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain6EntityEntity`] with `builder`.
-pub fn register_domain6_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain6EntityEntity`] as a [`Registration`].
+pub fn register_domain6_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain6EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain6Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain6EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain6Entity", move |ctx, representation| {
+            let key = Domain6EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain7EntityResolvers`] with `builder`.
-pub fn register_domain7_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain7EntityResolvers`] as a [`Registration`].
+pub fn register_domain7_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain7EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain7Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain7Entity>()?, Domain7EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain7Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain7Entity>()?;
+            let args = Domain7EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain7EntityEntity`] with `builder`.
-pub fn register_domain7_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain7EntityEntity`] as a [`Registration`].
+pub fn register_domain7_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain7EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain7Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain7EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain7Entity", move |ctx, representation| {
+            let key = Domain7EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain8EntityResolvers`] with `builder`.
-pub fn register_domain8_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain8EntityResolvers`] as a [`Registration`].
+pub fn register_domain8_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain8EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain8Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain8Entity>()?, Domain8EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain8Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain8Entity>()?;
+            let args = Domain8EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain8EntityEntity`] with `builder`.
-pub fn register_domain8_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain8EntityEntity`] as a [`Registration`].
+pub fn register_domain8_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain8EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain8Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain8EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain8Entity", move |ctx, representation| {
+            let key = Domain8EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain9EntityResolvers`] with `builder`.
-pub fn register_domain9_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain9EntityResolvers`] as a [`Registration`].
+pub fn register_domain9_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain9EntityResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Domain9Entity", "tags", move |ctx| {
-        resolvers.tags(&ctx, ctx.parent::<Domain9Entity>()?, Domain9EntityTagsArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Domain9Entity", "tags", move |ctx| {
+            let parent = ctx.parent::<Domain9Entity>()?;
+            let args = Domain9EntityTagsArgs::from_ctx(&ctx)?;
+            resolvers.tags(&ctx, parent, args)
+        })
+    }
 }
 
-/// Register the resolvers of [`Domain9EntityEntity`] with `builder`.
-pub fn register_domain9_entity_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`Domain9EntityEntity`] as a [`Registration`].
+pub fn register_domain9_entity_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: Domain9EntityEntity + Send + Sync + 'static,
 {
-    builder.entity("Domain9Entity", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, Domain9EntityKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Domain9Entity", move |ctx, representation| {
+            let key = Domain9EntityKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "domain0", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain0(&ctx, QueryDomain0Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain0List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain0_list(&ctx, QueryDomain0ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain1", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain1(&ctx, QueryDomain1Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain1List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain1_list(&ctx, QueryDomain1ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain2", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain2(&ctx, QueryDomain2Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain2List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain2_list(&ctx, QueryDomain2ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain3", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain3(&ctx, QueryDomain3Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain3List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain3_list(&ctx, QueryDomain3ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain4", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain4(&ctx, QueryDomain4Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain4List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain4_list(&ctx, QueryDomain4ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain5", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain5(&ctx, QueryDomain5Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain5List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain5_list(&ctx, QueryDomain5ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain6", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain6(&ctx, QueryDomain6Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain6List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain6_list(&ctx, QueryDomain6ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain7", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain7(&ctx, QueryDomain7Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain7List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain7_list(&ctx, QueryDomain7ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain8", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain8(&ctx, QueryDomain8Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain8List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain8_list(&ctx, QueryDomain8ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain9", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain9(&ctx, QueryDomain9Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain9List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain9_list(&ctx, QueryDomain9ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain10", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain10(&ctx, QueryDomain10Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain10List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain10_list(&ctx, QueryDomain10ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain11", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain11(&ctx, QueryDomain11Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain11List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain11_list(&ctx, QueryDomain11ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain12", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain12(&ctx, QueryDomain12Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain12List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain12_list(&ctx, QueryDomain12ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain13", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain13(&ctx, QueryDomain13Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain13List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain13_list(&ctx, QueryDomain13ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain14", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain14(&ctx, QueryDomain14Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain14List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain14_list(&ctx, QueryDomain14ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain15", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain15(&ctx, QueryDomain15Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain15List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain15_list(&ctx, QueryDomain15ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain16", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain16(&ctx, QueryDomain16Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain16List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain16_list(&ctx, QueryDomain16ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain17", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain17(&ctx, QueryDomain17Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain17List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain17_list(&ctx, QueryDomain17ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain18", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain18(&ctx, QueryDomain18Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain18List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain18_list(&ctx, QueryDomain18ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain19", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain19(&ctx, QueryDomain19Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain19List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain19_list(&ctx, QueryDomain19ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain20", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain20(&ctx, QueryDomain20Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain20List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain20_list(&ctx, QueryDomain20ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain21", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain21(&ctx, QueryDomain21Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain21List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain21_list(&ctx, QueryDomain21ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain22", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain22(&ctx, QueryDomain22Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain22List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain22_list(&ctx, QueryDomain22ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain23", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain23(&ctx, QueryDomain23Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain23List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain23_list(&ctx, QueryDomain23ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain24", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain24(&ctx, QueryDomain24Args::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "domain24List", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.domain24_list(&ctx, QueryDomain24ListArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "health", move |ctx| resolvers.health(&ctx))
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "domain0", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain0(&ctx, QueryDomain0Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain0List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain0_list(&ctx, QueryDomain0ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain1", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain1(&ctx, QueryDomain1Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain1List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain1_list(&ctx, QueryDomain1ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain2", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain2(&ctx, QueryDomain2Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain2List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain2_list(&ctx, QueryDomain2ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain3", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain3(&ctx, QueryDomain3Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain3List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain3_list(&ctx, QueryDomain3ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain4", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain4(&ctx, QueryDomain4Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain4List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain4_list(&ctx, QueryDomain4ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain5", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain5(&ctx, QueryDomain5Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain5List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain5_list(&ctx, QueryDomain5ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain6", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain6(&ctx, QueryDomain6Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain6List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain6_list(&ctx, QueryDomain6ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain7", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain7(&ctx, QueryDomain7Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain7List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain7_list(&ctx, QueryDomain7ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain8", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain8(&ctx, QueryDomain8Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain8List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain8_list(&ctx, QueryDomain8ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain9", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain9(&ctx, QueryDomain9Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain9List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain9_list(&ctx, QueryDomain9ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain10", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain10(&ctx, QueryDomain10Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain10List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain10_list(&ctx, QueryDomain10ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain11", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain11(&ctx, QueryDomain11Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain11List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain11_list(&ctx, QueryDomain11ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain12", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain12(&ctx, QueryDomain12Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain12List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain12_list(&ctx, QueryDomain12ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain13", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain13(&ctx, QueryDomain13Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain13List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain13_list(&ctx, QueryDomain13ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain14", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain14(&ctx, QueryDomain14Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain14List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain14_list(&ctx, QueryDomain14ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain15", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain15(&ctx, QueryDomain15Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain15List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain15_list(&ctx, QueryDomain15ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain16", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain16(&ctx, QueryDomain16Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain16List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain16_list(&ctx, QueryDomain16ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain17", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain17(&ctx, QueryDomain17Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain17List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain17_list(&ctx, QueryDomain17ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain18", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain18(&ctx, QueryDomain18Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain18List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain18_list(&ctx, QueryDomain18ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain19", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain19(&ctx, QueryDomain19Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain19List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain19_list(&ctx, QueryDomain19ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain20", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain20(&ctx, QueryDomain20Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain20List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain20_list(&ctx, QueryDomain20ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain21", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain21(&ctx, QueryDomain21Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain21List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain21_list(&ctx, QueryDomain21ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain22", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain22(&ctx, QueryDomain22Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain22List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain22_list(&ctx, QueryDomain22ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain23", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain23(&ctx, QueryDomain23Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain23List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain23_list(&ctx, QueryDomain23ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain24", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain24(&ctx, QueryDomain24Args::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "domain24List", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.domain24_list(&ctx, QueryDomain24ListArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "health", move |ctx| resolvers.health(&ctx))
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -15465,58 +15567,58 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_domain0_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain0_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain10_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain10_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain11_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain11_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain12_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain12_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain13_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain13_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain14_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain14_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain15_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain15_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain16_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain16_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain17_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain17_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain18_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain18_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain19_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain19_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain1_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain1_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain20_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain20_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain21_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain21_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain22_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain22_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain23_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain23_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain24_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain24_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain2_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain2_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain3_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain3_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain4_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain4_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain5_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain5_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain6_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain6_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain7_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain7_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain8_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain8_entity_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain9_entity(Arc::clone(&resolvers), builder);
-        let builder = register_domain9_entity_entity(Arc::clone(&resolvers), builder);
-        register_query(resolvers, builder)
+        register_schema(builder)
+            .register(register_domain0_entity(Arc::clone(&resolvers)))
+            .register(register_domain0_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain10_entity(Arc::clone(&resolvers)))
+            .register(register_domain10_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain11_entity(Arc::clone(&resolvers)))
+            .register(register_domain11_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain12_entity(Arc::clone(&resolvers)))
+            .register(register_domain12_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain13_entity(Arc::clone(&resolvers)))
+            .register(register_domain13_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain14_entity(Arc::clone(&resolvers)))
+            .register(register_domain14_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain15_entity(Arc::clone(&resolvers)))
+            .register(register_domain15_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain16_entity(Arc::clone(&resolvers)))
+            .register(register_domain16_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain17_entity(Arc::clone(&resolvers)))
+            .register(register_domain17_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain18_entity(Arc::clone(&resolvers)))
+            .register(register_domain18_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain19_entity(Arc::clone(&resolvers)))
+            .register(register_domain19_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain1_entity(Arc::clone(&resolvers)))
+            .register(register_domain1_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain20_entity(Arc::clone(&resolvers)))
+            .register(register_domain20_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain21_entity(Arc::clone(&resolvers)))
+            .register(register_domain21_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain22_entity(Arc::clone(&resolvers)))
+            .register(register_domain22_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain23_entity(Arc::clone(&resolvers)))
+            .register(register_domain23_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain24_entity(Arc::clone(&resolvers)))
+            .register(register_domain24_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain2_entity(Arc::clone(&resolvers)))
+            .register(register_domain2_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain3_entity(Arc::clone(&resolvers)))
+            .register(register_domain3_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain4_entity(Arc::clone(&resolvers)))
+            .register(register_domain4_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain5_entity(Arc::clone(&resolvers)))
+            .register(register_domain5_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain6_entity(Arc::clone(&resolvers)))
+            .register(register_domain6_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain7_entity(Arc::clone(&resolvers)))
+            .register(register_domain7_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain8_entity(Arc::clone(&resolvers)))
+            .register(register_domain8_entity_entity(Arc::clone(&resolvers)))
+            .register(register_domain9_entity(Arc::clone(&resolvers)))
+            .register(register_domain9_entity_entity(Arc::clone(&resolvers)))
+            .register(register_query(resolvers))
     }
 }
 

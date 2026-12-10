@@ -4,7 +4,8 @@
 //!   implementing `GraphQLType` and `ObjectType`.
 //! - `#[object(complex)]` — computed fields and/or federation entity resolvers
 //!   for a `#[derive(SimpleObject)]` type, implementing `ComplexObject`.
-//!   `&self` deserializes the parent object via `FromValue`.
+//!   `&self` reads the typed parent object via `ctx.parent::<Self>()` (or
+//!   `ctx.parent_arc::<Self>()` in `async fn`).
 //! - `#[object(extends)]` — `extend type Name { ... }` for hybrid subgraphs,
 //!   implementing `ObjectExtension`.
 //! - `#[object(subscription)]` — `Subscription` root object type, implementing
@@ -19,11 +20,11 @@ use crate::args::{Args, Positional};
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath, lazy};
 use crate::forms::{
-    EntityFlags, EntityFnError, EntityFnKind, EntityItemError, EntityItemKind, EntityKeyError,
-    EntitySym, decide_entity_fn, decide_entity_item, decide_entity_key,
+    EntityAttrSite, EntityFlags, EntityFnKind, EntityItemKind, EntitySym, decide_entity_fn,
+    decide_entity_item, decide_entity_key,
 };
 use crate::func::{self, Func, Gen, Output, ReceiverMode, Role, Site, StrippedHelper};
-use crate::item::{RawImplFn, RawImplItem, RawItemImpl};
+use crate::item::{EntityMode, RawImplFn, RawImplItem, RawItemImpl, emit_declared_entity_chain};
 use crate::meta::{
     ArgDefault, DirectiveMask, Directives, emit_opt_desc, extract_doc_comment, parse_rename_rule,
     push_syn_err,
@@ -171,24 +172,6 @@ struct ParamMeta {
     desc: Option<String>,
     default: Option<ArgDefault>,
     directives: Directives,
-}
-
-enum EntityMode {
-    Single,
-    Batch,
-    LoaderKey {
-        loader: Box<Type>,
-        name: Option<LitStr>,
-    },
-}
-
-enum ItemEntityMode {
-    LoaderDirect {
-        loader: Box<Type>,
-        name: Option<LitStr>,
-        keys: Vec<LitStr>,
-    },
-    FromRepresentation,
 }
 
 struct FieldEntry<'a> {
@@ -363,7 +346,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
 
     // Collect and strip impl-level `#[entity(...)]` attributes (e.g.
     // `#[entity(key = "sku", loader = ProductLoader)]` or `#[entity(from_representation)]`).
-    let mut item_entities: Vec<ItemEntityMode> = Vec::new();
+    let mut item_entities: Vec<EntityMode> = Vec::new();
     let mut first_item_entity_span: Option<Span> = None;
     if !item.attrs.is_empty() {
         let mut i = 0;
@@ -539,6 +522,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                             );
                         }
                     }
+                    EntityMode::LoaderDirect { .. } | EntityMode::FromRepresentation => {
+                        unreachable!("declarative entity is not a method")
+                    }
                 }
                 entities.push(EntityEntry {
                     mode: ent_mode,
@@ -581,7 +567,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     Site::ListStream if matches!(parsed.output, Output::Unit) => {
                         errors.at(
                             ret_span,
-                            "an async-list resolver (`#[graphql(stream)]`) returns a stream of \
+                            "a list-stream resolver (`#[graphql(stream)]`) returns a stream of \
                              the list's items: `impl Stream<Item = T>` (or `Result<impl Stream<Item = T>, E>`)",
                         );
                     }
@@ -611,7 +597,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                             errors.spanned(
                                 stream_ty,
                                 "a field resolver returns one value, not a stream: add \
-                                 `#[graphql(stream)]` for an async list, or use \
+                                 `#[graphql(stream)]` for a list stream, or use \
                                  `#[object(subscription)]` for a subscription root",
                             );
                         }
@@ -711,20 +697,20 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             });
             emit::punct(out, ';', Spacing::Alone, cs);
         }
-        emit::ident(out, "__registry", cs);
+        emit::ident(out, "__artemis_registry", cs);
         emit::punct(out, '.', Spacing::Alone, cs);
         emit::ident(out, "add_registration", cs);
         emit::group(out, Delimiter::Parenthesis, cs, |a| {
             emit::ident(a, "move", cs);
             emit::punct(a, '|', Spacing::Alone, cs);
-            emit::ident(a, "__builder", cs);
+            emit::ident(a, "__artemis_builder", cs);
             emit::punct(a, ':', Spacing::Alone, cs);
             server.emit(a, cs);
             emit::colon2(a, cs);
             emit::ident(a, "ServerBuilder", cs);
             emit::punct(a, '|', Spacing::Alone, cs);
             emit::group(a, Delimiter::Brace, cs, |blk| {
-                emit::ident(blk, "__builder", cs);
+                emit::ident(blk, "__artemis_builder", cs);
                 for f in &fields {
                     let g = Gen {
                         krate: server,
@@ -736,19 +722,14 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     emit_field_registration_chain(&g, &f.func, &gql_name, &f.gql_name, blk);
                 }
                 for ent in &item_entities {
-                    emit_item_entity_registration_chain(server, &gql_name, ent, &empty, blk);
+                    emit_declared_entity_chain(server, &gql_name, ent, &empty, blk);
                 }
                 for ent in &entities {
-                    let site = match ent.mode {
-                        EntityMode::Single => Site::EntitySingle,
-                        EntityMode::Batch => Site::EntityBatch,
-                        EntityMode::LoaderKey { .. } => Site::EntityLoader,
-                    };
                     let g = Gen {
                         krate: server,
                         callee: Callee::Method(ent.func.ident),
                         type_name: &gql_name,
-                        site,
+                        site: ent.mode.site(),
                         empty: &empty,
                     };
                     emit_entity_registration_chain(&g, &ent.func, &gql_name, &ent.mode, blk);
@@ -766,12 +747,12 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                         ::std::borrow::Cow::Borrowed(#gql_name)
                     }
 
-                    fn register(__registry: &mut #cf::TypeRegistry) {
-                        if !__registry.begin_type(#gql_name) {
+                    fn register(__artemis_registry: &mut #cf::TypeRegistry) {
+                        if !__artemis_registry.begin_type(#gql_name) {
                             return;
                         }
                         #register_type_stmts
-                        __registry.register_object(
+                        __artemis_registry.register_object(
                             #cf::ObjectMeta::new(#gql_name)
                                 #container_desc_call
                                 #(.implements(#implements_lits))*
@@ -783,8 +764,8 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
 
                 impl #impl_generics #cf::ObjectType for #self_ty #where_clause {
                     #[allow(unused_variables, deprecated)]
-                    fn register_object(self, __registry: &mut #cf::TypeRegistry) {
-                        <Self as #cf::GraphQLType>::register(__registry);
+                    fn register_resolvers(self, __artemis_registry: &mut #cf::TypeRegistry) {
+                        <Self as #cf::GraphQLType>::register(__artemis_registry);
                         #reg_step
                     }
                 }
@@ -794,9 +775,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             quote! {
                 impl #impl_generics #cf::ComplexObject for #self_ty #where_clause {
                     #[allow(deprecated)]
-                    fn register_complex(__registry: &mut #cf::TypeRegistry) {
+                    fn register_complex(__artemis_registry: &mut #cf::TypeRegistry) {
                         #register_type_stmts
-                        __registry.augment_object(
+                        __artemis_registry.augment_object(
                             #gql_name,
                             ::std::vec![#field_meta_vec_items],
                             ::std::vec![#container_dir_vec],
@@ -815,9 +796,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     }
 
                     #[allow(unused_variables, deprecated)]
-                    fn register_extension(self, __registry: &mut #cf::TypeRegistry) {
+                    fn register_extension(self, __artemis_registry: &mut #cf::TypeRegistry) {
                         #register_type_stmts
-                        __registry.augment_object(
+                        __artemis_registry.augment_object(
                             #gql_name,
                             ::std::vec![#field_meta_vec_items],
                             ::std::vec![#container_dir_vec],
@@ -835,12 +816,12 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                         ::std::borrow::Cow::Borrowed(#gql_name)
                     }
 
-                    fn register(__registry: &mut #cf::TypeRegistry) {
-                        if !__registry.begin_type(#gql_name) {
+                    fn register(__artemis_registry: &mut #cf::TypeRegistry) {
+                        if !__artemis_registry.begin_type(#gql_name) {
                             return;
                         }
                         #register_type_stmts
-                        __registry.register_object(
+                        __artemis_registry.register_object(
                             #cf::ObjectMeta::new(#gql_name)
                                 #container_desc_call
                                 #(.implements(#implements_lits))*
@@ -852,8 +833,8 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
 
                 impl #impl_generics #cf::SubscriptionType for #self_ty #where_clause {
                     #[allow(unused_variables, deprecated)]
-                    fn register_subscription(self, __registry: &mut #cf::TypeRegistry) {
-                        <Self as #cf::GraphQLType>::register(__registry);
+                    fn register_subscription(self, __artemis_registry: &mut #cf::TypeRegistry) {
+                        <Self as #cf::GraphQLType>::register(__artemis_registry);
                         #reg_step
                     }
                 }
@@ -900,7 +881,7 @@ fn parse_item_entity_attr(
     entity_attr: &syn::Attribute,
     gql_name: &str,
     errors: &mut Errors,
-) -> Option<ItemEntityMode> {
+) -> Option<EntityMode> {
     let args = match Args::from_attr(entity_attr) {
         Ok(a) => a,
         Err(e) => {
@@ -927,11 +908,7 @@ fn parse_item_entity_attr(
             return None;
         }
     };
-    let mut sym_buf = [EntitySym::Other; 2];
-    let sym_len = args.positional.len().min(2);
-    for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
-        *slot = EntitySym::of(p);
-    }
+    let (sym_buf, sym_len) = EntitySym::collect::<2>(&args.positional);
     let syms = &sym_buf[..sym_len];
     if let Some(Positional::Ident(ty_ident)) = args.positional.first()
         && EntitySym::of(&args.positional[0]) == EntitySym::Ident
@@ -952,46 +929,16 @@ fn parse_item_entity_attr(
             default_type: true,
         },
     ) {
-        Ok((_, EntityItemKind::Loader)) => Some(ItemEntityMode::LoaderDirect {
+        Ok((_, EntityItemKind::Loader)) => Some(EntityMode::LoaderDirect {
             loader: loader.expect("decided from `loader`"),
             name: loader_name,
             keys: keys.expect("decided from `key`"),
         }),
-        Ok((_, EntityItemKind::FromRepresentation)) => Some(ItemEntityMode::FromRepresentation),
-        Err(EntityItemError::BatchOnItem) => {
+        Ok((_, EntityItemKind::FromRepresentation)) => Some(EntityMode::FromRepresentation),
+        Err(err) => {
             errors.spanned(
                 entity_attr,
-                "`batch` goes on an `#[entity(batch)]` method, not on the `#[object]` impl block",
-            );
-            None
-        }
-        Err(EntityItemError::FromRepresentationConflict) => {
-            errors.spanned(
-                entity_attr,
-                "`from_representation` cannot be combined with `loader`, `loader_name`, or `key`",
-            );
-            None
-        }
-        Err(EntityItemError::LoaderWithoutKey) => {
-            errors.spanned(
-                entity_attr,
-                "`loader = ...` on `#[object]` needs `key = \"field\"` (or `key = [\"a\", \"b\"]`); \
-                 for custom key projection, use `#[entity_key(loader = ...)]` on a method",
-            );
-            None
-        }
-        Err(EntityItemError::KeyWithoutLoader) => {
-            errors.spanned(entity_attr, "`key` needs `loader = L`");
-            None
-        }
-        Err(EntityItemError::LoaderNameWithoutLoader) => {
-            errors.spanned(entity_attr, "`loader_name` needs `loader = L`");
-            None
-        }
-        Err(EntityItemError::MissingMode | EntityItemError::Form | EntityItemError::NoType) => {
-            errors.spanned(
-                entity_attr,
-                "expected `#[entity(key = \"field\", loader = L)]` or `#[entity(from_representation)]`",
+                err.message(EntityAttrSite::Object, syms.is_empty()),
             );
             None
         }
@@ -1025,11 +972,7 @@ fn parse_entity_method_attr(
                 return None;
             }
         };
-        let mut sym_buf = [EntitySym::Other; 1];
-        let sym_len = args.positional.len().min(1);
-        for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
-            *slot = EntitySym::of(p);
-        }
+        let (sym_buf, sym_len) = EntitySym::collect::<1>(&args.positional);
         let syms = &sym_buf[..sym_len];
         if let Some(Positional::Ident(ty_ident)) = args.positional.first()
             && EntitySym::of(&args.positional[0]) == EntitySym::Ident
@@ -1048,15 +991,8 @@ fn parse_entity_method_attr(
                 loader: loader.expect("decided from `loader`"),
                 name: loader_name,
             },
-            Err(EntityKeyError::MissingLoader) => {
-                errors.spanned(
-                    entity_attr,
-                    "`#[entity_key]` requires `loader = L` to name the dataloader receiving the key",
-                );
-                return None;
-            }
-            Err(EntityKeyError::Form | EntityKeyError::NoType) => {
-                errors.spanned(entity_attr, "expected `#[entity_key(loader = L)]`");
+            Err(err) => {
+                errors.spanned(entity_attr, err.message(EntityAttrSite::Object));
                 return None;
             }
         }
@@ -1068,11 +1004,7 @@ fn parse_entity_method_attr(
         let loader = args.get("loader").is_some();
         let loader_name = args.get("loader_name").is_some();
         let key = args.get("key").is_some();
-        let mut sym_buf = [EntitySym::Other; 2];
-        let sym_len = args.positional.len().min(2);
-        for (slot, p) in sym_buf[..sym_len].iter_mut().zip(&args.positional) {
-            *slot = EntitySym::of(p);
-        }
+        let (sym_buf, sym_len) = EntitySym::collect::<2>(&args.positional);
         let syms = &sym_buf[..sym_len];
         if let Some(Positional::Ident(ty_ident)) = args.positional.first()
             && EntitySym::of(&args.positional[0]) == EntitySym::Ident
@@ -1095,44 +1027,17 @@ fn parse_entity_method_attr(
         ) {
             Ok((_, EntityFnKind::Single)) => EntityMode::Single,
             Ok((_, EntityFnKind::Batch)) => EntityMode::Batch,
-            Err(EntityFnError::FromRepresentationOnFn) => {
+            Err(err) => {
                 errors.spanned(
                     entity_attr,
-                    "`from_representation` needs no method: put `#[entity(from_representation)]` \
-                     on the `#[object]` impl block",
+                    err.message(EntityAttrSite::Object, syms.is_empty()),
                 );
-                return None;
-            }
-            Err(EntityFnError::LoaderOnFn) => {
-                errors.spanned(
-                    entity_attr,
-                    "`#[entity]` on a method returns the entity, not a loader key: use \
-                     `#[entity(key = \"...\", loader = L)]` on the `#[object]` impl block when a \
-                     key field maps directly, or `#[entity_key(loader = L)]` on a method that \
-                     computes the loader key",
-                );
-                return None;
-            }
-            Err(EntityFnError::KeyOnFn) => {
-                errors.spanned(
-                    entity_attr,
-                    "`key = ...` goes on `#[entity(key = \"...\", loader = L)]` on the `#[object]` \
-                     impl block; on a method, take the key fields as parameters",
-                );
-                return None;
-            }
-            Err(EntityFnError::Form | EntityFnError::NoType) => {
-                errors.spanned(entity_attr, "expected `#[entity]` or `#[entity(batch)]`");
                 return None;
             }
         }
     };
 
-    let site = match mode {
-        EntityMode::Single => Site::EntitySingle,
-        EntityMode::Batch => Site::EntityBatch,
-        EntityMode::LoaderKey { .. } => Site::EntityLoader,
-    };
+    let site = mode.site();
     Some((mode, site))
 }
 
@@ -1140,7 +1045,7 @@ fn parse_entity_method_attr(
 /// [`decide_method`], and prepare either an entity, field, or skipped entry.
 ///
 /// Guarantees that every `#[entity]`, `#[entity_key]`, `#[subscription]`,
-/// `#[graphql]`, and parameter helper attribute is stripped on every path
+/// `#[graphql]`, and parameter attribute is stripped on every path
 /// (including error paths), satisfying `spec/Expansion.tla::HelpersStripped`.
 #[allow(clippy::too_many_lines)]
 fn prepare_method(
@@ -1327,13 +1232,13 @@ fn prepare_method(
         let span = stream_span.unwrap_or_else(|| method.sig.ident.span());
         errors.at(
             span,
-            "`#[graphql(stream)]` is for async-list fields on `#[object]`, not `#[object(subscription)]` methods",
+            "`#[graphql(stream)]` is for list-stream fields on `#[object]`, not `#[object(subscription)]` methods",
         );
     }
 
     match cls.kind {
         MethodKind::Skip => {
-            // Strip any stray parameter helper / `#[graphql]` attributes so
+            // Strip any stray parameter / `#[graphql]` attributes so
             // rustc never adds cascading "cannot find attribute" errors.
             let _ = strip_param_graphql_attrs(&mut method.sig);
             let _ = func::strip_helpers(&mut method.sig, errors);
@@ -1362,7 +1267,7 @@ fn prepare_method(
                 // Still parse parameters with a fallback site so parameter errors
                 // are reported in the same build (`spec/Expansion.tla`).
                 let fallback = if *is_entity_key {
-                    Site::EntityLoader
+                    Site::EntityKey
                 } else {
                     Site::EntitySingle
                 };
@@ -1454,7 +1359,7 @@ fn emit_register_input(cf: &CfCrate, ty: &Type, out: &mut TokenStream) {
     ty.to_tokens(out);
     emit::punct(out, '>', Spacing::Alone, cs);
     emit::group(out, Delimiter::Parenthesis, cs, |a| {
-        emit::ident(a, "__registry", cs);
+        emit::ident(a, "__artemis_registry", cs);
     });
     emit::punct(out, ';', Spacing::Alone, cs);
 }
@@ -1469,7 +1374,7 @@ fn emit_register_fn(cf: &CfCrate, fn_name: &str, ty: &Type, out: &mut TokenStrea
     ty.to_tokens(out);
     emit::punct(out, '>', Spacing::Alone, cs);
     emit::group(out, Delimiter::Parenthesis, cs, |a| {
-        emit::ident(a, "__registry", cs);
+        emit::ident(a, "__artemis_registry", cs);
     });
     emit::punct(out, ';', Spacing::Alone, cs);
 }
@@ -1547,13 +1452,13 @@ fn emit_field_output_register(
                     cf,
                     server,
                     "register_item",
-                    Some("__registry"),
+                    Some("__artemis_registry"),
                     out,
                 );
                 emit::punct(out, ';', Spacing::Alone, Span::call_site());
             }
         }
-        Site::EntitySingle | Site::EntityBatch | Site::EntityLoader => {
+        Site::EntitySingle | Site::EntityBatch | Site::EntityKey => {
             unreachable!("entities are not field entries")
         }
     }
@@ -1608,7 +1513,7 @@ fn emit_field_output_type_ref(
                 });
             });
         }
-        Site::EntitySingle | Site::EntityBatch | Site::EntityLoader => {
+        Site::EntitySingle | Site::EntityBatch | Site::EntityKey => {
             unreachable!("entities are not field entries")
         }
     }
@@ -1714,57 +1619,8 @@ fn emit_field_registration_chain(
                 });
             });
         }
-        Site::EntitySingle | Site::EntityBatch | Site::EntityLoader => {
+        Site::EntitySingle | Site::EntityBatch | Site::EntityKey => {
             unreachable!("entities handled separately")
-        }
-    }
-}
-
-fn emit_item_entity_registration_chain(
-    krate: CratePath<'_>,
-    type_name: &str,
-    mode: &ItemEntityMode,
-    empty: &TokenStream,
-    out: &mut TokenStream,
-) {
-    let cs = Span::call_site();
-    emit::punct(out, '.', Spacing::Alone, cs);
-    match mode {
-        ItemEntityMode::LoaderDirect { loader, name, keys } => {
-            let single = match keys.as_slice() {
-                [only] => Some(only),
-                _ => None,
-            };
-            let method = match (name.is_some(), single.is_some()) {
-                (false, true) => "entity_loader",
-                (true, true) => "entity_loader_named",
-                (false, false) => "entity_loader_with_key",
-                (true, false) => "entity_loader_named_with_key",
-            };
-            emit::ident(out, method, cs);
-            emit::colon2(out, cs);
-            emit::punct(out, '<', Spacing::Alone, cs);
-            loader.to_tokens(out);
-            emit::punct(out, '>', Spacing::Alone, cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                emit::str_lit(args, type_name, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                if let Some(loader_name) = name {
-                    loader_name.to_tokens(args);
-                    emit::punct(args, ',', Spacing::Alone, cs);
-                }
-                if let Some(key) = single {
-                    key.to_tokens(args);
-                } else {
-                    func::emit_entity_loader_key_closure(krate, type_name, keys, empty, args);
-                }
-            });
-        }
-        ItemEntityMode::FromRepresentation => {
-            emit::ident(out, "entity_from_representation", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                emit::str_lit(args, type_name, cs);
-            });
         }
     }
 }
@@ -1829,9 +1685,12 @@ fn emit_entity_registration_chain(
                     emit::punct(args, ',', Spacing::Alone, cs);
                 }
                 emit_closure_arg(f.is_self_arc(), args, |a| {
-                    func::emit_entity_loader_closure(g, f, returns_option, a);
+                    func::emit_entity_key_closure(g, f, returns_option, a);
                 });
             });
+        }
+        EntityMode::LoaderDirect { .. } | EntityMode::FromRepresentation => {
+            unreachable!("declarative entity handled separately")
         }
     }
 }

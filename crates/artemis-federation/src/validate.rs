@@ -1,16 +1,16 @@
 //! Federation rules checked against the built schema: `@key`, `@requires`
-//! and `@provides` field sets, unknown directives (fed v2), and
+//! and `@provides` field sets, unknown directives (federation v2), and
 //! `@composeDirective`.
 
 use std::fmt;
 
 use artemis_core::{AppliedDirective, FieldDef, Schema, TypeDef, Value, is_introspection_type};
 
-use crate::error::{Diagnostic, ErrorCode};
+use crate::error::{Diagnostic, DiagnosticCode};
 use crate::field_set::{FieldSet, FieldSetUsage};
 use crate::link::LINK_SPEC_IDENTITY;
+use crate::metadata::SubgraphMetadata;
 use crate::spec::{FEDERATION_SPEC_IDENTITY, FederationDirective};
-use crate::transform::SubgraphMetadata;
 
 const BUILTIN_DIRECTIVES: [&str; 5] = ["include", "skip", "deprecated", "specifiedBy", "oneOf"];
 
@@ -33,7 +33,7 @@ impl fmt::Display for FieldSetContext<'_> {
 pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let spec = &metadata.spec;
-    let fed2 = spec.is_fed2();
+    let fed2 = spec.is_v2();
     let name_of = |d: FederationDirective| spec.directive_name(d).unwrap_or("");
     let external = name_of(FederationDirective::External);
     let requires = name_of(FederationDirective::Requires);
@@ -119,15 +119,15 @@ fn validate_field_set_directive(
         Ok(src) => src,
         Err(msg) => {
             out.push(Diagnostic::new(
-                ErrorCode::InvalidDirectiveArgument,
+                DiagnosticCode::InvalidDirectiveArgument,
                 format!("{ctx}: {msg}"),
             ));
             return;
         }
     };
     let target = if usage == FieldSetUsage::Provides {
-        let ret = field.ty.named_type();
-        if !schema.get_type(ret).is_some_and(TypeDef::is_composite_type) {
+        let ret = field.ty.type_name();
+        if !schema.type_def(ret).is_some_and(TypeDef::is_composite_type) {
             // Preserve exact diagnostic order: parse errors on `fields:`
             // are reported before `ProvidesOnNonObjectField`.
             if let Err(msg) = FieldSet::parse(src) {
@@ -138,7 +138,7 @@ fn validate_field_set_directive(
                 return;
             }
             out.push(Diagnostic::new(
-                ErrorCode::ProvidesOnNonObjectField,
+                DiagnosticCode::ProvidesOnNonObjectField,
                 format!(
                     "{ctx}: @{} cannot be used on a field of non-composite type \"{}\"",
                     dir.name, field.ty
@@ -175,11 +175,11 @@ fn validate_field_set_directive(
     fs.validate_into(schema, target, usage, fed2, is_external, &ctx, out);
 }
 
-const fn invalid_code(usage: FieldSetUsage) -> ErrorCode {
+const fn invalid_code(usage: FieldSetUsage) -> DiagnosticCode {
     match usage {
-        FieldSetUsage::Key => ErrorCode::KeyInvalidFields,
-        FieldSetUsage::Requires => ErrorCode::RequiresInvalidFields,
-        FieldSetUsage::Provides => ErrorCode::ProvidesInvalidFields,
+        FieldSetUsage::Key => DiagnosticCode::KeyInvalidFields,
+        FieldSetUsage::Requires => DiagnosticCode::RequiresInvalidFields,
+        FieldSetUsage::Provides => DiagnosticCode::ProvidesInvalidFields,
     }
 }
 
@@ -196,7 +196,7 @@ fn field_set_argument(dir: &AppliedDirective) -> Result<&str, String> {
 
 #[inline]
 fn is_known_directive(schema: &Schema, name: &str) -> bool {
-    schema.get_directive(name).is_some() || BUILTIN_DIRECTIVES.contains(&name)
+    schema.directive(name).is_some() || BUILTIN_DIRECTIVES.contains(&name)
 }
 
 #[cold]
@@ -219,7 +219,7 @@ fn push_unknown_directive(
         })
         .unwrap_or_default();
     out.push(Diagnostic::new(
-        ErrorCode::UnknownDirective,
+        DiagnosticCode::UnknownDirective,
         format!("Unknown directive \"@{}\" on {location}.{hint}", dir.name),
     ));
 }
@@ -229,7 +229,7 @@ fn check_unknown_directives(
     metadata: &SubgraphMetadata,
     out: &mut Vec<Diagnostic>,
 ) {
-    for dir in schema.schema_directives() {
+    for dir in schema.applied_directives() {
         if !is_known_directive(schema, &dir.name) {
             push_unknown_directive(metadata, out, dir, format_args!("the schema"));
         }
@@ -320,11 +320,11 @@ fn check_compose_directives(
         return;
     };
     for dir in schema
-        .schema_directives()
+        .applied_directives()
         .iter()
         .filter(|d| d.name == compose)
     {
-        let err = |msg: String| Diagnostic::new(ErrorCode::DirectiveCompositionError, msg);
+        let err = |msg: String| Diagnostic::new(DiagnosticCode::DirectiveCompositionError, msg);
         let Some(Value::String(name)) = dir.arguments.get("name") else {
             out.push(err(format!(
                 "@{compose} requires a string \"name\" argument"
@@ -337,7 +337,7 @@ fn check_compose_directives(
             )));
             continue;
         };
-        if schema.get_directive(bare).is_none() || BUILTIN_DIRECTIVES.contains(&bare) {
+        if schema.directive(bare).is_none() || BUILTIN_DIRECTIVES.contains(&bare) {
             out.push(err(format!(
                 "Could not find matching directive definition for argument to @{compose} \"{name}\""
             )));

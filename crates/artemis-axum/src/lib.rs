@@ -154,7 +154,7 @@
 //! Without a streaming transport (`sse(false)`, or an `Accept` without
 //! `text/event-stream`) a subscription sent over `POST` or `GET` is answered
 //! at once with a request error (`400`, `application/graphql-response+json`,
-//! message `artemis_core::SUBSCRIPTION_NEEDS_STREAM`): `Server::execute`
+//! message `artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE`): `Server::execute`
 //! refuses it before any subscribe resolver runs.
 //!
 //! # Incremental delivery
@@ -189,7 +189,7 @@ mod timer;
 #[cfg(feature = "ws")]
 pub mod ws;
 
-pub use extract::{GraphQLRequest, federated_trace_request};
+pub use extract::{GraphQLRequest, federated_tracing_request};
 pub use format::{APPLICATION_JSON, GRAPHQL_RESPONSE_JSON, ResponseFormat};
 pub use hook::{ContextOutput, marker};
 pub use rejection::GraphQLRejection;

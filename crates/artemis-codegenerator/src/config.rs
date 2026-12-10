@@ -114,7 +114,7 @@ pub enum Layout {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExtraField {
     pub(crate) type_name: String,
-    pub(crate) key: String,
+    pub(crate) name: String,
     pub(crate) rust_type: String,
 }
 
@@ -128,10 +128,10 @@ pub(crate) enum FieldMode {
     /// Served by the default property resolver even though it has
     /// arguments.
     Property,
-    /// An async-list resolver: a synchronous trait method returning a
+    /// A list-stream resolver: a synchronous trait method returning a
     /// stream of the list's items.
     ListStream,
-    /// An async-list resolver set up by an async trait method.
+    /// A list-stream resolver set up by an async trait method.
     AsyncListStream,
 }
 
@@ -139,15 +139,15 @@ impl FieldMode {
     /// The option that sets it.
     pub(crate) const fn option(self) -> &'static str {
         match self {
-            Self::Resolver => "resolve",
-            Self::AsyncResolver => "resolve_async",
+            Self::Resolver => "resolver",
+            Self::AsyncResolver => "resolver_async",
             Self::Property => "property",
             Self::ListStream => "list_stream",
             Self::AsyncListStream => "list_stream_async",
         }
     }
 
-    /// An async-list resolver.
+    /// A list-stream resolver.
     pub(crate) const fn is_stream(self) -> bool {
         matches!(self, Self::ListStream | Self::AsyncListStream)
     }
@@ -158,7 +158,7 @@ impl FieldMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EventStep {
     /// The Rust type of the source events.
-    pub(crate) rust: String,
+    pub(crate) rust_type: String,
     /// An async event method.
     pub(crate) is_async: bool,
 }
@@ -173,10 +173,10 @@ pub(crate) struct EventStep {
 /// Each object type gets a struct of the fields served from the parent
 /// value by the default property resolver, and a `{Type}Resolvers` trait
 /// with a method for each field that needs code. The fields that need
-/// code are the ones `artemis-server`'s `ResolverRequirements` requires by
+/// code are the ones `artemis-server`'s `Requirements` requires by
 /// default — root fields and fields with arguments (federation
 /// `@external` fields never) — plus the fields named with
-/// [`resolve`](Config::resolve) or [`resolve_async`](Config::resolve_async).
+/// [`resolver`](Config::resolver) or [`resolver_async`](Config::resolver_async).
 /// [`property`](Config::property) moves a field with arguments back to the
 /// struct.
 ///
@@ -186,8 +186,8 @@ pub(crate) struct EventStep {
 /// let config = Config::new()
 ///     .scalar("DateTime", ScalarType::new("crate::DateTime"))
 ///     .map_type("Money", "crate::money::Money")
-///     .resolve_async("Query.product")
-///     .resolve("Product.price")
+///     .resolver_async("Query.product")
+///     .resolver("Product.price")
 ///     .entity_async("Product")
 ///     .extra_field("Product", "warehouseCode", "String")
 ///     .derives(["Debug", "Clone"])
@@ -198,17 +198,17 @@ pub(crate) struct EventStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub(crate) scalars: BTreeMap<String, ScalarType>,
-    pub(crate) type_map: BTreeMap<String, String>,
+    pub(crate) mapped_types: BTreeMap<String, String>,
     pub(crate) field_types: BTreeMap<String, String>,
     pub(crate) arg_types: BTreeMap<String, BTreeMap<String, String>>,
-    pub(crate) renames: BTreeMap<String, String>,
-    pub(crate) fields: BTreeMap<String, FieldMode>,
+    pub(crate) renamed_types: BTreeMap<String, String>,
+    pub(crate) field_modes: BTreeMap<String, FieldMode>,
     pub(crate) async_entities: BTreeSet<String>,
     pub(crate) subscription_events: BTreeMap<String, EventStep>,
     pub(crate) extra_fields: Vec<ExtraField>,
     pub(crate) derives: Vec<String>,
     pub(crate) enum_derives: Vec<String>,
-    pub(crate) attributes: Vec<(String, String)>,
+    pub(crate) type_attributes: Vec<(String, String)>,
     pub(crate) layout: Layout,
     pub(crate) embed_sdl: bool,
 }
@@ -217,11 +217,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             scalars: BTreeMap::new(),
-            type_map: BTreeMap::new(),
+            mapped_types: BTreeMap::new(),
             field_types: BTreeMap::new(),
             arg_types: BTreeMap::new(),
-            renames: BTreeMap::new(),
-            fields: BTreeMap::new(),
+            renamed_types: BTreeMap::new(),
+            field_modes: BTreeMap::new(),
             async_entities: BTreeSet::new(),
             subscription_events: BTreeMap::new(),
             extra_fields: Vec::new(),
@@ -229,7 +229,7 @@ impl Default for Config {
             enum_derives: ["Debug", "Clone", "Copy", "PartialEq", "Eq", "Hash"]
                 .map(str::to_owned)
                 .to_vec(),
-            attributes: Vec::new(),
+            type_attributes: Vec::new(),
             layout: Layout::Flat,
             embed_sdl: true,
         }
@@ -256,7 +256,7 @@ impl Config {
         Self::default()
     }
 
-    /// Map scalar `name` to a Rust type. Every custom scalar the schema
+    /// Map scalar `type_name` to a Rust type. Every custom scalar the schema
     /// uses needs one; built-in scalars can be remapped too (for example
     /// `ID` to `artemis_server::Id`, or `Int` to `i64`), but without a
     /// coercion.
@@ -271,12 +271,12 @@ impl Config {
     /// assert!(code.contains("pub type Json = artemis_server::Value;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
-    pub fn scalar(mut self, name: impl Into<String>, scalar: ScalarType) -> Self {
-        self.scalars.insert(name.into(), scalar);
+    pub fn scalar(mut self, type_name: impl Into<String>, scalar: ScalarType) -> Self {
+        self.scalars.insert(type_name.into(), scalar);
         self
     }
 
-    /// Use an existing Rust type for GraphQL type `graphql_type` (an
+    /// Use an existing Rust type for GraphQL type `type_name` (an
     /// object, interface, union, enum or input object) instead of
     /// generating one — DGS codegen's `typeMapping`.
     ///
@@ -292,19 +292,15 @@ impl Config {
     ///
     /// let code = Generator::new()
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
-    ///     .config(Config::new().map_type("User", "crate::accounts::User").resolve("User.name"))
+    ///     .config(Config::new().map_type("User", "crate::accounts::User").resolver("User.name"))
     ///     .render()?;
     /// assert!(code.contains("pub type User = crate::accounts::User;"));
     /// assert!(!code.contains("pub struct User"));
     /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: &User) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
-    pub fn map_type(
-        mut self,
-        graphql_type: impl Into<String>,
-        rust_type: impl Into<String>,
-    ) -> Self {
-        self.type_map.insert(graphql_type.into(), rust_type.into());
+    pub fn map_type(mut self, type_name: impl Into<String>, rust_type: impl Into<String>) -> Self {
+        self.mapped_types.insert(type_name.into(), rust_type.into());
         self
     }
 
@@ -373,7 +369,7 @@ impl Config {
         self
     }
 
-    /// Name the Rust type generated for `graphql_type` `rust_name` instead
+    /// Name the Rust type generated for `type_name` `rust_name` instead
     /// of its `PascalCase` GraphQL name (for example to resolve a name
     /// collision differently from the default numeric suffix).
     ///
@@ -390,10 +386,11 @@ impl Config {
     /// ```
     pub fn rename_type(
         mut self,
-        graphql_type: impl Into<String>,
+        type_name: impl Into<String>,
         rust_name: impl Into<String>,
     ) -> Self {
-        self.renames.insert(graphql_type.into(), rust_name.into());
+        self.renamed_types
+            .insert(type_name.into(), rust_name.into());
         self
     }
 
@@ -406,17 +403,18 @@ impl Config {
     ///
     /// let code = Generator::new()
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! name: String! }")
-    ///     .config(Config::new().resolve("User.name"))
+    ///     .config(Config::new().resolver("User.name"))
     ///     .render()?;
     /// assert!(code.contains("fn name(&self, ctx: &Ctx<'_>, parent: &User) -> Result<String, Error>;"));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
-    pub fn resolve(mut self, coordinate: impl Into<String>) -> Self {
-        self.fields.insert(coordinate.into(), FieldMode::Resolver);
+    pub fn resolver(mut self, coordinate: impl Into<String>) -> Self {
+        self.field_modes
+            .insert(coordinate.into(), FieldMode::Resolver);
         self
     }
 
-    /// Like [`resolve`](Config::resolve), with an async resolver method
+    /// Like [`resolver`](Config::resolver), with an async resolver method
     /// (see the crate docs). Every async field resolver — both root fields
     /// and non-root object fields receiving `parent: &T` — returns
     /// `impl Future<Output = Result<T, Error>> + Send` and is implemented as
@@ -429,21 +427,21 @@ impl Config {
     ///
     /// let code = Generator::new()
     ///     .schema_str("s.graphql", "type Query { me: User } type User { id: ID! }")
-    ///     .config(Config::new().resolve_async("Query.me"))
+    ///     .config(Config::new().resolver_async("Query.me"))
     ///     .render()?;
     /// assert!(code.contains(
     ///     "fn me(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Option<User>, Error>> + Send;"
     /// ));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
-    pub fn resolve_async(mut self, coordinate: impl Into<String>) -> Self {
-        self.fields
+    pub fn resolver_async(mut self, coordinate: impl Into<String>) -> Self {
+        self.field_modes
             .insert(coordinate.into(), FieldMode::AsyncResolver);
         self
     }
 
     /// Serve field `coordinate`, which has arguments, from the struct with
-    /// the default property resolver (`ServerBuilder::default_resolver`)
+    /// the default property resolver (`ServerBuilder::property_field`)
     /// instead of a resolver method.
     ///
     /// ```
@@ -454,15 +452,16 @@ impl Config {
     ///     .config(Config::new().property("User.avatar"))
     ///     .render()?;
     /// assert!(code.contains("pub avatar: Option<String>,"));
-    /// assert!(code.contains(r#".default_resolver("User", "avatar")"#));
+    /// assert!(code.contains(r#".property_field("User", "avatar")"#));
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn property(mut self, coordinate: impl Into<String>) -> Self {
-        self.fields.insert(coordinate.into(), FieldMode::Property);
+        self.field_modes
+            .insert(coordinate.into(), FieldMode::Property);
         self
     }
 
-    /// Make list field `coordinate` (`"Type.field"`) an async-list field:
+    /// Make list field `coordinate` (`"Type.field"`) a list-stream field:
     /// its trait method returns an unboxed stream of the list's items
     /// (`impl Stream<Item: StreamItem<Item>> + Send + use<Self>`, accepting
     /// either infallible `Item` values or `Result<Item, E>` items) instead of
@@ -489,7 +488,8 @@ impl Config {
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream(mut self, coordinate: impl Into<String>) -> Self {
-        self.fields.insert(coordinate.into(), FieldMode::ListStream);
+        self.field_modes
+            .insert(coordinate.into(), FieldMode::ListStream);
         self
     }
 
@@ -513,7 +513,7 @@ impl Config {
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn list_stream_async(mut self, coordinate: impl Into<String>) -> Self {
-        self.fields
+        self.field_modes
             .insert(coordinate.into(), FieldMode::AsyncListStream);
         self
     }
@@ -552,7 +552,7 @@ impl Config {
         self.subscription_events.insert(
             coordinate.into(),
             EventStep {
-                rust: event_type.into(),
+                rust_type: event_type.into(),
                 is_async: false,
             },
         );
@@ -570,7 +570,7 @@ impl Config {
         self.subscription_events.insert(
             coordinate.into(),
             EventStep {
-                rust: event_type.into(),
+                rust_type: event_type.into(),
                 is_async: true,
             },
         );
@@ -601,9 +601,9 @@ impl Config {
     /// is carried on the generated `TypedObject` struct (so resolver methods
     /// receiving `parent: &Type` can read it directly) without being part of
     /// the schema or visible in `TypedObject::field` / GraphQL responses. The
-    /// Rust field is `key` in `snake_case`. Use it for data that resolver
+    /// Rust field is `name` in `snake_case`. Use it for data that resolver
     /// methods need but the schema does not expose — a foreign key behind a
-    /// resolved field, for example. Adding the same `key` to a type again
+    /// resolved field, for example. Adding the same `name` to a type again
     /// replaces its Rust type, as every other option replaces an earlier
     /// setting.
     ///
@@ -612,7 +612,7 @@ impl Config {
     ///
     /// let code = Generator::new()
     ///     .schema_str("s.graphql", "type Query { book: Book } type Book { author: Author! } type Author { name: String! }")
-    ///     .config(Config::new().resolve("Book.author").extra_field("Book", "authorId", "String"))
+    ///     .config(Config::new().resolver("Book.author").extra_field("Book", "authorId", "String"))
     ///     .render()?;
     /// assert!(code.contains("pub author_id: String,"));
     /// assert!(code.contains("fn author(&self, ctx: &Ctx<'_>, parent: &Book) -> Result<Author, Error>;"));
@@ -621,18 +621,18 @@ impl Config {
     pub fn extra_field(
         mut self,
         type_name: impl Into<String>,
-        key: impl Into<String>,
+        name: impl Into<String>,
         rust_type: impl Into<String>,
     ) -> Self {
         let field = ExtraField {
             type_name: type_name.into(),
-            key: key.into(),
+            name: name.into(),
             rust_type: rust_type.into(),
         };
         match self
             .extra_fields
             .iter_mut()
-            .find(|e| e.type_name == field.type_name && e.key == field.key)
+            .find(|e| e.type_name == field.type_name && e.name == field.name)
         {
             Some(existing) => *existing = field,
             None => self.extra_fields.push(field),
@@ -686,7 +686,7 @@ impl Config {
     }
 
     /// Add `attribute` (for example `#[derive(Hash)]` or
-    /// `#[non_exhaustive]`) to the type generated for `graphql_type`, or
+    /// `#[non_exhaustive]`) to the type generated for `type_name`, or
     /// to every generated type with `"*"`. Naming a type that has no
     /// generated struct or enum (a scalar, a mapped type, a root type whose
     /// fields are all resolver methods) is an error.
@@ -703,11 +703,11 @@ impl Config {
     /// ```
     pub fn type_attribute(
         mut self,
-        graphql_type: impl Into<String>,
+        type_name: impl Into<String>,
         attribute: impl Into<String>,
     ) -> Self {
-        self.attributes
-            .push((graphql_type.into(), attribute.into()));
+        self.type_attributes
+            .push((type_name.into(), attribute.into()));
         self
     }
 
@@ -751,18 +751,18 @@ impl Config {
         field: &str,
         buf: &mut String,
     ) -> Option<FieldMode> {
-        if self.fields.is_empty() {
+        if self.field_modes.is_empty() {
             return None; // no coordinates to build
         }
         buf.clear();
         buf.push_str(type_name);
         buf.push('.');
         buf.push_str(field);
-        if let Some(&mode) = self.fields.get(buf.as_str()) {
+        if let Some(&mode) = self.field_modes.get(buf.as_str()) {
             return Some(mode);
         }
         buf.truncate(type_name.len() + 1);
         buf.push('*');
-        self.fields.get(buf.as_str()).copied()
+        self.field_modes.get(buf.as_str()).copied()
     }
 }

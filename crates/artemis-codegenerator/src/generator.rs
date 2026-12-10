@@ -141,7 +141,7 @@ impl Generator {
 
     /// Add an SDL file, or every `.graphql` / `.graphqls` / `.gql` file
     /// under a directory (recursively, in path order), merged like
-    /// `artemis-server`'s `ServerBuilder::sdl_file`. Relative paths are
+    /// `artemis-server`'s `ServerBuilder::sdl_path`. Relative paths are
     /// relative to the current directory — the package root in a build
     /// script.
     ///

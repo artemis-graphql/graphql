@@ -17,7 +17,7 @@ use artemis_bench::corpora::federation::{ENTITIES_QUERY, EntityMix, PRODUCTS_SDL
 use artemis_bench::corpora::graphql;
 use artemis_core::{ExecutionRequest, execute_document};
 use artemis_federation::{
-    FederatedTraceRequest, FederatedTracingInstrumentation, SubgraphBuilder, transform_sdl,
+    FederatedTracingInstrumentation, FederatedTracingRequest, SubgraphBuilder, TransformedSubgraph,
 };
 use artemis_parser::parse;
 
@@ -36,9 +36,13 @@ fn main() {
 
     let mut rows: Vec<(String, u64, _)> = Vec::new();
 
-    let (_, r) = measure_allocs(|| black_box(transform_sdl(black_box(PRODUCTS_SDL)).unwrap()));
+    let (_, r) = measure_allocs(|| {
+        black_box(TransformedSubgraph::from_sdl(black_box(PRODUCTS_SDL)).unwrap())
+    });
     rows.push(("transform products".to_owned(), 1, r));
-    let (_, r) = measure_allocs(|| black_box(transform_sdl(black_box(&medium_sdl)).unwrap()));
+    let (_, r) = measure_allocs(|| {
+        black_box(TransformedSubgraph::from_sdl(black_box(&medium_sdl)).unwrap())
+    });
     rows.push(("transform medium_sdl".to_owned(), 1, r));
     let (_, r) = measure_allocs(|| {
         black_box(
@@ -85,7 +89,7 @@ fn main() {
         Arc::new(FederatedTracingInstrumentation::new());
     let shared: Arc<[Arc<dyn artemis_core::Instrumentation>]> = Arc::from([tracer]);
     let req_absent = support::entities_request(100, EntityMix::MixedTypes)
-        .with_shared_instrumentations(Arc::clone(&shared));
+        .shared_instrumentations(Arc::clone(&shared));
     let (resp, r) = measure_allocs(|| {
         rt.block_on(async {
             black_box(execute_document(subgraph.schema(), &entities_doc, &req_absent).await)
@@ -99,8 +103,8 @@ fn main() {
     ));
 
     let req_present = support::entities_request(100, EntityMix::MixedTypes)
-        .with_data(FederatedTraceRequest::Ftv1)
-        .with_shared_instrumentations(shared);
+        .data(FederatedTracingRequest::Ftv1)
+        .shared_instrumentations(shared);
     let (resp, r) = measure_allocs(|| {
         rt.block_on(async {
             black_box(execute_document(subgraph.schema(), &entities_doc, &req_present).await)

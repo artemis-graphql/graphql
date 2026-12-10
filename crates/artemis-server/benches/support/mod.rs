@@ -24,8 +24,8 @@ use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_federation::{RepresentationEntityResolver, SubgraphBuilder};
 use artemis_schema_first::SimpleObject;
 use artemis_server::{
-    AsyncResolver, Ctx, Error, IntoValue, Request, Response, ResponseStream, Server, ServerBuilder,
-    ToFieldError, stream,
+    AsyncFieldResolver, Ctx, Error, IntoValue, Request, Response, ResponseStream, Server,
+    ServerBuilder, ToFieldError, stream,
 };
 
 // ---------------------------------------------------------------------------
@@ -149,7 +149,7 @@ impl Startup {
                 b = b.sync_resolver(t.as_str(), f.as_str(), |_| Ok(Value::Null));
             }
             for e in &self.entities {
-                b = b.entity_resolver(e.as_str(), RepresentationEntityResolver);
+                b = b.entity_resolver_impl(e.as_str(), RepresentationEntityResolver);
             }
             b.build().expect("subgraph builds").into_schema()
         } else {
@@ -271,14 +271,14 @@ fn context_di() -> Workload {
         .add_sdl(CONTEXT_SDL)
         .sync_resolver("Query", "items", |ctx| {
             let n = ctx
-                .arg("n")
+                .arg_value("n")
                 .and_then(Value::as_i64)
                 .ok_or_else(|| FieldError::new("n"))?;
             Ok(items(n))
         })
         .sync_resolver("Item", "label", |ctx| {
             let prefix = ctx
-                .arg("prefix")
+                .arg_value("prefix")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let id = ctx
@@ -291,7 +291,7 @@ fn context_di() -> Workload {
         })
         .sync_resolver("Item", "price", |ctx| {
             let catalog = ctx
-                .data::<Catalog>()
+                .data_opt::<Catalog>()
                 .ok_or_else(|| FieldError::new("catalog"))?;
             let id = ctx
                 .parent
@@ -303,7 +303,7 @@ fn context_di() -> Workload {
         })
         .sync_resolver("Item", "viewer", |ctx| {
             Ok(ctx
-                .data::<Viewer>()
+                .data_opt::<Viewer>()
                 .map_or(Value::Null, |v| Value::from(v.name)))
         })
         .build()
@@ -317,8 +317,8 @@ fn context_di() -> Workload {
         core: Arc::new(core),
         core_request: Box::new(move || {
             ExecutionRequest::new(CONTEXT_QUERY)
-                .with_data_arc(Arc::clone(&catalog))
-                .with_data(Viewer { name: "ada" })
+                .data_arc(Arc::clone(&catalog))
+                .data(Viewer { name: "ada" })
         }),
     }
 }
@@ -352,7 +352,9 @@ fn dispatch() -> Workload {
         .add_sdl(&sdl)
         .sync_resolver("Query", "rows", |ctx| {
             Ok(items(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+                ctx.arg_value("n")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             ))
         });
     for i in 0..DISPATCH_FIELDS {
@@ -474,7 +476,9 @@ fn dataloader() -> Workload {
         .add_sdl(LOADER_SDL)
         .sync_resolver("Query", "posts", |ctx| {
             Ok(post_items(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+                ctx.arg_value("n")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             ))
         });
     let core = core_loaders(core).build().unwrap();
@@ -492,8 +496,8 @@ fn dataloader() -> Workload {
                     .loader(DataLoader::new(OrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
-                .with_data_arc(Arc::clone(&reg))
-                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+                .data_arc(Arc::clone(&reg))
+                .dispatcher(Arc::new(RegistryDispatcher(reg)))
         }),
     }
 }
@@ -525,7 +529,9 @@ fn dataloader_async_fn() -> Workload {
         .add_sdl(LOADER_SDL)
         .sync_resolver("Query", "posts", |ctx| {
             Ok(post_items(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+                ctx.arg_value("n")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             ))
         });
     let core = core_loaders(core).build().unwrap();
@@ -543,17 +549,17 @@ fn dataloader_async_fn() -> Workload {
                     .loader(DataLoader::new(OrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
-                .with_data_arc(Arc::clone(&reg))
-                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+                .data_arc(Arc::clone(&reg))
+                .dispatcher(Arc::new(RegistryDispatcher(reg)))
         }),
     }
 }
 
-/// Same N+1 dataloader workload registered via `AsyncResolver` (`resolver_impl`)
+/// Same N+1 dataloader workload registered via `AsyncFieldResolver` (`resolver_impl`)
 /// to verify `resolver_async_fn` adds zero overhead over the borrowing trait path.
 fn dataloader_async_resolver() -> Workload {
     struct PostAuthor;
-    impl AsyncResolver for PostAuthor {
+    impl AsyncFieldResolver for PostAuthor {
         type Output = Option<Value>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent_field::<i64>("id")?;
@@ -562,7 +568,7 @@ fn dataloader_async_resolver() -> Workload {
     }
 
     struct AuthorOrg;
-    impl AsyncResolver for AuthorOrg {
+    impl AsyncFieldResolver for AuthorOrg {
         type Output = Option<Value>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent_field::<i64>("id")?;
@@ -584,13 +590,15 @@ fn dataloader_async_resolver() -> Workload {
         .add_sdl(LOADER_SDL)
         .sync_resolver("Query", "posts", |ctx| {
             Ok(post_items(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+                ctx.arg_value("n")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             ))
         });
     let core = core_loaders(core).build().unwrap();
 
     Workload {
-        name: "dataloader N+1 (AsyncResolver, 100 posts)",
+        name: "dataloader N+1 (AsyncFieldResolver, 100 posts)",
         fields: 1 + 100 * 5,
         server,
         server_request: Box::new(|| Request::new(LOADER_QUERY)),
@@ -602,8 +610,8 @@ fn dataloader_async_resolver() -> Workload {
                     .loader(DataLoader::new(OrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
-                .with_data_arc(Arc::clone(&reg))
-                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+                .data_arc(Arc::clone(&reg))
+                .dispatcher(Arc::new(RegistryDispatcher(reg)))
         }),
     }
 }
@@ -686,7 +694,10 @@ fn typed_core_workload(name: &'static str, server: Server) -> Workload {
     let core = SchemaBuilder::new()
         .add_sdl(LOADER_SDL)
         .sync_resolver("Query", "posts", |ctx| {
-            let n = ctx.arg("n").and_then(Value::as_i64).unwrap_or_default();
+            let n = ctx
+                .arg_value("n")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             Ok(typed_post_items(n).into_value())
         })
         .async_resolver("Post", "author", |ctx| {
@@ -735,8 +746,8 @@ fn typed_core_workload(name: &'static str, server: Server) -> Workload {
                     .loader(DataLoader::new(TypedOrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
-                .with_data_arc(Arc::clone(&reg))
-                .with_dispatcher(Arc::new(RegistryDispatcher(reg)))
+                .data_arc(Arc::clone(&reg))
+                .dispatcher(Arc::new(RegistryDispatcher(reg)))
         }),
     }
 }
@@ -788,11 +799,11 @@ fn dataloader_typed_async_fn() -> Workload {
     typed_core_workload("dataloader N+1 (typed async_fn, 100 posts)", server)
 }
 
-/// Same N+1 dataloader workload with typed parents and `AsyncResolver`
+/// Same N+1 dataloader workload with typed parents and `AsyncFieldResolver`
 /// (`resolver_impl`).
 fn dataloader_typed_async_resolver() -> Workload {
     struct TypedPostAuthor;
-    impl AsyncResolver for TypedPostAuthor {
+    impl AsyncFieldResolver for TypedPostAuthor {
         type Output = Option<TypedAuthor>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent::<TypedPost>()?.id;
@@ -801,7 +812,7 @@ fn dataloader_typed_async_resolver() -> Workload {
     }
 
     struct TypedAuthorOrg;
-    impl AsyncResolver for TypedAuthorOrg {
+    impl AsyncFieldResolver for TypedAuthorOrg {
         type Output = Option<TypedOrg>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent::<TypedAuthor>()?.id;
@@ -818,7 +829,10 @@ fn dataloader_typed_async_resolver() -> Workload {
         .resolver_impl("Author", "org", TypedAuthorOrg)
         .build()
         .unwrap();
-    typed_core_workload("dataloader N+1 (typed AsyncResolver, 100 posts)", server)
+    typed_core_workload(
+        "dataloader N+1 (typed AsyncFieldResolver, 100 posts)",
+        server,
+    )
 }
 
 /// The server's loader-backed `Post.author` / `Author.org` resolvers.
@@ -954,12 +968,14 @@ fn scalars() -> Workload {
         .scalar_coercer("Money", MoneyCoercer)
         .sync_resolver("Query", "prices", move |ctx| {
             Ok(prices(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+                ctx.arg_value("n")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             ))
         })
         .sync_resolver("Query", "total", |ctx| {
             let sum = ctx
-                .arg("amounts")
+                .arg_value("amounts")
                 .and_then(Value::as_list)
                 .map_or(0, |l| l.iter().filter_map(Value::as_i64).sum::<i64>());
             Ok(Value::Int(sum))
@@ -1003,7 +1019,7 @@ const ERROR_QUERY: &str = "{ items(n: 50) { id stock } }";
 fn errors() -> Workload {
     let server = Server::builder()
         .sdl(ERROR_SDL)
-        .map_error::<OutOfStock>()
+        .map_error_impl::<OutOfStock>()
         .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
         .resolver("Item", "stock", |ctx| -> Result<i64, Error> {
             Err(OutOfStock(ctx.parent_field("id")?))?
@@ -1014,7 +1030,9 @@ fn errors() -> Workload {
         .add_sdl(ERROR_SDL)
         .sync_resolver("Query", "items", |ctx| {
             Ok(items(
-                ctx.arg("n").and_then(Value::as_i64).unwrap_or_default(),
+                ctx.arg_value("n")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             ))
         })
         .sync_resolver("Item", "stock", |ctx| {
@@ -1098,11 +1116,11 @@ fn products_core() -> Schema {
                 _ => Value::Null,
             })
         })
-        .entity_resolver_fn("Product", |_ctx, rep| Ok(product(rep)))
-        .entity_resolver_fn("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("User", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
-        .entity_resolver_fn("Inventory", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("Product", |_ctx, rep| Ok(product(rep)))
+        .sync_entity_resolver("ProductResearch", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("DeprecatedProduct", |_ctx, rep| Ok(rep.into_value()))
+        .sync_entity_resolver("Inventory", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .unwrap()
         .into_schema()
@@ -1158,7 +1176,7 @@ impl SubscriptionWorkload {
     pub async fn subscribe_core(&self) -> artemis_core::ResponseStream<'static> {
         let mut request = ExecutionRequest::new(self.query);
         if let Some(scope) = &self.core_scope {
-            request = request.with_event_scope(Arc::clone(scope));
+            request = request.event_scope(Arc::clone(scope));
         }
         artemis_core::subscribe(Arc::clone(&self.core), request)
             .await
@@ -1583,11 +1601,11 @@ fn persisted_small() -> PersistedWorkload {
                 Ok(ctx.data_opt::<Viewer>().map(|v| v.name))
             })
     };
-    let manifest = artemis_server::OperationManifest::new().with_operation(&hash, &query);
+    let manifest = artemis_server::OperationManifest::new().operation(&hash, &query);
     PersistedWorkload {
         name: "small query (6 fields)",
         apq_server: make_base()
-            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .apq(artemis_server::ApqConfig::default())
             .build()
             .unwrap(),
         trusted_server: make_base()
@@ -1652,11 +1670,11 @@ fn persisted_complex() -> PersistedWorkload {
             .resolver("Category", "products", |_| Ok(Vec::<Value>::new()))
             .resolver("User", "orders", |_| Ok(Vec::<Value>::new()))
     };
-    let manifest = artemis_server::OperationManifest::new().with_operation(&hash, &query);
+    let manifest = artemis_server::OperationManifest::new().operation(&hash, &query);
     PersistedWorkload {
         name: "complex query (3 fragments)",
         apq_server: make_base()
-            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .apq(artemis_server::ApqConfig::default())
             .build()
             .unwrap(),
         trusted_server: make_base()

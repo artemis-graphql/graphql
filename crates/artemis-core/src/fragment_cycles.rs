@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use artemis_parser as ast;
 
 use crate::depth::InlineStack;
-use crate::error::{ErrorLocation, GraphQLError};
+use crate::error::{GraphQLError, SourceLocation};
 
 /// A spread from a fragment (or the operation) to `target`.
 #[derive(Clone, Copy)]
@@ -168,7 +168,7 @@ fn visit_spreads<'d>(
                     }
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    if let Some(target) = ids.get(spread.fragment_name.as_str()) {
+                    if let Some(target) = ids.get(spread.name.as_str()) {
                         on_edge(Edge {
                             target,
                             through_field,
@@ -404,7 +404,7 @@ fn cycle_error(
     if let Some(src) = source {
         error
             .locations
-            .push(ErrorLocation::from_span(src, edge.spread.span));
+            .push(SourceLocation::from_span(src, edge.spread.span));
     }
     error
 }

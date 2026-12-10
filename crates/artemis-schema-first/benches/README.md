@@ -13,7 +13,7 @@ Four harnesses, all built in CI by
 The runtime benches assert, before measuring, that both servers return
 byte-identical responses without errors for every workload.
 
-## Async lists
+## List streams
 
 Three workloads compare `stream` resolvers (`#[query(stream)]`,
 `#[resolver(Product, stream)]`) with hand-written stream-returning `query` /
@@ -27,9 +27,9 @@ criterion median, 3 s measurement):
 
 | Workload | Δ allocs | Δ bytes | hand | macros |
 | --- | ---: | ---: | ---: | ---: |
-| async list (collected) | 0 | 0 | 27.5 µs | 27.6 µs |
-| async list (@stream) | 0 | 0 | 102.2 µs | 101.3 µs |
-| async list per parent (async) | 0 | +1,600 | 52.8 µs | 52.8 µs |
+| list stream (collected) | 0 | 0 | 27.5 µs | 27.6 µs |
+| list stream (@stream) | 0 | 0 | 102.2 µs | 101.3 µs |
+| list stream per parent (async) | 0 | +1,600 | 52.8 µs | 52.8 µs |
 
 The measurements above were recorded before the unified builder API
 added fallible-setup async streams directly to `query`/`resolver`. The

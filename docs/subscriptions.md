@@ -49,7 +49,7 @@ block_on(async {
   the subscribe step fails.
 - Dropping the stream drops the source stream and any event in progress.
 - `Server::execute` answers a subscription operation with a request error
-  (`artemis_core::SUBSCRIPTION_NEEDS_STREAM`). Use `subscribe`.
+  (`artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE`). Use `subscribe`.
 
 ## Over WebSocket
 
@@ -57,7 +57,7 @@ block_on(async {
 (`GraphQLWs`). `on_connection_init` accepts either a synchronous or an async
 closure or function, turning the `connection_init` payload (and the upgrade
 request's parts) into connection data that every operation's resolvers can
-read. `context` is the per-operation hook. You can also set `max_operations`,
+read. `on_operation` is the per-operation hook. You can also set `max_operations`,
 `max_message_size`, `connection_init_timeout` (4408), `keep_alive` and
 `shutdown` (1001):
 
@@ -89,7 +89,7 @@ tokio::runtime::Runtime::new().unwrap().block_on(async {
     let mut client = WsClient::connect(&ws);
     assert_eq!(client.init(Some(r#"{"user":"ada"}"#)).await, r#"{"type":"connection_ack"}"#);
     client.subscribe("1", "subscription { hello }");
-    let responses = client.operation("1").await.unwrap();
+    let responses = client.collect_for("1").await.unwrap();
     responses[0].assert_data(r#"{"hello":"hi ada"}"#);
     client.close().await;
 });

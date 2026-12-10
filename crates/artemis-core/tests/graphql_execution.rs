@@ -27,9 +27,13 @@ async fn executes_basic_query_aliases_fragments_and_arguments() {
             "#,
         )
         .sync_resolver("Query", "user", |ctx| {
-            let id = ctx.arg("id").and_then(Value::as_str).unwrap().to_owned();
+            let id = ctx
+                .arg_value("id")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned();
             let upper = ctx
-                .arg("uppercase")
+                .arg_value("uppercase")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let name = if upper { "ADA" } else { "Ada" };
@@ -39,7 +43,10 @@ async fn executes_basic_query_aliases_fragments_and_arguments() {
             ]))
         })
         .sync_resolver("User", "greeting", |ctx| {
-            let prefix = ctx.arg("prefix").and_then(Value::as_str).unwrap_or("Hi");
+            let prefix = ctx
+                .arg_value("prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("Hi");
             let name = ctx
                 .parent
                 .as_object()
@@ -248,7 +255,7 @@ async fn executes_abstract_types_interfaces_and_unions() {
                 ("bark", Value::Boolean(false)),
             ]))
         })
-        .type_resolver(
+        .type_resolver_impl(
             "Node",
             FnTypeResolver(|val: &Value, _: &str, _: &artemis_core::RequestData| {
                 val.as_object()
@@ -363,8 +370,8 @@ async fn coerces_variables_defaults_lists_and_one_of_inputs() {
         .sync_resolver("Query", "search", |ctx| {
             Ok(Value::String(format!(
                 "{}|{}",
-                ctx.arg("filter").unwrap().to_json_string(),
-                ctx.arg("lookup")
+                ctx.arg_value("filter").unwrap().to_json_string(),
+                ctx.arg_value("lookup")
                     .map_or("none".to_owned(), Value::to_json_string)
             )))
         })

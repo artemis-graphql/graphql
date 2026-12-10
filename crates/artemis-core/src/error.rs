@@ -2,44 +2,36 @@
 
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use artemis_parser::{Location, ParseError, Span};
+pub use artemis_parser::SourceLocation;
+use artemis_parser::{ParseError, Span};
 
 use crate::map::OrderedMap;
 use crate::value::Value;
 
-/// A 1-based line and column source location reported on a [`GraphQLError`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ErrorLocation {
-    /// 1-based line number.
-    pub line: usize,
-    /// 1-based column number (Unicode scalar offset).
-    pub column: usize,
-}
-
-impl ErrorLocation {
-    /// Create a new 1-based source location.
-    pub const fn new(line: usize, column: usize) -> Self {
-        Self { line, column }
-    }
-
-    /// Compute a 1-based [`ErrorLocation`] from a source string and byte [`Span`].
-    pub fn from_span(source: &str, span: Span) -> Self {
-        let loc = Location::from_offset(source, span.start as usize);
-        Self {
-            line: loc.line,
-            column: loc.column,
-        }
-    }
-}
-
-impl From<Location> for ErrorLocation {
-    fn from(loc: Location) -> Self {
-        Self {
-            line: loc.line,
-            column: loc.column,
-        }
-    }
+/// Well-known values for `extensions.code` produced by `artemis-core`.
+pub mod codes {
+    /// The request is malformed or specifies conflicting parameters (for
+    /// example both `documentId` and `extensions.persistedQuery`).
+    pub const BAD_REQUEST: &str = "BAD_REQUEST";
+    /// The selected operation type is not allowed for this request
+    /// ([`crate::ExecutionRequest::allowed_operations`]).
+    pub const OPERATION_NOT_ALLOWED: &str = "OPERATION_NOT_ALLOWED";
+    /// The request exceeded its configured timeout and was aborted.
+    pub const REQUEST_TIMEOUT: &str = "REQUEST_TIMEOUT";
+    /// An APQ cache miss (triggers client retry with query text).
+    pub const PERSISTED_QUERY_NOT_FOUND: &str = "PERSISTED_QUERY_NOT_FOUND";
+    /// Persisted queries / APQ are not supported by the server.
+    pub const PERSISTED_QUERY_NOT_SUPPORTED: &str = "PERSISTED_QUERY_NOT_SUPPORTED";
+    /// A client-supplied `sha256Hash` does not match `query`.
+    pub const PERSISTED_QUERY_HASH_MISMATCH: &str = "PERSISTED_QUERY_HASH_MISMATCH";
+    /// An allow-list server rejected an arbitrary query document.
+    pub const PERSISTED_QUERY_ONLY: &str = "PERSISTED_QUERY_ONLY";
+    /// An operation ID was not found in a trusted store (and APQ is disabled).
+    pub const PERSISTED_QUERY_NOT_IN_LIST: &str = "PERSISTED_QUERY_NOT_IN_LIST";
+    /// Both an operation ID and a query body were sent while APQ is disabled.
+    pub const CANNOT_SEND_PQ_ID_AND_BODY: &str = "CANNOT_SEND_PQ_ID_AND_BODY";
 }
 
 /// A single segment in a GraphQL execution error `path`.
@@ -66,7 +58,7 @@ pub struct GraphQLError {
     /// Human-readable error message.
     pub message: String,
     /// Optional 1-based source locations associated with this error.
-    pub locations: Vec<ErrorLocation>,
+    pub locations: Vec<SourceLocation>,
     /// Optional response path to the field that produced this error.
     pub path: Vec<PathSegment>,
     /// Optional extensions map (e.g. `code`, custom metadata).
@@ -85,7 +77,7 @@ impl GraphQLError {
     }
 
     /// Attach a source location.
-    pub fn with_location(mut self, location: ErrorLocation) -> Self {
+    pub fn with_location(mut self, location: SourceLocation) -> Self {
         self.locations.push(location);
         self
     }
@@ -93,7 +85,7 @@ impl GraphQLError {
     /// Attach a source location computed from `source` and `span`.
     pub fn with_span(mut self, source: Option<&str>, span: Span) -> Self {
         if let Some(src) = source {
-            self.locations.push(ErrorLocation::from_span(src, span));
+            self.locations.push(SourceLocation::from_span(src, span));
         }
         self
     }
@@ -114,7 +106,7 @@ impl GraphQLError {
     pub fn from_parse_error(err: &ParseError) -> Self {
         Self {
             message: err.message.clone(),
-            locations: vec![ErrorLocation::from(err.location)],
+            locations: vec![err.location],
             path: Vec::new(),
             extensions: OrderedMap::new(),
         }
@@ -166,7 +158,7 @@ impl GraphQLError {
     /// Append this error as compact JSON directly into `sink` without cloning into a [`Value`].
     pub(crate) fn write_json_into<O: crate::value::JsonOut>(
         &self,
-        sink: &mut crate::value::JsonSink<O>,
+        sink: &mut crate::value::JsonSink<'_, O>,
     ) {
         sink.push_str("{\"message\":");
         sink.write_json_string(&self.message);
@@ -199,7 +191,7 @@ impl GraphQLError {
         }
         if !self.extensions.is_empty() {
             sink.push_str(",\"extensions\":{");
-            for (i, (k, v)) in self.extensions.as_slice().iter().enumerate() {
+            for (i, (k, v)) in self.extensions.iter().enumerate() {
                 if i > 0 {
                     sink.push_ascii(b',');
                 }
@@ -250,7 +242,7 @@ impl FieldError {
     /// Convert into a [`GraphQLError`] with optional location and response path.
     pub fn into_graphql_error(
         self,
-        location: Option<ErrorLocation>,
+        location: Option<SourceLocation>,
         path: Vec<PathSegment>,
     ) -> GraphQLError {
         let mut locations = Vec::new();
@@ -332,6 +324,7 @@ impl std::error::Error for SchemaError {}
 #[derive(Debug, Default)]
 pub struct ErrorSink<'s> {
     source: Option<&'s str>,
+    count: AtomicUsize,
     errors: Mutex<Vec<GraphQLError>>,
 }
 
@@ -341,16 +334,16 @@ impl<'s> ErrorSink<'s> {
     pub const fn new(source: Option<&'s str>) -> Self {
         Self {
             source,
+            count: AtomicUsize::new(0),
             errors: Mutex::new(Vec::new()),
         }
     }
 
     /// Record a fully-formed [`GraphQLError`].
     pub fn push(&self, error: GraphQLError) {
-        self.errors
-            .lock()
-            .expect("execution error mutex poisoned")
-            .push(error);
+        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        guard.push(error);
+        self.count.store(guard.len(), Ordering::Release);
     }
 
     /// Record a [`FieldError`] at `path`, located at `span` of the request document.
@@ -361,16 +354,45 @@ impl<'s> ErrorSink<'s> {
 
     /// Translate a request-document span into a line/column location, if the
     /// source text is known.
-    pub fn location(&self, span: Span) -> Option<ErrorLocation> {
-        self.source.map(|s| ErrorLocation::from_span(s, span))
+    pub fn location(&self, span: Span) -> Option<SourceLocation> {
+        self.source.map(|s| SourceLocation::from_span(s, span))
     }
 
     /// Number of errors recorded so far.
     pub fn len(&self) -> usize {
-        self.errors
-            .lock()
-            .expect("execution error mutex poisoned")
-            .len()
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Lock-free error count for same-thread synchronous phase checks.
+    #[inline]
+    pub(crate) fn count_fast(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Drain and return all errors recorded at or after index `from`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn truncate_and_drain(&self, from: usize) -> Vec<GraphQLError> {
+        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        let drained = if from < guard.len() {
+            guard.drain(from..).collect()
+        } else {
+            Vec::new()
+        };
+        self.count.store(guard.len(), Ordering::Release);
+        drained
+    }
+
+    /// Append a batch of previously deferred errors in order.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn extend(&self, errors: Vec<GraphQLError>) {
+        if errors.is_empty() {
+            return;
+        }
+        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        guard.extend(errors);
+        self.count.store(guard.len(), Ordering::Release);
     }
 
     /// Return `true` if no errors were recorded.

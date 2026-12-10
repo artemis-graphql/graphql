@@ -373,7 +373,7 @@ impl CheckedLibrary {
 fn sdl_checked_with_local_compiles_and_runs() {
     let server = Server::builder()
         .sdl(include_str!("fixtures/library.graphql"))
-        .requirements(artemis_server::ResolverRequirements::none())
+        .requirements(artemis_server::Requirements::none())
         .register(CheckedLibrary)
         .build()
         .expect("server");
@@ -399,7 +399,7 @@ struct BatchEntities;
 impl BatchEntities {
     #[entity(SyncItem, batch)]
     fn resolve_sync(
-        #[key("id")] ids: Vec<String>,
+        #[field("id")] ids: Vec<String>,
         #[local] tenant: &Tenant,
         lc: &LocalContext,
     ) -> Vec<WithLocal<Value>> {
@@ -414,7 +414,7 @@ impl BatchEntities {
 
     #[entity(AsyncItem, batch)]
     async fn resolve_async(
-        #[key("id")] ids: Vec<String>,
+        #[field("id")] ids: Vec<String>,
         #[local] tenant: Arc<Tenant>,
         lc: LocalContext,
     ) -> Vec<WithLocal<Value>> {
@@ -462,7 +462,7 @@ fn batch_entities_with_local_context_sync_and_async() {
 
     let server = Server::builder()
         .sdl(sdl)
-        .requirements(artemis_server::ResolverRequirements::none())
+        .requirements(artemis_server::Requirements::none())
         .register(BatchEntities)
         .build()
         .expect("server");

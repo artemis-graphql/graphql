@@ -160,8 +160,8 @@ where
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{id}:{t}:{tag}")))
         })
         .build()
@@ -186,7 +186,10 @@ fn sync_list_initial_count_boundary_cases_match_execute_on_fast_and_general() {
                 ))),
             ])),
         };
-        Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+        Ok(ResolvedValue::with_local_updates(
+            vals,
+            Some(Box::new(tree)),
+        ))
     });
 
     let req_local = LocalContext::new().with(Tenant("req-t".into()));
@@ -301,7 +304,10 @@ fn sync_list_shorter_longer_and_noop_per_item_slices_match_execute() {
     for &(name, make_tree) in cases {
         let schema = build_item_schema(move || {
             let vals = Value::List(vec![item_obj(0), item_obj(1), item_obj(2)]);
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(make_tree()))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(make_tree())),
+            ))
         });
         let baseline = block_on(execute(
             &schema,
@@ -355,7 +361,7 @@ fn empty_sync_list_initial_count_zero_and_one() {
                 LocalContextUpdate::extend(ItemTag("unused".into())),
             ))])),
         };
-        Ok(ResolvedValue::with_tree(
+        Ok(ResolvedValue::with_local_updates(
             Value::List(Vec::new()),
             Some(Box::new(tree)),
         ))
@@ -393,7 +399,7 @@ fn async_item_stream_all_initial_counts_and_pending_handoff_match_execute() {
         vec![
             Ok(ResolvedValue::new(item_obj(0)).with_local(ItemTag(format!("{tenant}-a0")))),
             // No-op local context tree on item 1 must behave identically to None.
-            Ok(ResolvedValue::with_tree(
+            Ok(ResolvedValue::with_local_updates(
                 item_obj(1),
                 Some(Box::new(noop_tree())),
             )),
@@ -450,11 +456,11 @@ fn async_item_stream_all_initial_counts_and_pending_handoff_match_execute() {
         )
         .incremental_delivery(true)
         .sync_list_stream("Query", "readyItems", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
             Ok(scoped_item_stream(subscription::iter(make_items(t))))
         })
         .sync_list_stream("Query", "tickingItems", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
             Ok(ticking_scoped(make_items(t)))
         })
         .sync_list_stream("Query", "inlinePlain", |_| {
@@ -467,8 +473,8 @@ fn async_item_stream_all_initial_counts_and_pending_handoff_match_execute() {
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{id}:{t}:{tag}")))
         })
         .build()
@@ -570,7 +576,10 @@ fn inline_stream_batch_fast_path_sync_scoped_matches_general() {
                     ))),
                 ])),
             };
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_scoped_resolver("Query", "leaves", |_| {
             let vals = Value::List(vec![Value::Int(10), Value::Int(20)]);
@@ -580,7 +589,10 @@ fn inline_stream_batch_fast_path_sync_scoped_matches_general() {
                 ))),
                 Some(noop_tree()),
             ]));
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .build()
         .expect("schema");
@@ -660,7 +672,10 @@ fn stream_with_defer_spine_nested_list_and_abstract_items_preserve_local_context
                     ))),
                 ])),
             };
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_scoped_resolver("Query", "nodes", |_| {
             let vals = Value::List(vec![
@@ -678,7 +693,10 @@ fn stream_with_defer_spine_nested_list_and_abstract_items_preserve_local_context
                     ))),
                 ])),
             };
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_scoped_resolver("Query", "matrix", |_| {
             let vals = Value::List(vec![
@@ -707,7 +725,10 @@ fn stream_with_defer_spine_nested_list_and_abstract_items_preserve_local_context
                 update: LocalContextUpdate::extend(Tenant("mat".into())),
                 items: Some(Box::new([Some(row0), Some(row1)])),
             };
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_scoped_resolver("Query", "wrapper", |_| {
             Ok(ResolvedValue::new(Value::Object(OrderedMap::new()))
@@ -723,7 +744,10 @@ fn stream_with_defer_spine_nested_list_and_abstract_items_preserve_local_context
                     ItemTag("w1".into()),
                 ))),
             ]));
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_resolver("Item", "label", |ctx| {
             let id = ctx
@@ -732,9 +756,9 @@ fn stream_with_defer_spine_nested_list_and_abstract_items_preserve_local_context
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
-            let sub = ctx.local::<SubTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let sub = ctx.local_opt::<SubTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{id}:{t}:{tag}:{sub}")))
         })
         .build()
@@ -928,7 +952,10 @@ fn error_and_null_bubble_in_sync_and_async_streams_drop_source_and_match_general
                     ))),
                 ])),
             };
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_list_stream("Query", "asyncFail", move |_| {
             let items = vec![
@@ -966,8 +993,8 @@ fn error_and_null_bubble_in_sync_and_async_streams_drop_source_and_match_general
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{id}:{t}:{tag}")))
         })
         .build()

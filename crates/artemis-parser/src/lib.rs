@@ -40,12 +40,13 @@ pub use ast::{
     InputObjectTypeDefinition, InputObjectTypeExtension, InputValueDefinition,
     InterfaceTypeDefinition, InterfaceTypeExtension, Name, NullableType, ObjectField,
     ObjectTypeDefinition, ObjectTypeExtension, OperationDefinition, OperationType,
-    RootOperationTypeDefinition, ScalarTypeDefinition, ScalarTypeExtension, SchemaCoordinate,
-    SchemaDefinition, SchemaExtension, Selection, SelectionSet, StringValue, Type, TypeDefinition,
-    TypeExtension, UnionTypeDefinition, UnionTypeExtension, Value, ValueKind, VariableDefinition,
+    ParseDirectiveLocationKindError, ParseOperationTypeError, RootOperationTypeDefinition,
+    ScalarTypeDefinition, ScalarTypeExtension, SchemaCoordinate, SchemaDefinition, SchemaExtension,
+    Selection, SelectionSet, StringValue, Type, TypeDefinition, TypeExtension, UnionTypeDefinition,
+    UnionTypeExtension, Value, ValueKind, VariableDefinition,
 };
 pub use compact_str::CompactStr;
-pub use error::{ErrorKind, ParseError};
+pub use error::{ParseError, ParseErrorKind};
 pub use lexer::{Lexer, Token, TokenKind, dedent_block_string_lines};
 pub use parser::{
     ParseOptions, ParseOutput, parse, parse_const_value, parse_executable, parse_schema_coordinate,
@@ -56,4 +57,4 @@ pub use printer::{
     PrintOptions, is_printable_as_block_string, print_document, print_document_compact,
     print_document_with_options, print_schema_coordinate, print_string, print_type, print_value,
 };
-pub use span::{Location, Span};
+pub use span::{SourceLocation, Span};

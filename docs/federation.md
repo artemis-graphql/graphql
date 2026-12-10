@@ -16,7 +16,7 @@ fields named by `@requires`.
 
 ```rust
 use artemis_server::{Server, Value};
-use artemis_test::{Rep, Tester};
+use artemis_test::{EntityRepresentation, Tester};
 
 const SDL: &str = r#"
     extend schema @link(url: "https://specs.apollo.dev/federation/v2.3",
@@ -47,7 +47,7 @@ let tester = Tester::new(server);
 
 tester
     .entities(
-        [Rep::new("Product").field("upc", "1").field("weight", 10)],
+        [EntityRepresentation::new("Product").field("upc", "1").field("weight", 10)],
         "... on Product { upc shippingEstimate }",
     )
     .execute_blocking()
@@ -85,7 +85,7 @@ use std::future::Future;
 
 use artemis_dataloader::BatchLoader;
 use artemis_server::{Server, Value};
-use artemis_test::{Rep, Tester};
+use artemis_test::{EntityRepresentation, Tester};
 
 #[derive(Clone)]
 struct ProductLoader;
@@ -127,7 +127,7 @@ let server = Server::builder()
 
 Tester::new(server)
     .entities(
-        [Rep::new("Product").field("sku", "apollo-1")],
+        [EntityRepresentation::new("Product").field("sku", "apollo-1")],
         "... on Product { sku name }",
     )
     .execute_blocking()
@@ -142,13 +142,14 @@ when auto-detection is not what you want.
 
 Apollo Router and Gateway request subgraph field-level traces by sending the
 HTTP header `apollo-federation-include-trace: ftv1`. Enable inline tracing on
-a server with a single builder call, `ServerBuilder::federated_tracing(true)`
-(or `federated_tracing_options` for error masking or a custom activation
-predicate):
+a server with a single builder call,
+`ServerBuilder::federated_tracing(FederatedTracingOptions::new())` (configure
+`FederatedTracingOptions` for error masking or a custom activation predicate):
 
 ```rust
 use artemis_server::{
-    FEDERATED_TRACING_EXTENSION_KEY, FederatedTraceRequest, Request, Server, Value,
+    FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions, FederatedTracingRequest, Request,
+    Server, Value,
 };
 
 const SDL: &str = r#"
@@ -167,12 +168,12 @@ let server = Server::builder()
             ("name", Value::from(format!("Widget {upc}"))),
         ]))
     })
-    .federated_tracing(true)
+    .federated_tracing(FederatedTracingOptions::new())
     .build()
     .unwrap();
 
 let resp = artemis_test::block_on(
-    server.execute(Request::new("{ ping }").data(FederatedTraceRequest::Ftv1)),
+    server.execute(Request::new("{ ping }").data(FederatedTracingRequest::Ftv1)),
 );
 assert!(resp.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).and_then(Value::as_str).is_some());
 
@@ -183,15 +184,15 @@ assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
 
 - **Context-driven, transport-wired.** Instrumentations never read HTTP
   headers directly; `FederatedTracingInstrumentation` checks for the typed
-  `FederatedTraceRequest::Ftv1` value in `RequestData`. Both `artemis-axum`'s
+  `FederatedTracingRequest::Ftv1` value in `RequestData`. Both `artemis-axum`'s
   `GraphQL` service and its `GraphQLRequest` extractor (via
   `GraphQLRequest::execute`) automatically parse
-  `apollo-federation-include-trace: ftv1` into `FederatedTraceRequest::Ftv1`
+  `apollo-federation-include-trace: ftv1` into `FederatedTracingRequest::Ftv1`
   whenever `ServerBuilder::federated_tracing` is enabled, so no manual header
   handling or context hook is needed. Callers using
   `GraphQLRequest::into_parts` can read `GraphQLRequest::federated_trace`, and
   handlers that bypass `GraphQLRequest` can call
-  `artemis_axum::federated_trace_request(&headers)`.
+  `artemis_axum::federated_tracing_request(&headers)`.
 - **Off by default.** Federated tracing is opt-in (matching `federation-jvm`
   and Artemis's zero-overhead-by-default server builder) so a subgraph reached
   without a trusted router does not expose resolver timings or schema type

@@ -14,13 +14,13 @@ use artemis_core::{
     Schema, Value,
 };
 
-use crate::transform::{EntityKind, SubgraphMetadata};
+use crate::metadata::{EntityKind, SubgraphMetadata};
 
 /// Fast lookup for `"__typename"`, which is almost always the first key in
 /// federation representations and resolved entity objects.
 #[inline]
 fn get_typename(map: &OrderedMap<String, Value>) -> Option<&Value> {
-    if let Some((k, v)) = map.as_slice().first()
+    if let Some((k, v)) = map.get_index(0)
         && k == "__typename"
     {
         return Some(v);
@@ -48,7 +48,7 @@ impl Representation {
     }
 
     /// The representation's `__typename`.
-    pub fn typename(&self) -> &str {
+    pub fn type_name(&self) -> &str {
         get_typename(&self.fields)
             .and_then(Value::as_str)
             .unwrap_or_default()
@@ -99,7 +99,7 @@ pub struct EntityContext<'a> {
 
 impl<'a> EntityContext<'a> {
     /// Look up request-scoped data by type.
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.data.get::<T>()
     }
 
@@ -109,7 +109,7 @@ impl<'a> EntityContext<'a> {
     }
 
     /// Look up a subtree-scoped local context value by type.
-    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.local_context.get::<T>()
     }
 
@@ -164,7 +164,7 @@ pub trait EntityResolver: Send + Sync {
     }
 
     /// Optional zero-allocation synchronous fast path for per-representation
-    /// resolvers (such as [`FnEntityResolver`], [`ScopedFnEntityResolver`],
+    /// resolvers (such as [`SyncEntityResolver`], [`SyncScopedEntityResolver`],
     /// and [`RepresentationEntityResolver`]).
     ///
     /// Returning `Ok(item)` resolves the representation directly without
@@ -258,9 +258,9 @@ impl EntityResolver for Arc<dyn EntityResolver> {
 }
 
 /// Adapter: a synchronous per-representation closure as an [`EntityResolver`].
-pub struct FnEntityResolver<F>(pub F);
+pub struct SyncEntityResolver<F>(pub F);
 
-impl<F> EntityResolver for FnEntityResolver<F>
+impl<F> EntityResolver for SyncEntityResolver<F>
 where
     F: Fn(EntityContext<'_>, Representation) -> Result<Value, FieldError> + Send + Sync,
 {
@@ -307,9 +307,9 @@ where
 /// Adapter: a synchronous per-representation closure returning
 /// [`ResolvedValue`] (with optional per-entity local context) as an
 /// [`EntityResolver`].
-pub struct ScopedFnEntityResolver<F>(pub F);
+pub struct SyncScopedEntityResolver<F>(pub F);
 
-impl<F> EntityResolver for ScopedFnEntityResolver<F>
+impl<F> EntityResolver for SyncScopedEntityResolver<F>
 where
     F: Fn(EntityContext<'_>, Representation) -> Result<ResolvedValue, FieldError> + Send + Sync,
 {
@@ -354,9 +354,9 @@ where
 }
 
 /// Adapter: an async batch closure as an [`EntityResolver`].
-pub struct BatchFnEntityResolver<F>(pub F);
+pub struct AsyncBatchEntityResolver<F>(pub F);
 
-impl<F, Fut> EntityResolver for BatchFnEntityResolver<F>
+impl<F, Fut> EntityResolver for AsyncBatchEntityResolver<F>
 where
     F: Fn(EntityContext<'_>, Vec<Representation>) -> Fut + Send + Sync,
     Fut: Future<Output = EntityBatchResult> + Send + 'static,
@@ -439,7 +439,7 @@ impl EntityResolverRegistry {
 
     /// Register `resolver` (owned, `Arc<R>`, or `Arc<dyn EntityResolver>`) for
     /// entity type `type_name` (replacing any previous one).
-    pub fn register(
+    pub fn register_impl(
         &mut self,
         type_name: impl Into<String>,
         resolver: impl EntityResolver + 'static,
@@ -450,23 +450,23 @@ impl EntityResolverRegistry {
     }
 
     /// Register a synchronous per-representation closure.
-    pub fn register_fn<F>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
+    pub fn register_sync<F>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
     where
         F: Fn(EntityContext<'_>, Representation) -> Result<Value, FieldError>
             + Send
             + Sync
             + 'static,
     {
-        self.register(type_name, FnEntityResolver(f))
+        self.register_impl(type_name, SyncEntityResolver(f))
     }
 
     /// Register an async batch closure.
-    pub fn register_batch_fn<F, Fut>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
+    pub fn register_async_batch<F, Fut>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
     where
         F: Fn(EntityContext<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = EntityBatchResult> + Send + 'static,
     {
-        self.register(type_name, BatchFnEntityResolver(f))
+        self.register_impl(type_name, AsyncBatchEntityResolver(f))
     }
 
     /// The resolver for `type_name`.
@@ -869,8 +869,8 @@ impl BatchEntity<'_> {
         let (item_val, local_tree) = match item {
             Ok(ResolvedValue {
                 value,
-                local_context,
-            }) => (Ok(value), local_context),
+                local_updates,
+            }) => (Ok(value), local_updates),
             Err(err) => (Err(err), None),
         };
         let event = self.classify(schema, &item_val);
@@ -940,7 +940,7 @@ impl<'c, 'a> AppendSlots<'c, 'a> {
         let settled = entity.settle_value(self.ctx.schema, item);
         self.list.push_parts(settled.value, settled.local_context);
         if let Some(err) = settled.error {
-            self.ctx.add_error_at(&[PathSegment::Index(idx)], err);
+            self.ctx.report_error_at(&[PathSegment::Index(idx)], err);
         }
     }
 
@@ -998,7 +998,8 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
         item: Result<ResolvedValue, FieldError>,
     ) {
         let settled = entity.settle_value(self.ctx.schema, item);
-        self.list.set(idx, settled.value, settled.local_context);
+        self.list
+            .set_parts(idx, settled.value, settled.local_context);
         if let Some(err) = settled.error {
             self.fail(idx, err);
         }
@@ -1009,7 +1010,7 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
     }
 
     fn fail(&self, idx: usize, error: FieldError) {
-        self.ctx.add_error_at(&[PathSegment::Index(idx)], error);
+        self.ctx.report_error_at(&[PathSegment::Index(idx)], error);
     }
 
     fn settle_batch(
@@ -1079,7 +1080,7 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
 
 impl FieldResolver for EntitiesResolver {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        let Some(Value::List(reps)) = ctx.arg("representations") else {
+        let Some(Value::List(reps)) = ctx.arg_value("representations") else {
             return ResolveFuture::Ready(Err(FieldError::new(
                 "_entities requires a list of representations",
             )));
@@ -1108,7 +1109,7 @@ impl EntitiesResolver {
         let mut last_pos = 0usize;
         for (i, rep) in reps.iter().enumerate() {
             let Value::Object(fields) = rep else {
-                ctx.add_error_at(
+                ctx.report_error_at(
                     &[PathSegment::Index(i)],
                     FieldError::new("_Any must be an object with a string \"__typename\""),
                 );
@@ -1117,14 +1118,14 @@ impl EntitiesResolver {
             let typename = match get_typename(fields) {
                 Some(Value::String(s)) => s.as_str(),
                 Some(_) => {
-                    ctx.add_error_at(
+                    ctx.report_error_at(
                         &[PathSegment::Index(i)],
                         FieldError::new("_Any \"__typename\" must be a string"),
                     );
                     continue;
                 }
                 None => {
-                    ctx.add_error_at(
+                    ctx.report_error_at(
                         &[PathSegment::Index(i)],
                         FieldError::new("_Any representation is missing \"__typename\""),
                     );
@@ -1160,7 +1161,7 @@ impl EntitiesResolver {
                     batches.push_new(entity, resolver, i, n, &mut last_pos);
                 }
                 // Routing failure: the slot is Failed before any batch starts.
-                Err(err) => ctx.add_error_at(&[PathSegment::Index(i)], err),
+                Err(err) => ctx.report_error_at(&[PathSegment::Index(i)], err),
             }
         }
         batches
@@ -2052,7 +2053,7 @@ mod tests {
             slots.settle_item(
                 1,
                 entity,
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     Value::object([("id", Value::from("1"))]),
                     Some(Box::new(noop_tree())),
                 )),
@@ -2089,7 +2090,7 @@ mod tests {
             assert!(!slots.list.has_locals());
             let resolved = slots.into_resolved();
             assert!(
-                resolved.local_context.is_none(),
+                resolved.local_updates.is_none(),
                 "overwriting the only scoped slot with a plain value must clear its local context"
             );
 
@@ -2104,7 +2105,7 @@ mod tests {
             assert!(!slots.list.has_locals());
             let resolved = slots.into_resolved();
             assert_eq!(resolved.value, Value::List(vec![Value::Null, Value::Null]));
-            assert!(resolved.local_context.is_none());
+            assert!(resolved.local_updates.is_none());
         });
     }
 
@@ -2136,7 +2137,7 @@ mod tests {
                 Ok(ResolvedValue::new(Value::Null).with_local(11u32)),
             );
             let resolved = slots.into_resolved();
-            let tree = resolved.local_context.expect("slot 2 has local context");
+            let tree = resolved.local_updates.expect("slot 2 has local context");
             let (_, items) = tree.split_for_value(&LocalContext::new());
             let items = items.expect("list items");
             assert_eq!(items.len(), 3);
@@ -2162,9 +2163,9 @@ mod tests {
         let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
         let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
 
-        reg.register("Owned", RepresentationEntityResolver)
-            .register("Concrete", Arc::clone(&concrete))
-            .register("Dyn", Arc::clone(&dyn_arc));
+        reg.register_impl("Owned", RepresentationEntityResolver)
+            .register_impl("Concrete", Arc::clone(&concrete))
+            .register_impl("Dyn", Arc::clone(&dyn_arc));
 
         assert_eq!(
             Arc::as_ptr(reg.get("Concrete").unwrap()).cast::<()>(),
@@ -2295,7 +2296,7 @@ mod tests {
                     Value::object([("id", Value::from("2")), ("__typename", Value::from("A"))]),
                 ])
             );
-            let tree = resolved.local_context.expect("slot 0 preserved local");
+            let tree = resolved.local_updates.expect("slot 0 preserved local");
             let (_, items) = tree.split_for_value(&LocalContext::new());
             let items = items.expect("list items");
             assert_eq!(items.len(), 3);

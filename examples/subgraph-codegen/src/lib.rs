@@ -67,7 +67,7 @@ impl schema::QueryResolvers for InventoryResolvers {
         Ok(ctx.loader::<ProductLoader>()?.load(args.sku).await?)
     }
 
-    /// An async list (`Config::list_stream`): the stream of its items.
+    /// A list stream (`Config::list_stream`): the stream of its items.
     fn products(
         &self,
         ctx: &Ctx<'_>,
@@ -140,7 +140,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .app_data_arc(Arc::clone(inventory))
         .loader(ProductLoader(Arc::clone(inventory)))
         .loader(WarehouseLoader(Arc::clone(inventory)))
-        .map_error::<InventoryError>()
+        .map_error_impl::<InventoryError>()
         .register(schema::register(InventoryResolvers))
         .build()
 }

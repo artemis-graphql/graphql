@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use crate::{FromValue, Id, IntoResolveOutput, IntoValue, TypedObject, WithLocal};
+use crate::{FromValue, Id, IntoResolvedValue, IntoValue, TypedObject, WithLocal};
 
 use super::ast_util::TypeRef;
 use super::registry::TypeRegistry;
@@ -46,7 +46,7 @@ pub trait OutputType: GraphQLType + IntoValue {}
 /// common `Option` / `Vec` combinations containing [`WithLocal<T>`] so
 /// resolvers can attach subtree-scoped [`crate::LocalContext`] without leaking
 /// [`WithLocal`] into the generated GraphQL schema.
-pub trait ResolverOutput: GraphQLType + IntoResolveOutput {}
+pub trait ResolverOutput: GraphQLType + IntoResolvedValue {}
 
 impl<T: OutputType> ResolverOutput for T {}
 
@@ -102,7 +102,7 @@ pub fn input_type_ref<T: InputType>() -> TypeRef {
 pub trait ObjectType: GraphQLType {
     /// Register this object's type definition and its field/entity resolvers
     /// into `registry`.
-    fn register_object(self, registry: &mut TypeRegistry);
+    fn register_resolvers(self, registry: &mut TypeRegistry);
 }
 
 /// Additional computed fields and/or federation entity resolvers attached to a

@@ -172,7 +172,7 @@ impl LibraryResolvers {
             .collect()
     }
 
-    #[query(name = "firstBook")]
+    #[query("firstBook")]
     async fn first(#[data] library: Arc<Library>) -> Result<Option<Value>, Error> {
         Ok(library
             .books
@@ -219,7 +219,7 @@ impl LibraryResolvers {
         format!("{title} ({genre:?})")
     }
 
-    #[resolver(Book, name = "shelf")]
+    #[resolver("shelf")]
     async fn shelf_number(#[parent("shelfNo")] n: i64, #[parent] whole: Value) -> i64 {
         assert!(whole.as_object().is_some());
         n * 10
@@ -240,7 +240,7 @@ fn library_server() -> Server {
                 ("Odes".into(), Genre::Poetry),
             ]),
         })
-        .map_error::<LibraryError>()
+        .map_error_impl::<LibraryError>()
         .register(LibraryResolvers {
             greeting: "Hello".into(),
         })
@@ -525,7 +525,7 @@ impl Entities {
 
     #[entity(Team)]
     async fn team(
-        #[key("id")] team_id: String,
+        #[field("id")] team_id: String,
         prices: DataLoader<PriceLoader>,
     ) -> Result<Value, Error> {
         let loaded = prices.load(team_id.clone()).await?;
@@ -550,7 +550,10 @@ impl Entities {
     }
 
     #[entity(Tag, batch)]
-    fn tags(&self, #[key("name")] names: Vec<String>) -> Result<Vec<Result<Value, Error>>, Error> {
+    fn tags(
+        &self,
+        #[field("name")] names: Vec<String>,
+    ) -> Result<Vec<Result<Value, Error>>, Error> {
         Ok(names
             .into_iter()
             .map(|n| {
@@ -567,7 +570,7 @@ impl Entities {
     }
 
     #[entity(BareKeyTag, batch)]
-    fn bare_key_tags(#[key] name: Vec<String>) -> Vec<Value> {
+    fn bare_key_tags(#[field] name: Vec<String>) -> Vec<Value> {
         name.into_iter()
             .map(|n| Value::object([("name", Value::from(n))]))
             .collect()
@@ -585,7 +588,7 @@ impl Entities {
 
     #[entity(Doc)]
     fn doc(rep: Representation, path: String) -> Value {
-        assert_eq!(rep.typename(), "Doc");
+        assert_eq!(rep.type_name(), "Doc");
         Value::object([
             ("path", Value::from(path.as_str())),
             ("bytes", Value::Int(i64::try_from(path.len()).unwrap())),

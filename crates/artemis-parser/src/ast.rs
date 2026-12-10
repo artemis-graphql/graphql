@@ -1,6 +1,7 @@
 //! GraphQL Abstract Syntax Tree (AST) with source spans on every node.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::compact_str::CompactStr;
 use crate::span::Span;
@@ -138,6 +139,31 @@ impl OperationType {
     }
 }
 
+/// Error returned when parsing an [`OperationType`] from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseOperationTypeError;
+
+impl fmt::Display for ParseOperationTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown GraphQL operation type")
+    }
+}
+
+impl std::error::Error for ParseOperationTypeError {}
+
+impl FromStr for OperationType {
+    type Err = ParseOperationTypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "query" => Ok(Self::Query),
+            "mutation" => Ok(Self::Mutation),
+            "subscription" => Ok(Self::Subscription),
+            _ => Err(ParseOperationTypeError),
+        }
+    }
+}
+
 impl fmt::Display for OperationType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -171,7 +197,7 @@ pub struct VariableDefinition {
     /// Optional variable description (current spec draft).
     pub description: Option<StringValue>,
     /// Variable name (without the leading `$`).
-    pub variable: Name,
+    pub name: Name,
     /// Variable input type.
     pub ty: Type,
     /// Optional constant default value.
@@ -245,7 +271,7 @@ pub struct Argument {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentSpread {
     /// Referenced fragment name.
-    pub fragment_name: Name,
+    pub name: Name,
     /// Directives applied to the spread.
     pub directives: Vec<Directive>,
     /// Source span from `...` through the end of directives.
@@ -298,7 +324,7 @@ impl Value {
     }
 
     /// If this value is an integer literal that fits in `i32`, return it.
-    pub fn as_i32(&self) -> Option<i32> {
+    pub fn to_i32(&self) -> Option<i32> {
         match &self.kind {
             ValueKind::Int(s) => s.parse().ok(),
             _ => None,
@@ -306,7 +332,7 @@ impl Value {
     }
 
     /// If this value is an integer literal that fits in `i64`, return it.
-    pub fn as_i64(&self) -> Option<i64> {
+    pub fn to_i64(&self) -> Option<i64> {
         match &self.kind {
             ValueKind::Int(s) => s.parse().ok(),
             _ => None,
@@ -314,7 +340,7 @@ impl Value {
     }
 
     /// If this value is a float or integer literal parseable as `f64`, return it.
-    pub fn as_f64(&self) -> Option<f64> {
+    pub fn to_f64(&self) -> Option<f64> {
         match &self.kind {
             ValueKind::Float(s) | ValueKind::Int(s) => s.parse().ok(),
             _ => None,
@@ -456,10 +482,10 @@ impl Type {
     ///
     /// ```
     /// # use artemis_parser::parse_type;
-    /// assert_eq!(parse_type("[[String!]!]!").unwrap().named_type().as_str(), "String");
+    /// assert_eq!(parse_type("[[String!]!]!").unwrap().type_name().as_str(), "String");
     /// ```
     #[inline]
-    pub fn named_type(&self) -> &Name {
+    pub fn type_name(&self) -> &Name {
         let mut current = self;
         loop {
             match current {
@@ -540,7 +566,7 @@ pub struct RootOperationTypeDefinition {
     /// Operation type (`query`, `mutation`, or `subscription`).
     pub operation_type: OperationType,
     /// Root object type name.
-    pub named_type: Name,
+    pub type_name: Name,
     /// Source span from operation type through type name.
     pub span: Span,
 }
@@ -609,7 +635,7 @@ pub struct ObjectTypeDefinition {
     /// Object type name.
     pub name: Name,
     /// Implemented interfaces (`implements A & B`).
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives applied to the object type.
     pub directives: Vec<Directive>,
     /// Field definitions.
@@ -660,7 +686,7 @@ pub struct InterfaceTypeDefinition {
     /// Interface name.
     pub name: Name,
     /// Implemented parent interfaces (`implements A & B`).
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives applied to the interface.
     pub directives: Vec<Directive>,
     /// Field definitions.
@@ -802,34 +828,49 @@ pub enum DirectiveLocationKind {
     DirectiveDefinition,
 }
 
-impl DirectiveLocationKind {
-    /// Parse a directive location keyword according to the GraphQL specification.
-    pub fn from_str_name(s: &str) -> Option<Self> {
+/// Error returned when parsing a [`DirectiveLocationKind`] from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseDirectiveLocationKindError;
+
+impl fmt::Display for ParseDirectiveLocationKindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown GraphQL directive location")
+    }
+}
+
+impl std::error::Error for ParseDirectiveLocationKindError {}
+
+impl FromStr for DirectiveLocationKind {
+    type Err = ParseDirectiveLocationKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "QUERY" => Some(Self::Query),
-            "MUTATION" => Some(Self::Mutation),
-            "SUBSCRIPTION" => Some(Self::Subscription),
-            "FIELD" => Some(Self::Field),
-            "FRAGMENT_DEFINITION" => Some(Self::FragmentDefinition),
-            "FRAGMENT_SPREAD" => Some(Self::FragmentSpread),
-            "INLINE_FRAGMENT" => Some(Self::InlineFragment),
-            "VARIABLE_DEFINITION" => Some(Self::VariableDefinition),
-            "SCHEMA" => Some(Self::Schema),
-            "SCALAR" => Some(Self::Scalar),
-            "OBJECT" => Some(Self::Object),
-            "FIELD_DEFINITION" => Some(Self::FieldDefinition),
-            "ARGUMENT_DEFINITION" => Some(Self::ArgumentDefinition),
-            "INTERFACE" => Some(Self::Interface),
-            "UNION" => Some(Self::Union),
-            "ENUM" => Some(Self::Enum),
-            "ENUM_VALUE" => Some(Self::EnumValue),
-            "INPUT_OBJECT" => Some(Self::InputObject),
-            "INPUT_FIELD_DEFINITION" => Some(Self::InputFieldDefinition),
-            "DIRECTIVE_DEFINITION" => Some(Self::DirectiveDefinition),
-            _ => None,
+            "QUERY" => Ok(Self::Query),
+            "MUTATION" => Ok(Self::Mutation),
+            "SUBSCRIPTION" => Ok(Self::Subscription),
+            "FIELD" => Ok(Self::Field),
+            "FRAGMENT_DEFINITION" => Ok(Self::FragmentDefinition),
+            "FRAGMENT_SPREAD" => Ok(Self::FragmentSpread),
+            "INLINE_FRAGMENT" => Ok(Self::InlineFragment),
+            "VARIABLE_DEFINITION" => Ok(Self::VariableDefinition),
+            "SCHEMA" => Ok(Self::Schema),
+            "SCALAR" => Ok(Self::Scalar),
+            "OBJECT" => Ok(Self::Object),
+            "FIELD_DEFINITION" => Ok(Self::FieldDefinition),
+            "ARGUMENT_DEFINITION" => Ok(Self::ArgumentDefinition),
+            "INTERFACE" => Ok(Self::Interface),
+            "UNION" => Ok(Self::Union),
+            "ENUM" => Ok(Self::Enum),
+            "ENUM_VALUE" => Ok(Self::EnumValue),
+            "INPUT_OBJECT" => Ok(Self::InputObject),
+            "INPUT_FIELD_DEFINITION" => Ok(Self::InputFieldDefinition),
+            "DIRECTIVE_DEFINITION" => Ok(Self::DirectiveDefinition),
+            _ => Err(ParseDirectiveLocationKindError),
         }
     }
+}
 
+impl DirectiveLocationKind {
     /// Return the GraphQL specification name of this directive location.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -934,7 +975,7 @@ pub struct ObjectTypeExtension {
     /// Extended object type name.
     pub name: Name,
     /// Additional implemented interfaces.
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives added to the object type.
     pub directives: Vec<Directive>,
     /// Additional field definitions.
@@ -949,7 +990,7 @@ pub struct InterfaceTypeExtension {
     /// Extended interface name.
     pub name: Name,
     /// Additional implemented interfaces.
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives added to the interface.
     pub directives: Vec<Directive>,
     /// Additional field definitions.
@@ -1015,14 +1056,14 @@ pub enum SchemaCoordinate {
     /// `Name` (references a named type).
     Type {
         /// Type name.
-        name: Name,
+        type_name: Name,
         /// Source span.
         span: Span,
     },
     /// `Name.Name` (references a field, input field, or enum value on a type).
     Member {
         /// Type name.
-        name: Name,
+        type_name: Name,
         /// Member name.
         member_name: Name,
         /// Source span.
@@ -1031,9 +1072,9 @@ pub enum SchemaCoordinate {
     /// `Name.Name(Name:)` (references an argument on a field).
     Argument {
         /// Type name.
-        name: Name,
-        /// Field name.
-        field_name: Name,
+        type_name: Name,
+        /// Member (field) name.
+        member_name: Name,
         /// Argument name.
         argument_name: Name,
         /// Source span.
@@ -1042,14 +1083,14 @@ pub enum SchemaCoordinate {
     /// `@Name` (references a directive).
     Directive {
         /// Directive name (without `@`).
-        name: Name,
+        directive_name: Name,
         /// Source span.
         span: Span,
     },
     /// `@Name(Name:)` (references an argument on a directive).
     DirectiveArgument {
         /// Directive name (without `@`).
-        name: Name,
+        directive_name: Name,
         /// Argument name.
         argument_name: Name,
         /// Source span.
@@ -1080,8 +1121,8 @@ mod tests {
         let named = parse_type("String").unwrap();
         assert!(!named.is_non_null());
         assert!(!named.is_list());
-        assert_eq!(named.named_type().as_str(), "String");
-        assert_eq!(named.named_type().span, Span::new(0, 6));
+        assert_eq!(named.type_name().as_str(), "String");
+        assert_eq!(named.type_name().span, Span::new(0, 6));
         assert!(named.list_item().is_none());
         assert!(matches!(named.as_nullable(), NullableType::Named(n) if n.as_str() == "String"));
         assert_eq!(named.as_nullable().to_string(), "String");
@@ -1089,8 +1130,8 @@ mod tests {
         let nn_named = parse_type("String!").unwrap();
         assert!(nn_named.is_non_null());
         assert!(!nn_named.is_list());
-        assert_eq!(nn_named.named_type().as_str(), "String");
-        assert_eq!(nn_named.named_type().span, Span::new(0, 6));
+        assert_eq!(nn_named.type_name().as_str(), "String");
+        assert_eq!(nn_named.type_name().span, Span::new(0, 6));
         assert_eq!(nn_named.span(), Span::new(0, 7));
         assert!(nn_named.list_item().is_none());
         assert!(matches!(nn_named.as_nullable(), NullableType::Named(n) if n.as_str() == "String"));
@@ -1099,8 +1140,8 @@ mod tests {
         let list = parse_type("[Int!]").unwrap();
         assert!(!list.is_non_null());
         assert!(list.is_list());
-        assert_eq!(list.named_type().as_str(), "Int");
-        assert_eq!(list.named_type().span, Span::new(1, 4));
+        assert_eq!(list.type_name().as_str(), "Int");
+        assert_eq!(list.type_name().span, Span::new(1, 4));
         assert_eq!(list.list_item().unwrap().to_string(), "Int!");
         assert!(matches!(list.as_nullable(), NullableType::List(inner) if inner.is_non_null()));
         assert_eq!(list.as_nullable().to_string(), "[Int!]");
@@ -1108,8 +1149,8 @@ mod tests {
         let nn_list = parse_type("[Int]!").unwrap();
         assert!(nn_list.is_non_null());
         assert!(nn_list.is_list());
-        assert_eq!(nn_list.named_type().as_str(), "Int");
-        assert_eq!(nn_list.named_type().span, Span::new(1, 4));
+        assert_eq!(nn_list.type_name().as_str(), "Int");
+        assert_eq!(nn_list.type_name().span, Span::new(1, 4));
         assert_eq!(nn_list.span(), Span::new(0, 6));
         assert_eq!(nn_list.list_item().unwrap().to_string(), "Int");
         assert!(matches!(nn_list.as_nullable(), NullableType::List(inner) if !inner.is_non_null()));
@@ -1121,8 +1162,8 @@ mod tests {
         let nested = parse_type("[[T!]]!").unwrap();
         assert!(nested.is_non_null());
         assert!(nested.is_list());
-        assert_eq!(nested.named_type().as_str(), "T");
-        assert_eq!(nested.named_type().span, Span::new(2, 3));
+        assert_eq!(nested.type_name().as_str(), "T");
+        assert_eq!(nested.type_name().span, Span::new(2, 3));
         assert_eq!(nested.as_nullable().to_string(), "[[T!]]");
 
         let middle = nested.list_item().expect("outer list item");
@@ -1130,7 +1171,7 @@ mod tests {
         assert!(middle.is_list());
         assert_eq!(middle.to_string(), "[T!]");
         assert_eq!(middle.as_nullable().to_string(), "[T!]");
-        assert_eq!(middle.named_type().as_str(), "T");
+        assert_eq!(middle.type_name().as_str(), "T");
 
         let leaf = middle.list_item().expect("inner list item");
         assert!(leaf.is_non_null());
@@ -1138,7 +1179,7 @@ mod tests {
         assert!(leaf.list_item().is_none());
         assert_eq!(leaf.to_string(), "T!");
         assert_eq!(leaf.as_nullable().to_string(), "T");
-        assert_eq!(leaf.named_type().as_str(), "T");
+        assert_eq!(leaf.type_name().as_str(), "T");
     }
 
     #[test]

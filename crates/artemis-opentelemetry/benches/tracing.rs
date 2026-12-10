@@ -3,8 +3,8 @@
 //! Criterion latency benchmarks for `artemis-opentelemetry`.
 //!
 //! Compares an uninstrumented list query (100 items, 401 resolved fields)
-//! against `OpenTelemetryInstrumentation` with `FieldSpans::Disabled`
-//! (default), `FieldSpans::NonTrivial`, and `FieldSpans::All`, backed by a
+//! against `OpenTelemetryInstrumentation` with `FieldSpans::Off`
+//! (default), `FieldSpans::Resolvers`, and `FieldSpans::All`, backed by a
 //! no-op exporter SDK provider so exporter I/O is excluded.
 
 use std::hint::black_box;
@@ -53,13 +53,12 @@ fn bench_otel(c: &mut Criterion) {
     let provider = SdkTracerProvider::builder().build();
 
     let plain = build_server(None);
-    let disabled = build_server(Some(
-        OpenTelemetryInstrumentation::new(provider.tracer("bench"))
-            .field_spans(FieldSpans::Disabled),
+    let off = build_server(Some(
+        OpenTelemetryInstrumentation::new(provider.tracer("bench")).field_spans(FieldSpans::Off),
     ));
-    let non_trivial = build_server(Some(
+    let resolvers = build_server(Some(
         OpenTelemetryInstrumentation::new(provider.tracer("bench"))
-            .field_spans(FieldSpans::NonTrivial),
+            .field_spans(FieldSpans::Resolvers),
     ));
     let all_fields = build_server(Some(
         OpenTelemetryInstrumentation::new(provider.tracer("bench")).field_spans(FieldSpans::All),
@@ -69,11 +68,11 @@ fn bench_otel(c: &mut Criterion) {
     group.bench_function("uninstrumented", |b| {
         b.iter(|| rt.block_on(async { black_box(plain.execute(Request::new(QUERY)).await) }));
     });
-    group.bench_function("field_spans_disabled", |b| {
-        b.iter(|| rt.block_on(async { black_box(disabled.execute(Request::new(QUERY)).await) }));
+    group.bench_function("field_spans_off", |b| {
+        b.iter(|| rt.block_on(async { black_box(off.execute(Request::new(QUERY)).await) }));
     });
-    group.bench_function("field_spans_non_trivial", |b| {
-        b.iter(|| rt.block_on(async { black_box(non_trivial.execute(Request::new(QUERY)).await) }));
+    group.bench_function("field_spans_resolvers", |b| {
+        b.iter(|| rt.block_on(async { black_box(resolvers.execute(Request::new(QUERY)).await) }));
     });
     group.bench_function("field_spans_all", |b| {
         b.iter(|| rt.block_on(async { black_box(all_fields.execute(Request::new(QUERY)).await) }));

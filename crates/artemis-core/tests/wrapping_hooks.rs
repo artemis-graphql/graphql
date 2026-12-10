@@ -16,7 +16,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use artemis_core::{
-    BoxFuture, ExecuteContext, ExecuteControl, ExecutionInfo, ExecutionRequest, ExecutionResponse,
+    BoxFuture, ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionRequest, ExecutionResponse,
     FieldError, FieldInstrumentationContext, FieldWrapContext, FieldWrapper, GraphQLError,
     Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute, NextField,
     NextParse, NextSubscribe, NextValidate, OrderedMap, ParseContext, ParseResult, RequestAction,
@@ -56,7 +56,10 @@ fn simple_schema() -> Schema {
         )
         .incremental_delivery(true)
         .sync_resolver("Query", "hello", |ctx| {
-            let name = ctx.arg("name").and_then(Value::as_str).unwrap_or("world");
+            let name = ctx
+                .arg_value("name")
+                .and_then(Value::as_str)
+                .unwrap_or("world");
             Ok(Value::String(format!("Hello, {name}!")))
         })
         .sync_resolver("Query", "secret", |_| Ok(Value::from("top-secret")))
@@ -76,11 +79,11 @@ fn simple_schema() -> Schema {
             Ok(Value::from("async-hi"))
         })
         .sync_resolver("Mutation", "bump", |ctx| {
-            let n = ctx.arg("n").and_then(Value::as_i64).unwrap_or(0);
+            let n = ctx.arg_value("n").and_then(Value::as_i64).unwrap_or(0);
             Ok(Value::Int(n + 1))
         })
         .sync_subscription("Subscription", "ticks", |ctx| {
-            let count = ctx.arg("count").and_then(Value::as_i64).unwrap_or(2);
+            let count = ctx.arg_value("count").and_then(Value::as_i64).unwrap_or(2);
             Ok(subscription::event_stream(subscription::iter(
                 (1..=count).map(|n| Ok(Value::Int(n))),
             )))
@@ -189,9 +192,9 @@ async fn parse_and_validation_cache_skips_both_phases_on_hit_and_skips_invalid_d
 
     let make_req = |q: &str| {
         ExecutionRequest::new(q)
-            .with_instrumentation(cache.clone())
-            .with_instrumentation(inner_counter.clone())
-            .with_instrumentation(depth_limit.clone())
+            .instrumentation(cache.clone())
+            .instrumentation(inner_counter.clone())
+            .instrumentation(depth_limit.clone())
     };
 
     // 1. Valid query: miss -> parses, validates (including MaxDepth), caches.
@@ -244,8 +247,8 @@ async fn parse_only_cache_still_runs_validation_on_hit() {
 
     let make_req = || {
         ExecutionRequest::new("{ hello }")
-            .with_instrumentation(cache.clone())
-            .with_instrumentation(inner.clone())
+            .instrumentation(cache.clone())
+            .instrumentation(inner.clone())
     };
 
     let r1 = execute(&schema, make_req()).await;
@@ -393,9 +396,9 @@ async fn apq_lookup_registration_and_composition_with_document_cache() {
         &schema,
         ExecutionRequest::new("")
             .extension("persistedQuery", apq_extension(&hash))
-            .with_instrumentation(apq.clone())
-            .with_instrumentation(cache.clone())
-            .with_instrumentation(inner.clone()),
+            .instrumentation(apq.clone())
+            .instrumentation(cache.clone())
+            .instrumentation(inner.clone()),
     )
     .await;
     assert!(miss.data.is_none());
@@ -413,9 +416,9 @@ async fn apq_lookup_registration_and_composition_with_document_cache() {
         &schema,
         ExecutionRequest::new(query)
             .extension("persistedQuery", apq_extension(&hash))
-            .with_instrumentation(apq.clone())
-            .with_instrumentation(cache.clone())
-            .with_instrumentation(inner.clone()),
+            .instrumentation(apq.clone())
+            .instrumentation(cache.clone())
+            .instrumentation(inner.clone()),
     )
     .await;
     assert_eq!(reg.to_json_string(), r#"{"data":{"hello":"Hello, APQ!"}}"#);
@@ -427,9 +430,9 @@ async fn apq_lookup_registration_and_composition_with_document_cache() {
         &schema,
         ExecutionRequest::new("")
             .extension("persistedQuery", apq_extension(&hash))
-            .with_instrumentation(apq.clone())
-            .with_instrumentation(cache.clone())
-            .with_instrumentation(inner.clone()),
+            .instrumentation(apq.clone())
+            .instrumentation(cache.clone())
+            .instrumentation(inner.clone()),
     )
     .await;
     assert_eq!(hit.to_json_string(), r#"{"data":{"hello":"Hello, APQ!"}}"#);
@@ -462,8 +465,8 @@ async fn persisted_operations_allow_list_rejects_arbitrary_documents() {
     let refused = execute(
         &schema,
         ExecutionRequest::new("{ secret }")
-            .with_instrumentation(allow.clone())
-            .with_instrumentation(inner.clone()),
+            .instrumentation(allow.clone())
+            .instrumentation(inner.clone()),
     )
     .await;
     assert!(refused.data.is_none());
@@ -475,8 +478,8 @@ async fn persisted_operations_allow_list_rejects_arbitrary_documents() {
         &schema,
         ExecutionRequest::new("")
             .extension("persistedQuery", apq_extension(&allowed_hash))
-            .with_instrumentation(allow.clone())
-            .with_instrumentation(inner.clone()),
+            .instrumentation(allow.clone())
+            .instrumentation(inner.clone()),
     )
     .await;
     assert_eq!(ok.to_json_string(), r#"{"data":{"hello":"Hello, world!"}}"#);
@@ -644,10 +647,10 @@ async fn per_request_span_recorder_isolates_concurrent_requests_and_respects_hea
     let untraced = execute(
         &schema,
         ExecutionRequest::new("{ fast }")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: false,
             })
-            .with_instrumentation(tracer.clone()),
+            .instrumentation(tracer.clone()),
     )
     .await;
     assert!(untraced.extensions.get("ftv1").is_none());
@@ -656,20 +659,20 @@ async fn per_request_span_recorder_isolates_concurrent_requests_and_respects_hea
     let slow_fut = execute(
         &schema,
         ExecutionRequest::new("{ slow }")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(tracer.clone()),
+            .instrumentation(tracer.clone()),
     );
     let fast_fut = async {
         tokio::task::yield_now().await;
         let resp = execute(
             &schema,
             ExecutionRequest::new("{ fast }")
-                .with_data(TraceHeader {
+                .data(TraceHeader {
                     include_trace: true,
                 })
-                .with_instrumentation(tracer.clone()),
+                .instrumentation(tracer.clone()),
         )
         .await;
         gate.notify_one();
@@ -722,10 +725,10 @@ async fn per_request_span_recorder_isolates_concurrent_requests_and_respects_hea
     let err_resp = execute(
         &schema,
         ExecutionRequest::new("{ ???")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(tracer),
+            .instrumentation(tracer),
     )
     .await;
     assert!(err_resp.data.is_none());
@@ -748,7 +751,7 @@ impl Instrumentation for ShortCircuitExecute {
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
+    ) -> ExecuteAction<'a> {
         if ctx.info.operation_name == Some(self.intercept_op) {
             let mut resp = ExecutionResponse::new(
                 Some(Value::object([("hello", Value::from("short-circuited"))])),
@@ -756,9 +759,9 @@ impl Instrumentation for ShortCircuitExecute {
             );
             resp.extensions
                 .insert("cached".to_owned(), Value::Boolean(true));
-            return ExecuteControl::Respond(resp);
+            return ExecuteAction::Respond(resp);
         }
-        ExecuteControl::future(async move {
+        ExecuteAction::future(async move {
             let mut resp = next.run(ctx).await;
             resp.extensions
                 .insert("wrapped".to_owned(), Value::Boolean(true));
@@ -790,8 +793,8 @@ async fn execute_wrapper_can_short_circuit_and_transform_responses() {
         &schema,
         ExecutionRequest::new("query Cached { hello }")
             .operation_name("Cached")
-            .with_instrumentation(wrapper.clone())
-            .with_instrumentation(inner.clone()),
+            .instrumentation(wrapper.clone())
+            .instrumentation(inner.clone()),
     )
     .await;
     assert_eq!(
@@ -807,8 +810,8 @@ async fn execute_wrapper_can_short_circuit_and_transform_responses() {
         &schema,
         ExecutionRequest::new("query Live { hello }")
             .operation_name("Live")
-            .with_instrumentation(wrapper)
-            .with_instrumentation(inner.clone()),
+            .instrumentation(wrapper)
+            .instrumentation(inner.clone()),
     )
     .await;
     assert_eq!(
@@ -837,11 +840,11 @@ async fn execute_document_runs_request_validate_and_execute_hooks() {
         &doc,
         &ExecutionRequest::new("")
             .operation_name("Cached")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(tracer)
-            .with_instrumentation(wrapper),
+            .instrumentation(tracer)
+            .instrumentation(wrapper),
     )
     .await;
     assert_eq!(
@@ -934,7 +937,7 @@ async fn field_wrapper_intercepts_sync_async_default_and_introspection_fields() 
     let resp = execute(
         &schema,
         ExecutionRequest::new("{ __typename hello secret asyncGreeting items { label } }")
-            .with_instrumentation(Arc::new(FieldGuardAndTransform)),
+            .instrumentation(Arc::new(FieldGuardAndTransform)),
     )
     .await;
 
@@ -1087,16 +1090,16 @@ impl Instrumentation for RecordingExtension {
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
+    ) -> ExecuteAction<'a> {
         self.push("exec:wrap:before");
         if self.short_circuit_phase == Some("execute") {
             self.push("exec:short_circuit");
-            return ExecuteControl::Respond(ExecutionResponse::new(
+            return ExecuteAction::Respond(ExecutionResponse::new(
                 Some(Value::object([("a", Value::Int(99))])),
                 Vec::new(),
             ));
         }
-        ExecuteControl::future(async move {
+        ExecuteAction::future(async move {
             let resp = next.run(ctx).await;
             self.push("exec:wrap:after");
             resp
@@ -1154,8 +1157,8 @@ async fn multiple_extensions_compose_in_strict_onion_order() {
     let resp = execute(
         &schema,
         ExecutionRequest::new("{ a }")
-            .with_instrumentation(a)
-            .with_instrumentation(b),
+            .instrumentation(a)
+            .instrumentation(b),
     )
     .await;
     assert!(resp.is_ok());
@@ -1218,15 +1221,15 @@ async fn short_circuiting_middle_extension_skips_inner_and_closes_outer() {
     let resp = execute(
         &schema,
         ExecutionRequest::new("{ a }")
-            .with_instrumentation(Arc::new(RecordingExtension::new(
+            .instrumentation(Arc::new(RecordingExtension::new(
                 "A",
                 Arc::clone(&log),
                 false,
             )))
-            .with_instrumentation(Arc::new(
+            .instrumentation(Arc::new(
                 RecordingExtension::new("B", Arc::clone(&log), false).short_circuit("request"),
             ))
-            .with_instrumentation(Arc::new(RecordingExtension::new(
+            .instrumentation(Arc::new(RecordingExtension::new(
                 "C",
                 Arc::clone(&log),
                 false,
@@ -1249,15 +1252,15 @@ async fn short_circuiting_middle_extension_skips_inner_and_closes_outer() {
     let resp = execute(
         &schema,
         ExecutionRequest::new("{ a }")
-            .with_instrumentation(Arc::new(RecordingExtension::new(
+            .instrumentation(Arc::new(RecordingExtension::new(
                 "A",
                 Arc::clone(&log),
                 true,
             )))
-            .with_instrumentation(Arc::new(
+            .instrumentation(Arc::new(
                 RecordingExtension::new("B", Arc::clone(&log), true).short_circuit("field"),
             ))
-            .with_instrumentation(Arc::new(RecordingExtension::new(
+            .instrumentation(Arc::new(RecordingExtension::new(
                 "C",
                 Arc::clone(&log),
                 true,
@@ -1307,8 +1310,8 @@ async fn cancellation_closes_execute_and_request_hooks_in_inner_to_outer_order()
         execute(
             &schema,
             ExecutionRequest::new("{ slow }")
-                .with_instrumentation(a)
-                .with_instrumentation(b),
+                .instrumentation(a)
+                .instrumentation(b),
         ),
     )
     .await;
@@ -1351,8 +1354,8 @@ fn panic_in_on_request_start_cancels_already_started_outer_extensions() {
         rt.block_on(execute(
             &schema,
             ExecutionRequest::new("{ hello }")
-                .with_instrumentation(a)
-                .with_instrumentation(Arc::new(PanicsOnStart)),
+                .instrumentation(a)
+                .instrumentation(Arc::new(PanicsOnStart)),
         ))
     }));
     assert!(res.is_err());
@@ -1394,11 +1397,11 @@ impl Instrumentation for SubscribeInterceptor {
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
+    ) -> ExecuteAction<'a> {
         if !self.tag_events {
-            return ExecuteControl::Continue(ctx, next);
+            return ExecuteAction::Continue(ctx, next);
         }
-        ExecuteControl::future(async move {
+        ExecuteAction::future(async move {
             let mut resp = next.run(ctx).await;
             resp.extensions
                 .insert("eventWrapped".to_owned(), Value::Boolean(true));
@@ -1423,13 +1426,13 @@ async fn subscription_supports_apq_wrap_subscribe_per_event_hooks_and_lifecycle(
         &schema,
         ExecutionRequest::new("")
             .extension("persistedQuery", apq_extension(&sub_hash))
-            .with_instrumentation(Arc::new(RecordingExtension::new(
+            .instrumentation(Arc::new(RecordingExtension::new(
                 "A",
                 Arc::clone(&log),
                 false,
             )))
-            .with_instrumentation(allow.clone())
-            .with_instrumentation(Arc::new(SubscribeInterceptor {
+            .instrumentation(allow.clone())
+            .instrumentation(Arc::new(SubscribeInterceptor {
                 reject: true,
                 replace_with: None,
                 tag_events: false,
@@ -1449,13 +1452,13 @@ async fn subscription_supports_apq_wrap_subscribe_per_event_hooks_and_lifecycle(
         &schema,
         ExecutionRequest::new("")
             .extension("persistedQuery", apq_extension(&sub_hash))
-            .with_instrumentation(Arc::new(RecordingExtension::new(
+            .instrumentation(Arc::new(RecordingExtension::new(
                 "A",
                 Arc::clone(&log),
                 false,
             )))
-            .with_instrumentation(allow.clone())
-            .with_instrumentation(Arc::new(SubscribeInterceptor {
+            .instrumentation(allow.clone())
+            .instrumentation(Arc::new(SubscribeInterceptor {
                 reject: false,
                 replace_with: Some(vec![10, 20]),
                 tag_events: true,
@@ -1487,15 +1490,16 @@ async fn subscription_supports_apq_wrap_subscribe_per_event_hooks_and_lifecycle(
 
     // 3. Dropping an unpolled subscription stream runs `on_request_cancelled`.
     let log = Arc::new(Mutex::new(Vec::new()));
-    let stream =
-        subscribe(
-            &schema,
-            ExecutionRequest::new(sub_query).with_instrumentation(Arc::new(
-                RecordingExtension::new("A", Arc::clone(&log), false),
-            )),
-        )
-        .await
-        .expect("subscribed");
+    let stream = subscribe(
+        &schema,
+        ExecutionRequest::new(sub_query).instrumentation(Arc::new(RecordingExtension::new(
+            "A",
+            Arc::clone(&log),
+            false,
+        ))),
+    )
+    .await
+    .expect("subscribed");
     drop(stream);
     let events = log.lock().unwrap().clone();
     assert_eq!(events.iter().filter(|e| *e == "A:req:cancelled").count(), 1);
@@ -1537,7 +1541,7 @@ async fn subscription_drop_mid_event_cancels_execute_then_request() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut stream = subscribe(
         &schema,
-        ExecutionRequest::new("subscription { slow }").with_instrumentation(Arc::new(
+        ExecutionRequest::new("subscription { slow }").instrumentation(Arc::new(
             RecordingExtension::new("A", Arc::clone(&log), false),
         )),
     )
@@ -1569,12 +1573,12 @@ async fn incremental_delivery_runs_wrapping_hooks_per_unit_and_shares_request_st
     let mut stream = execute_incremental(
         &schema,
         ExecutionRequest::new(query)
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(tracer.clone())
-            .with_instrumentation(cache.clone())
-            .with_instrumentation(Arc::new(FieldGuardAndTransform)),
+            .instrumentation(tracer.clone())
+            .instrumentation(cache.clone())
+            .instrumentation(Arc::new(FieldGuardAndTransform)),
     )
     .await
     .expect("incremental stream");
@@ -1621,7 +1625,7 @@ async fn incremental_delivery_runs_wrapping_hooks_per_unit_and_shares_request_st
     // so a second request hits the cache and skips parse + validate!
     let mut stream2 = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(cache.clone()),
+        ExecutionRequest::new(query).instrumentation(cache.clone()),
     )
     .await
     .expect("second incremental stream");
@@ -1653,7 +1657,7 @@ async fn incremental_delivery_tracks_request_end_and_early_drop_cancellation() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let stream = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(Arc::new(RecordingExtension::new(
+        ExecutionRequest::new(query).instrumentation(Arc::new(RecordingExtension::new(
             "A",
             Arc::clone(&log),
             false,
@@ -1671,7 +1675,7 @@ async fn incremental_delivery_tracks_request_end_and_early_drop_cancellation() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut stream = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(Arc::new(RecordingExtension::new(
+        ExecutionRequest::new(query).instrumentation(Arc::new(RecordingExtension::new(
             "A",
             Arc::clone(&log),
             false,
@@ -1707,7 +1711,7 @@ async fn incremental_delivery_tracks_request_end_and_early_drop_cancellation() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut stream = execute_incremental(
         &schema,
-        ExecutionRequest::new(query).with_instrumentation(Arc::new(RecordingExtension::new(
+        ExecutionRequest::new(query).instrumentation(Arc::new(RecordingExtension::new(
             "A",
             Arc::clone(&log),
             false,
@@ -1736,10 +1740,10 @@ fn mutations_support_all_wrapping_hooks_and_resolver_panic_cancels_hooks() {
     let resp = rt.block_on(execute(
         &schema,
         ExecutionRequest::new("mutation { bump(n: 41) }")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(tracer),
+            .instrumentation(tracer),
     ));
     assert_eq!(resp.data, Some(Value::object([("bump", Value::Int(42))])));
     assert!(resp.extensions.get("ftv1").is_some());
@@ -1757,8 +1761,8 @@ fn mutations_support_all_wrapping_hooks_and_resolver_panic_cancels_hooks() {
         rt.block_on(execute(
             &panic_schema,
             ExecutionRequest::new("{ boom }")
-                .with_instrumentation(a)
-                .with_instrumentation(b),
+                .instrumentation(a)
+                .instrumentation(b),
         ))
     }));
     assert!(res.is_err());
@@ -1791,10 +1795,10 @@ async fn subscription_source_error_passes_error_response_to_on_request_end() {
     let mut stream = subscribe(
         &schema,
         ExecutionRequest::new("subscription { fail }")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(tracer),
+            .instrumentation(tracer),
     )
     .await
     .unwrap();
@@ -1869,7 +1873,7 @@ async fn request_action_skip_bypasses_all_subsequent_hooks_for_that_instrumentat
     let r = execute(
         &schema,
         ExecutionRequest::new("{ items { id label } }")
-            .with_shared_instrumentations(Arc::from([skipper.clone() as Arc<dyn Instrumentation>])),
+            .shared_instrumentations(Arc::from([skipper.clone() as Arc<dyn Instrumentation>])),
     )
     .await;
     assert!(r.is_ok());
@@ -1880,8 +1884,8 @@ async fn request_action_skip_bypasses_all_subsequent_hooks_for_that_instrumentat
     let r2 = execute(
         &schema,
         ExecutionRequest::new("{ hello }")
-            .with_instrumentation(skipper.clone())
-            .with_instrumentation(counter.clone()),
+            .instrumentation(skipper.clone())
+            .instrumentation(counter.clone()),
     )
     .await;
     assert!(r2.is_ok());
@@ -1893,10 +1897,10 @@ async fn request_action_skip_bypasses_all_subsequent_hooks_for_that_instrumentat
     let r3 = execute(
         &schema,
         ExecutionRequest::new("{ hello }")
-            .with_data(TraceHeader {
+            .data(TraceHeader {
                 include_trace: true,
             })
-            .with_instrumentation(skipper.clone()),
+            .instrumentation(skipper.clone()),
     )
     .await;
     assert!(r3.is_ok());
@@ -1954,7 +1958,7 @@ async fn field_wrapper_filter_skips_trivial_fields() {
     // `items` has a custom resolver; `Item.id` and `Item.label` use default lookup.
     let resp = execute(
         &schema,
-        ExecutionRequest::new("{ items { id label } }").with_instrumentation(wrapper.clone()),
+        ExecutionRequest::new("{ items { id label } }").instrumentation(wrapper.clone()),
     )
     .await;
     assert!(resp.is_ok());
@@ -1991,29 +1995,29 @@ async fn more_than_64_instrumentations_preserve_onion_order_and_states() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut req = ExecutionRequest::new("{ items { a b } }");
     // Slot 0: observer across all phases (no field wrapper)
-    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+    req = req.instrumentation(Arc::new(RecordingExtension::new(
         "S0",
         Arc::clone(&log),
         false,
     )));
     // Slots 1..63: 62 empty-phase no-ops
     for _ in 1..63 {
-        req = req.with_instrumentation(Arc::new(NoOpEmpty));
+        req = req.instrumentation(Arc::new(NoOpEmpty));
     }
     // Slot 63 (last bit of u64): observer
-    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+    req = req.instrumentation(Arc::new(RecordingExtension::new(
         "S63",
         Arc::clone(&log),
         false,
     )));
     // Slot 64 (overflows u64 mask): observer
-    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+    req = req.instrumentation(Arc::new(RecordingExtension::new(
         "S64",
         Arc::clone(&log),
         false,
     )));
     // Slot 65 (overflows u64 mask): field wrapper
-    req = req.with_instrumentation(Arc::new(RecordingExtension::new(
+    req = req.instrumentation(Arc::new(RecordingExtension::new(
         "S65",
         Arc::clone(&log),
         true,
@@ -2207,23 +2211,23 @@ async fn wrapped_fields_mixed_sync_async_concurrency_null_bubble_and_onion_order
     let resp = execute(
         &schema,
         ExecutionRequest::new("{ x }")
-            .with_instrumentation(Arc::new(FieldObserver {
+            .instrumentation(Arc::new(FieldObserver {
                 name: "A",
                 log: Arc::clone(&log),
             }))
-            .with_instrumentation(Arc::new(AsyncWrap {
+            .instrumentation(Arc::new(AsyncWrap {
                 name: "B",
                 log: Arc::clone(&log),
             }))
-            .with_instrumentation(Arc::new(FieldObserver {
+            .instrumentation(Arc::new(FieldObserver {
                 name: "C",
                 log: Arc::clone(&log),
             }))
-            .with_instrumentation(Arc::new(SyncWrap {
+            .instrumentation(Arc::new(SyncWrap {
                 name: "D",
                 log: Arc::clone(&log),
             }))
-            .with_instrumentation(Arc::new(FieldObserver {
+            .instrumentation(Arc::new(FieldObserver {
                 name: "E",
                 log: Arc::clone(&log),
             })),
@@ -2324,7 +2328,7 @@ async fn wrapped_fields_mixed_sync_async_concurrency_null_bubble_and_onion_order
                 "query($n: Int!) { pair { first second syncVal argField(n: $n) } bad { ok boom } }",
             )
             .variable("n", Value::Int(12))
-            .with_instrumentation(Arc::new(SyncWrap {
+            .instrumentation(Arc::new(SyncWrap {
                 name: "W",
                 log: Arc::clone(&log2),
             })),
@@ -2406,14 +2410,14 @@ async fn incremental_execute_only_and_field_only_phase_isolation() {
     let field_hook_ends = Arc::new(AtomicUsize::new(0));
 
     let req = ExecutionRequest::new("{ fast ... @defer { slow } }")
-        .with_instrumentation(Arc::new(CountPhase {
+        .instrumentation(Arc::new(CountPhase {
             phase: InstrumentationPhases::EXECUTE,
             exec_starts: Arc::clone(&exec_hook_starts),
             exec_ends: Arc::clone(&exec_hook_ends),
             field_starts: Arc::clone(&exec_hook_field_starts),
             field_ends: Arc::clone(&exec_hook_field_ends),
         }))
-        .with_instrumentation(Arc::new(CountPhase {
+        .instrumentation(Arc::new(CountPhase {
             phase: InstrumentationPhases::FIELD,
             exec_starts: Arc::clone(&field_hook_exec_starts),
             exec_ends: Arc::clone(&field_hook_exec_ends),

@@ -14,11 +14,15 @@
 #![allow(dead_code, unreachable_pub)]
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
-use artemis_core::{OrderedMap, Schema, SchemaBuilder, Value};
+use artemis_core::{Instrumentation, OrderedMap, Schema, SchemaBuilder, Value};
 
-use super::harness::{Case, Kind, Mode, Taken, UpperCoercer, compare, wire};
+use super::harness::{
+    Case, DynamicTypedObject, Kind, Mode, NoopFieldCallbacks, Taken, UpperCoercer, compare, wire,
+};
 
+#[derive(Clone)]
 pub struct Rng(u64);
 
 impl Rng {
@@ -127,7 +131,7 @@ impl GenSchema {
             .collect();
         #[allow(clippy::needless_range_loop)] // `i` names the type too.
         for i in 0..n {
-            let count = if i == 0 && rng.chance(25) {
+            let count = if rng.chance(25) {
                 13 + rng.below(4)
             } else {
                 2 + rng.below(7)
@@ -338,6 +342,7 @@ impl QueryGen<'_> {
 
     /// `prefix`: inside a type condition of an abstract selection, every
     /// field is aliased with its type's name so members never conflict.
+    #[allow(clippy::too_many_lines)]
     fn selection_in(
         &mut self,
         rng: &mut Rng,
@@ -346,16 +351,17 @@ impl QueryGen<'_> {
         prefix: Option<&str>,
     ) -> Vec<Sel> {
         let fields = &self.schema.objects[obj].fields;
-        let many = obj == 0 && fields.len() > 12 && rng.chance(40);
+        let many = fields.len() > 12 && rng.chance(40);
         let count = if many {
             12 + rng.below(5)
         } else {
             1 + rng.below(4)
         };
+        let leafy = depth > 0 && rng.chance(30);
         let mut out = Vec::new();
         for _ in 0..count {
             match rng.below(12) {
-                0 if depth < 4 => {
+                0 if !leafy && depth < 4 => {
                     let cond = match rng.below(3) {
                         0 => None,
                         _ => Some(self.schema.objects[obj].name.clone()),
@@ -364,7 +370,7 @@ impl QueryGen<'_> {
                     let sub = self.selection_in(rng, obj, depth + 1, prefix);
                     out.push(Sel::Inline { cond, dirs, sub });
                 }
-                1 if depth < 4 && prefix.is_none() => {
+                1 if !leafy && depth < 4 && prefix.is_none() => {
                     let on = self.schema.objects[obj].name.clone();
                     let existing: Vec<usize> = (0..self.frags.len())
                         .filter(|i| self.frags[*i].on == on)
@@ -385,14 +391,32 @@ impl QueryGen<'_> {
                     let dirs = self.defer(rng);
                     out.push(Sel::Spread { frag, dirs });
                 }
-                2 => out.push(Sel::Field {
+                2 if !leafy => out.push(Sel::Field {
                     alias: None,
                     name: "__typename".to_owned(),
                     dirs: String::new(),
                     sub: Vec::new(),
                 }),
                 _ => {
-                    let f = &fields[rng.below(fields.len())];
+                    let f = if leafy {
+                        let leaf_fields: Vec<&GenField> = fields
+                            .iter()
+                            .filter(|f| {
+                                f.kind == Kind::Plain
+                                    && !f.ty.composite()
+                                    && f.ty.list.is_none()
+                                    && !out.iter().any(
+                                        |s| matches!(s, Sel::Field { name, .. } if name == &f.name),
+                                    )
+                            })
+                            .collect();
+                        if leaf_fields.is_empty() {
+                            break;
+                        }
+                        leaf_fields[rng.below(leaf_fields.len())]
+                    } else {
+                        &fields[rng.below(fields.len())]
+                    };
                     let name = f.name.clone();
                     let ty = f.ty.clone();
                     let mut dirs = if ty.list.is_some() {
@@ -621,28 +645,55 @@ fn malformed(rng: &mut Rng) -> Value {
 
 struct DataGen<'s> {
     schema: &'s GenSchema,
+    typed: bool,
 }
 
 impl DataGen<'_> {
-    fn object(&self, rng: &mut Rng, i: usize, depth: usize, typename: bool) -> Value {
+    fn object(
+        &self,
+        rng: &mut Rng,
+        i: usize,
+        depth: usize,
+        typename: bool,
+        is_abstract: bool,
+    ) -> Value {
         let o = &self.schema.objects[i];
         let mut map = OrderedMap::new();
+        let mut bogus_typename = false;
         if typename {
             let name = if rng.chance(4) {
+                bogus_typename = true;
                 "Bogus".to_owned()
             } else {
                 o.name.clone()
             };
             map.insert("__typename".to_owned(), Value::from(name));
         }
+        let drop_pct = if rng.chance(20) { 15 } else { 3 };
         for f in &o.fields {
-            if rng.chance(3) {
+            if rng.chance(drop_pct) {
                 continue; // missing key
             }
             let v = self.field(rng, f, depth);
             map.insert(f.name.clone(), v);
         }
-        Value::Object(map)
+        if rng.chance(25) {
+            let extras = 1 + rng.below(3);
+            for e in 0..extras {
+                map.insert(format!("extra_{e}"), Value::Int(i64::try_from(e).unwrap()));
+            }
+        }
+        if self.typed && i > 0 && !bogus_typename && (!is_abstract || typename) {
+            let static_name = match o.name.as_str() {
+                "O1" => "O1",
+                "O2" => "O2",
+                "O3" => "O3",
+                _ => "O4",
+            };
+            Value::Typed(DynamicTypedObject::into_arc(static_name, map))
+        } else {
+            Value::Object(map)
+        }
     }
 
     fn field(&self, rng: &mut Rng, f: &GenField, depth: usize) -> Value {
@@ -733,7 +784,7 @@ impl DataGen<'_> {
                 }
                 {
                     let t = rng.chance(30);
-                    self.object(rng, i, depth + 1, t)
+                    self.object(rng, i, depth + 1, t, false)
                 }
             }
             Base::Node | Base::Union => {
@@ -743,7 +794,7 @@ impl DataGen<'_> {
                 }
                 let i = possible[rng.below(possible.len())];
                 let t = !rng.chance(5);
-                self.object(rng, i, depth + 1, t)
+                self.object(rng, i, depth + 1, t, true)
             }
         }
     }
@@ -776,6 +827,7 @@ pub struct RandomCase {
     schema: GenSchema,
     op: Op,
     root: Value,
+    typed_root: Value,
     vars: OrderedMap<String, Value>,
     stop: Option<usize>,
 }
@@ -792,7 +844,17 @@ fn random_case(seed: u64) -> RandomCase {
     let sel = qg.selection(&mut rng, 0, 0);
     let frags = std::mem::take(&mut qg.frags);
     let op = Op { sel, frags };
-    let root = DataGen { schema: &schema }.object(&mut rng, 0, 0, false);
+    let mut typed_rng = rng.clone();
+    let root = DataGen {
+        schema: &schema,
+        typed: false,
+    }
+    .object(&mut rng, 0, 0, false, false);
+    let typed_root = DataGen {
+        schema: &schema,
+        typed: true,
+    }
+    .object(&mut typed_rng, 0, 0, false, false);
     let mut vars = OrderedMap::new();
     vars.insert("yes".to_owned(), Value::Boolean(true));
     vars.insert("no".to_owned(), Value::Boolean(false));
@@ -805,6 +867,7 @@ fn random_case(seed: u64) -> RandomCase {
         schema,
         op,
         root,
+        typed_root,
         vars,
         stop,
     }
@@ -935,12 +998,12 @@ fn value_reductions(v: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     match v {
         Value::Object(map) => {
-            for (k, _) in map.iter() {
+            for (k, _) in map {
                 let mut m = map.clone();
                 m.shift_remove(k);
                 out.push(Value::Object(m));
             }
-            for (k, child) in map.iter() {
+            for (k, child) in map {
                 for r in value_reductions(child) {
                     let mut m = map.clone();
                     m.insert(k.clone(), r);
@@ -1082,4 +1145,230 @@ fn randomised_differential() {
         cases < 50 || eligible > cases / 4,
         "too few cases exercised a fast path"
     );
+}
+
+/// Compare an execution response's `data`, error set, and per-parent-object
+/// document error order (plus full error order when `has_async` is false).
+fn compare_exec_against_reference(
+    reference: &artemis_core::ExecutionResponse,
+    fast: &artemis_core::ExecutionResponse,
+    has_async: bool,
+) -> Option<String> {
+    let ref_data = reference
+        .data
+        .as_ref()
+        .map_or_else(|| "<none>".to_owned(), Value::to_json_string);
+    let fast_data = fast
+        .data
+        .as_ref()
+        .map_or_else(|| "<none>".to_owned(), Value::to_json_string);
+    if ref_data != fast_data {
+        return Some(format!(
+            "data differs:\n  ref:  {ref_data}\n  fast: {fast_data}"
+        ));
+    }
+    let fmt_err = |e: &artemis_core::GraphQLError| {
+        format!(
+            "{} @{:?} loc={:?} ext={:?}",
+            e.message, e.path, e.locations, e.extensions
+        )
+    };
+    let ref_errs: Vec<String> = reference.errors.iter().map(fmt_err).collect();
+    let fast_errs: Vec<String> = fast.errors.iter().map(fmt_err).collect();
+
+    if !has_async && ref_errs != fast_errs {
+        return Some(format!(
+            "sync error order differs:\n  ref:  {ref_errs:?}\n  fast: {fast_errs:?}"
+        ));
+    }
+
+    let mut ref_sorted = ref_errs.clone();
+    let mut fast_sorted = fast_errs.clone();
+    ref_sorted.sort();
+    fast_sorted.sort();
+    if ref_sorted != fast_sorted {
+        return Some(format!(
+            "error set differs:\n  ref:  {ref_sorted:?}\n  fast: {fast_sorted:?}"
+        ));
+    }
+
+    // Even with concurrent async list items, errors belonging to the same
+    // parent object (same path prefix) with no async interleaving must retain
+    // identical relative order when they are sibling fields at the same parent.
+    let mut ref_by_parent: OrderedMap<String, Vec<String>> = OrderedMap::new();
+    let mut fast_by_parent: OrderedMap<String, Vec<String>> = OrderedMap::new();
+    for (errs, map) in [
+        (&reference.errors, &mut ref_by_parent),
+        (&fast.errors, &mut fast_by_parent),
+    ] {
+        for e in errs {
+            let parent_key = if e.path.is_empty() {
+                String::new()
+            } else {
+                format!("{:?}", &e.path[..e.path.len() - 1])
+            };
+            let entry = if let Some(v) = map.get_mut(&parent_key) {
+                v
+            } else {
+                map.insert(parent_key.clone(), Vec::new());
+                map.get_mut(&parent_key).unwrap()
+            };
+            entry.push(fmt_err(e));
+        }
+    }
+    for (parent, ref_seq) in &ref_by_parent {
+        if let Some(fast_seq) = fast_by_parent.get(parent)
+            && ref_seq != fast_seq
+        {
+            return Some(format!(
+                "per-object error order differs at parent {parent}:\n  ref:  {ref_seq:?}\n  fast: {fast_seq:?}"
+            ));
+        }
+    }
+    None
+}
+
+/// Differential test across all object representations and the general
+/// reference path:
+/// - mode 0 (reference): JSON-decoded `Linear` root with field-callback
+///   instrumentation (`execute` general path) and `force_general = true`
+///   (`execute_incremental` general path)
+/// - mode 1: `Linear` root, uninstrumented fast paths
+/// - mode 2: shared `Value::object` (`SharedSlice` / `Hashed`) root, resolvers clone from root
+/// - mode 3: shared `Value::object` root, resolvers rebuild fresh unique `Value::object`s
+/// - mode 4: `Linear` root, resolvers rebuild fresh unique `Value::object`s
+/// - mode 5: `Value::Typed` nested parents, uninstrumented fast paths
+/// - mode 6 (typed reference): `Value::Typed` nested parents with field-callback
+///   instrumentation and `force_general = true`
+///
+/// Asserts:
+/// 1. All uninstrumented shapes (modes 1..=5) produce identical `execute` and
+///    incremental outputs, including exact error order.
+/// 2. Reference modes 0 and 6 produce identical `execute` and incremental outputs.
+/// 3. Uninstrumented fast paths (mode 1) match the general reference (mode 0)
+///    on `data`, error sets, per-parent-object document error order, and full
+///    error order on all synchronous cases.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn object_shape_differential() {
+    let seed = env_u64("ARTEMIS_SHAPE_DIFF_SEED").unwrap_or(0xABCD_0000);
+    let cases = env_u64("ARTEMIS_SHAPE_DIFF_CASES").unwrap_or(200);
+    let mut mismatches = 0u64;
+    for i in 0..cases {
+        let case_seed = seed.wrapping_add(i);
+        let case = random_case(case_seed);
+        let has_async = case.schema.objects.iter().any(|o| {
+            o.fields
+                .iter()
+                .any(|f| matches!(f.kind, Kind::Async | Kind::AsyncList))
+        });
+        let schema = case.schema.build();
+        let mut ref_exec: Option<artemis_core::ExecutionResponse> = None;
+        let mut ref_rendered: Option<String> = None;
+        let mut fast_rendered: Option<String> = None;
+        for mode in 0u8..=6 {
+            let (root, reshape_outputs, with_callbacks, force_general_incr) = match mode {
+                0 => (case.root.clone(), false, true, true),
+                1 => (case.root.clone(), false, false, false),
+                2 => (super::harness::reshape(&case.root), false, false, false),
+                3 => (super::harness::reshape(&case.root), true, false, false),
+                4 => (case.root.clone(), true, false, false),
+                5 => (case.typed_root.clone(), false, false, false),
+                _ => (case.typed_root.clone(), false, true, true),
+            };
+            let c = case.case(&case.op, &root);
+            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = String::new();
+                let world = super::harness::World::with_reshape(reshape_outputs);
+                world.release_all();
+                let mut req = c.request(&world);
+                if with_callbacks {
+                    req = req
+                        .instrumentation(Arc::new(NoopFieldCallbacks) as Arc<dyn Instrumentation>);
+                }
+                let resp = super::harness::block_on(artemis_core::execute(&schema, req), &world);
+                let _ = writeln!(out, "EXEC {}", super::harness::render(&resp));
+                for m in [Mode::Eager, Mode::Lazy] {
+                    let (trace, _) = super::harness::run_shaped(
+                        &schema,
+                        &c,
+                        force_general_incr,
+                        m,
+                        None,
+                        reshape_outputs,
+                    );
+                    let _ = writeln!(out, "INCR {m:?} {:?} calls={}", trace.payloads, trace.calls);
+                }
+                (resp, out)
+            }));
+            let (resp, out) = match run_result {
+                Ok(pair) => pair,
+                Err(p) => {
+                    mismatches += 1;
+                    if mismatches <= 5 {
+                        let msg = p
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                            .unwrap_or_default();
+                        eprintln!(
+                            "SHAPE PANIC seed {case_seed:#x} mode {mode}: {msg}\nquery: {}",
+                            c.query
+                        );
+                    }
+                    continue;
+                }
+            };
+            match mode {
+                0 => {
+                    ref_exec = Some(resp);
+                    ref_rendered = Some(out);
+                }
+                6 => {
+                    if ref_rendered.as_ref() != Some(&out) {
+                        mismatches += 1;
+                        if mismatches <= 5 {
+                            eprintln!(
+                                "TYPED REF MISMATCH seed {case_seed:#x}\nquery: {}\n--- ref0:\n{}\n--- ref6:\n{out}",
+                                c.query,
+                                ref_rendered.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+                1 => {
+                    if let Some(ref_r) = &ref_exec
+                        && let Some(diff) = compare_exec_against_reference(ref_r, &resp, has_async)
+                    {
+                        mismatches += 1;
+                        if mismatches <= 5 {
+                            eprintln!(
+                                "REF-VS-FAST MISMATCH seed {case_seed:#x}\nSDL:\n{}\nquery: {}\nroot: {}\n{diff}",
+                                case.schema.sdl(),
+                                c.query,
+                                case.root.to_json_string()
+                            );
+                        }
+                    }
+                    fast_rendered = Some(out);
+                }
+                _ => {
+                    if fast_rendered.as_ref() != Some(&out) {
+                        mismatches += 1;
+                        if mismatches <= 5 {
+                            eprintln!(
+                                "SHAPE MISMATCH seed {case_seed:#x} mode {mode}\nSDL:\n{}\nquery: {}\nvars: {:?}\nroot: {}\n--- mode1:\n{}\n--- mode{mode}:\n{out}",
+                                case.schema.sdl(),
+                                c.query,
+                                c.variables,
+                                case.root.to_json_string(),
+                                fast_rendered.as_deref().unwrap_or("")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "{mismatches} object-shape mismatches");
 }

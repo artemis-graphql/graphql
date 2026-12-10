@@ -1,6 +1,7 @@
 //! Runtime GraphQL value representation and JSON serialization helpers (decoding lives in [`crate::json`]).
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::fmt;
 use std::sync::Arc;
 
@@ -162,7 +163,13 @@ impl Value {
 
     /// Construct a [`Value::Object`] from an iterator of `(key, value)` pairs.
     pub fn object<K: Into<String>>(iter: impl IntoIterator<Item = (K, Self)>) -> Self {
-        Self::Object(iter.into_iter().map(|(k, v)| (k.into(), v)).collect())
+        let iter = iter.into_iter();
+        let (lower, upper) = iter.size_hint();
+        if upper == Some(lower) && lower > 0 && lower <= crate::map::INDEX_THRESHOLD {
+            let data: Arc<[(String, Self)]> = iter.map(|(k, v)| (k.into(), v)).collect();
+            return Self::Object(OrderedMap::from_shared_entries_dedup(data));
+        }
+        Self::Object(iter.map(|(k, v)| (k.into(), v)).collect())
     }
 
     /// Construct a [`Value::Object`] from an array of `(key, value)` pairs
@@ -190,6 +197,26 @@ impl Value {
     }
 
     fn object_unique_slice(pairs: &mut [(&str, Self)]) -> Self {
+        if pairs.is_empty() {
+            return Self::Object(OrderedMap::new());
+        }
+        if pairs.len() <= crate::map::INDEX_THRESHOLD {
+            #[cfg(debug_assertions)]
+            for i in 1..pairs.len() {
+                for j in 0..i {
+                    debug_assert_ne!(
+                        pairs[i].0, pairs[j].0,
+                        "duplicate key {:?} passed to Value::object_unique",
+                        pairs[i].0
+                    );
+                }
+            }
+            let data: Arc<[(String, Self)]> = pairs
+                .iter_mut()
+                .map(|(key, value)| ((*key).to_owned(), std::mem::replace(value, Self::Null)))
+                .collect();
+            return Self::Object(OrderedMap::from_shared_unique(data));
+        }
         let mut entries = Vec::with_capacity(pairs.len());
         for (key, value) in pairs.iter_mut() {
             debug_assert!(
@@ -305,9 +332,9 @@ impl Value {
     /// Read a visible object field by name from either [`Value::Object`] or
     /// [`Value::Typed`].
     #[inline]
-    pub fn get_field(&self, name: &str) -> Option<ObjectField<'_>> {
+    pub fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match self {
-            Self::Object(map) => map.get(name).map(ObjectField::Value),
+            Self::Object(map) => map.get_str(name).map(ObjectField::Value),
             Self::Typed(obj) => obj.field(name),
             _ => None,
         }
@@ -383,18 +410,16 @@ impl Value {
                 }
             }
             Self::Object(map) => {
-                let entries = map.as_slice();
-                let mut total = 2 + entries.len().saturating_sub(1);
-                for (k, v) in entries {
+                let mut total = 2 + map.len().saturating_sub(1);
+                for (k, v) in map {
                     total += k.len() + 3 + v.estimate_json_size();
                 }
                 total
             }
             Self::Typed(obj) => {
                 let map = obj.to_value_object();
-                let entries = map.as_slice();
-                let mut total = 2 + entries.len().saturating_sub(1);
-                for (k, v) in entries {
+                let mut total = 2 + map.len().saturating_sub(1);
+                for (k, v) in &map {
                     total += k.len() + 3 + v.estimate_json_size();
                 }
                 total
@@ -404,9 +429,7 @@ impl Value {
 
     /// Append this value as compact JSON into `out`.
     pub fn write_json(&self, out: &mut String) {
-        let mut sink = JsonSink::new(out);
-        sink.write_value(self);
-        sink.finish();
+        with_json_sink(out, |sink| sink.write_value(self));
     }
 
     /// Emit this value as compact UTF-8 JSON chunks passed to `write`, for
@@ -422,9 +445,7 @@ impl Value {
     /// assert_eq!(bytes, br#"{"a":1,"b":"hi\n"}"#);
     /// ```
     pub fn write_json_bytes(&self, write: impl FnMut(&[u8])) {
-        let mut sink = JsonSink::new(FnOut(write));
-        sink.write_value(self);
-        sink.finish();
+        with_json_sink(FnOut(write), |sink| sink.write_value(self));
     }
 }
 
@@ -514,9 +535,9 @@ const JSON_ESCAPE: [u8; 256] = {
 
 const JSON_STAGE_CAP: usize = 2048;
 
-/// Check whether an 8-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
+/// Bitmask of lanes in an 8-byte native-endian word containing any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
 #[inline]
-const fn chunk_needs_json_escape(w: u64) -> bool {
+const fn chunk_escape_mask(w: u64) -> u64 {
     const LO: u64 = 0x0101_0101_0101_0101;
     const HI: u64 = 0x8080_8080_8080_8080;
     let has_ctrl = w.wrapping_sub(LO * 0x20) & !w & HI;
@@ -524,12 +545,18 @@ const fn chunk_needs_json_escape(w: u64) -> bool {
     let has_quote = q.wrapping_sub(LO) & !q & HI;
     let bs = w ^ (LO * (b'\\' as u64));
     let has_bs = bs.wrapping_sub(LO) & !bs & HI;
-    (has_ctrl | has_quote | has_bs) != 0
+    has_ctrl | has_quote | has_bs
 }
 
-/// Check whether a 4-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
+/// Check whether an 8-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
 #[inline]
-const fn chunk4_needs_json_escape(w: u32) -> bool {
+const fn chunk_needs_json_escape(w: u64) -> bool {
+    chunk_escape_mask(w) != 0
+}
+
+/// Bitmask of lanes in a 4-byte native-endian word containing any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
+#[inline]
+const fn chunk4_escape_mask(w: u32) -> u32 {
     const LO: u32 = 0x0101_0101;
     const HI: u32 = 0x8080_8080;
     let has_ctrl = w.wrapping_sub(LO * 0x20) & !w & HI;
@@ -537,7 +564,13 @@ const fn chunk4_needs_json_escape(w: u32) -> bool {
     let has_quote = q.wrapping_sub(LO) & !q & HI;
     let bs = w ^ (LO * (b'\\' as u32));
     let has_bs = bs.wrapping_sub(LO) & !bs & HI;
-    (has_ctrl | has_quote | has_bs) != 0
+    has_ctrl | has_quote | has_bs
+}
+
+/// Check whether a 4-byte native-endian word contains any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
+#[inline]
+const fn chunk4_needs_json_escape(w: u32) -> bool {
+    chunk4_escape_mask(w) != 0
 }
 
 /// Fast SWAR + branchless scan checking whether `bytes` contains any byte that
@@ -619,32 +652,112 @@ fn bytes_need_json_escape_long(bytes: &[u8]) -> bool {
     false
 }
 
-/// Inline copy avoiding libc `memcpy` PLT calls for short keys and strings
-/// (`<= 16` bytes) via overlapping fixed-width copies.
+/// Single-pass SWAR check + copy for `bytes` into `dst` (which must have the
+/// exact same length). Returns `true` if `bytes` needed no JSON escaping and
+/// was copied into `dst`; returns `false` if any byte requires escaping.
+///
+/// For short strings (`<= 16` bytes — nearly all GraphQL keys, IDs, enums, and
+/// short strings), loads each 4- or 8-byte word once for both the escape check
+/// and the copy, avoiding duplicate loads, duplicate length branches, and libc
+/// `memcpy` calls.
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn copy_bytes_fast(dst: &mut [u8], src: &[u8]) {
-    let len = src.len();
+fn try_copy_unescaped(dst: &mut [u8], bytes: &[u8]) -> bool {
+    let len = bytes.len();
     debug_assert_eq!(dst.len(), len);
     if len <= 16 {
-        if len >= 8 {
-            let s = len - 8;
-            dst[..8].copy_from_slice(&src[..8]);
-            dst[s..len].copy_from_slice(&src[s..len]);
-        } else if len >= 4 {
-            let s = len - 4;
-            dst[..4].copy_from_slice(&src[..4]);
-            dst[s..len].copy_from_slice(&src[s..len]);
-        } else if len >= 2 {
-            dst[0] = src[0];
-            dst[1] = src[1];
-            dst[len - 1] = src[len - 1];
-        } else if len == 1 {
-            dst[0] = src[0];
+        if let (Some(&b0), Some(&b1)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+            if (chunk_escape_mask(u64::from_ne_bytes(b0))
+                | chunk_escape_mask(u64::from_ne_bytes(b1)))
+                != 0
+            {
+                return false;
+            }
+            if let Some(d0) = dst.first_chunk_mut::<8>() {
+                *d0 = b0;
+            }
+            if let Some(d1) = dst.last_chunk_mut::<8>() {
+                *d1 = b1;
+            }
+            return true;
         }
-        return;
+        if let (Some(&b0), Some(&b1)) = (bytes.first_chunk::<4>(), bytes.last_chunk::<4>()) {
+            if (chunk4_escape_mask(u32::from_ne_bytes(b0))
+                | chunk4_escape_mask(u32::from_ne_bytes(b1)))
+                != 0
+            {
+                return false;
+            }
+            if let Some(d0) = dst.first_chunk_mut::<4>() {
+                *d0 = b0;
+            }
+            if let Some(d1) = dst.last_chunk_mut::<4>() {
+                *d1 = b1;
+            }
+            return true;
+        }
+        if len == 0 {
+            return true;
+        }
+        let b0 = bytes[0];
+        let bm = bytes[len >> 1];
+        let bl = bytes[len - 1];
+        if (JSON_ESCAPE[usize::from(b0)]
+            | JSON_ESCAPE[usize::from(bm)]
+            | JSON_ESCAPE[usize::from(bl)])
+            != 0
+        {
+            return false;
+        }
+        dst[0] = b0;
+        dst[len >> 1] = bm;
+        dst[len - 1] = bl;
+        return true;
     }
-    dst.copy_from_slice(src);
+    if bytes_need_json_escape_long(bytes) {
+        return false;
+    }
+    dst.copy_from_slice(bytes);
+    true
+}
+
+thread_local! {
+    /// Reusable per-thread 2 KiB staging buffer for [`JsonSink`], avoiding a
+    /// 2 KiB stack `memset` on every response or value serialization.
+    static JSON_STAGE: RefCell<[u8; JSON_STAGE_CAP]> = const { RefCell::new([0u8; JSON_STAGE_CAP]) };
+}
+
+/// Run `f` with a [`JsonSink`] backed by the current thread's reusable 2 KiB
+/// staging buffer (falling back to a stack buffer on re-entrant calls),
+/// flushing before returning.
+#[inline]
+pub(crate) fn with_json_sink<O: JsonOut>(out: O, f: impl FnOnce(&mut JsonSink<'_, O>)) {
+    JSON_STAGE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let mut sink = JsonSink {
+                out,
+                stage: &mut guard,
+                pos: 0,
+            };
+            f(&mut sink);
+            sink.finish();
+        } else {
+            with_json_sink_reentrant(out, f);
+        }
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn with_json_sink_reentrant<O: JsonOut>(out: O, f: impl FnOnce(&mut JsonSink<'_, O>)) {
+    let mut stage = [0u8; JSON_STAGE_CAP];
+    let mut sink = JsonSink {
+        out,
+        stage: &mut stage,
+        pos: 0,
+    };
+    f(&mut sink);
+    sink.finish();
 }
 
 /// Output target for [`JsonSink`]: either `&mut String` or a chunked UTF-8 byte
@@ -692,24 +805,15 @@ impl<F: FnMut(&[u8])> JsonOut for FnOut<F> {
     }
 }
 
-/// Safe stack-buffered JSON writer flushing 2 KiB valid-UTF-8 chunks into an
+/// Safe buffered JSON writer flushing 2 KiB valid-UTF-8 chunks into an
 /// output target, eliminating per-byte capacity checks and `memmove` calls.
-pub(crate) struct JsonSink<O> {
+pub(crate) struct JsonSink<'s, O> {
     out: O,
-    stage: [u8; JSON_STAGE_CAP],
+    stage: &'s mut [u8; JSON_STAGE_CAP],
     pos: usize,
 }
 
-impl<O: JsonOut> JsonSink<O> {
-    #[inline]
-    pub(crate) fn new(out: O) -> Self {
-        Self {
-            out,
-            stage: [0u8; JSON_STAGE_CAP],
-            pos: 0,
-        }
-    }
-
+impl<O: JsonOut> JsonSink<'_, O> {
     #[cold]
     #[inline(never)]
     fn flush(&mut self) {
@@ -720,7 +824,7 @@ impl<O: JsonOut> JsonSink<O> {
     }
 
     #[inline]
-    pub(crate) fn finish(mut self) {
+    pub(crate) fn finish(&mut self) {
         if self.pos > 0 {
             self.out.write_stage(&self.stage[..self.pos]);
             self.pos = 0;
@@ -761,16 +865,16 @@ impl<O: JsonOut> JsonSink<O> {
         }
     }
 
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub(crate) fn write_json_string(&mut self, s: &str) {
         let bytes = s.as_bytes();
         let len = bytes.len();
         let total = len + 2;
         if self.pos + total <= JSON_STAGE_CAP {
-            if !bytes_need_json_escape(bytes) {
-                let dst = &mut self.stage[self.pos..self.pos + total];
+            let dst = &mut self.stage[self.pos..self.pos + total];
+            if try_copy_unescaped(&mut dst[1..=len], bytes) {
                 dst[0] = b'"';
-                copy_bytes_fast(&mut dst[1..=len], bytes);
                 dst[1 + len] = b'"';
                 self.pos += total;
                 return;
@@ -799,10 +903,9 @@ impl<O: JsonOut> JsonSink<O> {
         let len = bytes.len();
         let total = len + 3;
         if self.pos + total <= JSON_STAGE_CAP {
-            if !bytes_need_json_escape(bytes) {
-                let dst = &mut self.stage[self.pos..self.pos + total];
+            let dst = &mut self.stage[self.pos..self.pos + total];
+            if try_copy_unescaped(&mut dst[1..=len], bytes) {
                 dst[0] = b'"';
-                copy_bytes_fast(&mut dst[1..=len], bytes);
                 dst[1 + len] = b'"';
                 dst[2 + len] = b':';
                 self.pos += total;
@@ -817,17 +920,17 @@ impl<O: JsonOut> JsonSink<O> {
 
     /// Write `,"key":` in a single capacity check and slice write for subsequent
     /// object fields.
-    #[inline]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn write_json_comma_key_colon(&mut self, key: &str) {
         let bytes = key.as_bytes();
         let len = bytes.len();
         let total = len + 4;
         if self.pos + total <= JSON_STAGE_CAP {
-            if !bytes_need_json_escape(bytes) {
-                let dst = &mut self.stage[self.pos..self.pos + total];
+            let dst = &mut self.stage[self.pos..self.pos + total];
+            if try_copy_unescaped(&mut dst[2..2 + len], bytes) {
                 dst[0] = b',';
                 dst[1] = b'"';
-                copy_bytes_fast(&mut dst[2..2 + len], bytes);
                 dst[2 + len] = b'"';
                 dst[3 + len] = b':';
                 self.pos += total;
@@ -1092,6 +1195,52 @@ impl<O: JsonOut> JsonSink<O> {
         }
     }
 
+    /// Write a field value inside an object, handling scalar leaves inline to
+    /// avoid a recursive `write_value` call for every leaf field.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn write_field_value(&mut self, value: &Value) {
+        match value {
+            Value::String(s) | Value::Enum(s) => self.write_json_string(s),
+            Value::Int(i) => self.write_i64(*i),
+            Value::Float(f) => self.write_f64(*f),
+            Value::Boolean(true) => self.push_str("true"),
+            Value::Boolean(false) => self.push_str("false"),
+            Value::Null => self.push_str("null"),
+            _ => self.write_value(value),
+        }
+    }
+
+    #[inline]
+    fn write_object_map(&mut self, map: &OrderedMap<String, Value>) {
+        self.push_ascii(b'{');
+        match map.entries_view() {
+            crate::map::MapEntriesView::Slice(slice) => {
+                if let Some(((k0, v0), rest)) = slice.split_first() {
+                    self.write_json_key_colon(k0);
+                    self.write_field_value(v0);
+                    for (k, v) in rest {
+                        self.write_json_comma_key_colon(k);
+                        self.write_field_value(v);
+                    }
+                }
+            }
+            crate::map::MapEntriesView::Projected { data, indices } => {
+                if let Some((&i0, rest)) = indices.split_first() {
+                    let (k0, v0) = &data[usize::from(i0)];
+                    self.write_json_key_colon(k0);
+                    self.write_field_value(v0);
+                    for &idx in rest {
+                        let (k, v) = &data[usize::from(idx)];
+                        self.write_json_comma_key_colon(k);
+                        self.write_field_value(v);
+                    }
+                }
+            }
+        }
+        self.push_ascii(b'}');
+    }
+
     pub(crate) fn write_value(&mut self, value: &Value) {
         match value {
             Value::Null => self.push_str("null"),
@@ -1106,36 +1255,18 @@ impl<O: JsonOut> JsonSink<O> {
                     if i > 0 {
                         self.push_ascii(b',');
                     }
-                    self.write_value(item);
+                    if let Value::Object(map) = item {
+                        self.write_object_map(map);
+                    } else {
+                        self.write_field_value(item);
+                    }
                 }
                 self.push_ascii(b']');
             }
-            Value::Object(map) => {
-                self.push_ascii(b'{');
-                let slice = map.as_slice();
-                if let Some(((k0, v0), rest)) = slice.split_first() {
-                    self.write_json_key_colon(k0);
-                    self.write_value(v0);
-                    for (k, v) in rest {
-                        self.write_json_comma_key_colon(k);
-                        self.write_value(v);
-                    }
-                }
-                self.push_ascii(b'}');
-            }
+            Value::Object(map) => self.write_object_map(map),
             Value::Typed(obj) => {
                 let map = obj.to_value_object();
-                self.push_ascii(b'{');
-                let slice = map.as_slice();
-                if let Some(((k0, v0), rest)) = slice.split_first() {
-                    self.write_json_key_colon(k0);
-                    self.write_value(v0);
-                    for (k, v) in rest {
-                        self.write_json_comma_key_colon(k);
-                        self.write_value(v);
-                    }
-                }
-                self.push_ascii(b'}');
+                self.write_object_map(&map);
             }
         }
     }
@@ -1144,14 +1275,12 @@ impl<O: JsonOut> JsonSink<O> {
 /// Write a JSON-escaped quoted string into `out`.
 #[inline]
 pub(crate) fn write_json_string(s: &str, out: &mut String) {
-    let mut sink = JsonSink::new(out);
-    sink.write_json_string(s);
-    sink.finish();
+    with_json_sink(out, |sink| sink.write_json_string(s));
 }
 
 /// Format a runtime [`Value`] as a GraphQL literal string (used for introspection
 /// `defaultValue` and diagnostic messages).
-pub fn print_const_value(value: &Value) -> String {
+pub(crate) fn print_const_value(value: &Value) -> String {
     let mut out = String::new();
     write_const_value(value, &mut out);
     out
@@ -1376,5 +1505,183 @@ mod tests {
         assert_eq!(Value::Float(f64::NAN).to_json_string(), "null");
         assert_eq!(Value::Float(f64::INFINITY).to_json_string(), "null");
         assert_eq!(Value::Float(f64::NEG_INFINITY).to_json_string(), "null");
+    }
+
+    #[test]
+    fn json_encode_covers_ascii_escape_positions_and_stage_boundaries() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: usize) -> usize {
+                usize::try_from(self.next() % (n as u64)).unwrap()
+            }
+        }
+
+        fn rand_string(rng: &mut Rng, len: usize) -> String {
+            let mut s = String::new();
+            while s.len() < len {
+                let c = match rng.below(12) {
+                    0 => char::from(u8::try_from(rng.below(0x20)).unwrap()),
+                    1 => '"',
+                    2 => '\\',
+                    3 => '\u{7f}',
+                    4 => 'é',
+                    5 => '€',
+                    6 => '😀',
+                    7 => '/',
+                    8 => '\u{2028}',
+                    _ => char::from(b' ' + u8::try_from(rng.below(95)).unwrap()),
+                };
+                if s.len() + c.len_utf8() <= len {
+                    s.push(c);
+                } else {
+                    s.push('a');
+                }
+            }
+            s
+        }
+
+        // Every ASCII byte 0..0x80 at every position in strings of length 1..=20
+        // (exercises SWAR 8-byte fast path, tail bytes, and every escape branch).
+        for len in 1..=20usize {
+            for pos in 0..len {
+                for b in 0u8..0x80 {
+                    let mut bytes = vec![b'x'; len];
+                    bytes[pos] = b;
+                    let s = String::from_utf8(bytes).unwrap();
+                    let v = Value::String(s.clone());
+                    let encoded = v.to_json_string();
+                    assert_eq!(
+                        Value::from_json(&encoded).unwrap(),
+                        v,
+                        "len={len} pos={pos} b={b}"
+                    );
+
+                    let o = Value::object([
+                        (s.clone(), Value::Int(1)),
+                        (format!("{s}2"), Value::from(s.clone())),
+                    ]);
+                    let encoded_obj = o.to_json_string();
+                    assert_eq!(Value::from_json(&encoded_obj).unwrap(), o);
+                }
+            }
+        }
+
+        // Random strings straddling the 2 KiB thread-local staging buffer boundary.
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        for round in 0..1_000 {
+            let len = if round % 50 == 0 {
+                1500 + rng.below(3000)
+            } else {
+                rng.below(71)
+            };
+            let s = rand_string(&mut rng, len);
+            let pad = "p".repeat(JSON_STAGE_CAP.saturating_sub(rng.below(80) + len / 2) % 2100);
+            let v = Value::List(vec![
+                Value::from(pad),
+                Value::from(s.clone()),
+                Value::object([(s.clone(), Value::from(s))]),
+            ]);
+            let mut bytes = Vec::new();
+            v.write_json_bytes(|c| {
+                assert!(std::str::from_utf8(c).is_ok(), "chunk is not valid UTF-8");
+                bytes.extend_from_slice(c);
+            });
+            let encoded = v.to_json_string();
+            assert_eq!(encoded.as_bytes(), bytes.as_slice());
+            assert_eq!(Value::from_json(&encoded).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn json_encode_handles_reentrancy_panic_drop_and_threads() {
+        struct OnDrop(Value, String);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                assert_eq!(self.0.to_json_string(), self.1);
+            }
+        }
+
+        let inner = Value::object([("inner", Value::from("i\n\"x\"")), ("n", Value::Int(7))]);
+        let outer = Value::List(
+            (0..600)
+                .map(|i| Value::object([("k", Value::Int(i)), ("s", Value::from("outer-value"))]))
+                .collect(),
+        );
+        let plain = outer.to_json_string();
+        let inner_plain = inner.to_json_string();
+
+        // Re-entrant encoding inside the `write_json_bytes` chunk callback.
+        let mut got = Vec::new();
+        let mut inner_runs = Vec::new();
+        outer.write_json_bytes(|c| {
+            inner_runs.push(inner.to_json_string());
+            let mut nested = Vec::new();
+            inner.write_json_bytes(|c2| nested.extend_from_slice(c2));
+            assert_eq!(nested, inner_plain.as_bytes());
+            got.extend_from_slice(c);
+        });
+        assert_eq!(String::from_utf8(got).unwrap(), plain);
+        assert!(inner_runs.len() > 3, "expected several chunks");
+        assert!(inner_runs.iter().all(|s| *s == inner_plain));
+
+        // Panic while the thread-local staging buffer is borrowed, then encode again.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut n = 0;
+            outer.write_json_bytes(|_| {
+                n += 1;
+                assert!(n != 2, "intentional panic mid-encode");
+            });
+        }));
+        assert!(r.is_err());
+        assert_eq!(outer.to_json_string(), plain);
+        assert_eq!(inner.to_json_string(), inner_plain);
+        let resp = crate::ExecutionResponse {
+            data: Some(inner.clone()),
+            errors: Vec::new(),
+            extensions: crate::OrderedMap::new(),
+            incremental: None,
+        };
+        assert_eq!(resp.to_json_string(), format!("{{\"data\":{inner_plain}}}"));
+
+        // Encode from a `Drop` that runs while the staging buffer is borrowed.
+        let mut guard = Some(OnDrop(inner, inner_plain));
+        let mut got = Vec::new();
+        outer.write_json_bytes(|c| {
+            guard.take();
+            got.extend_from_slice(c);
+        });
+        assert_eq!(String::from_utf8(got).unwrap(), plain);
+
+        // Concurrent threads sharing the thread-local encoder path.
+        let handles: Vec<_> = (0..8_i64)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..500_i64 {
+                        let repeat_len = usize::try_from((i * 7) % 300).unwrap();
+                        let s_val = "x".repeat(repeat_len);
+                        let v = Value::object([
+                            ("t", Value::Int(t)),
+                            ("i", Value::Int(i)),
+                            ("s", Value::from(s_val.clone())),
+                        ]);
+                        assert_eq!(
+                            v.to_json_string(),
+                            format!("{{\"t\":{t},\"i\":{i},\"s\":\"{s_val}\"}}")
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

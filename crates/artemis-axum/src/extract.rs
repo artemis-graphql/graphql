@@ -1,7 +1,7 @@
 //! [`GraphQLRequest`]: an axum extractor for GraphQL-over-HTTP requests.
 
 use artemis_server::{
-    FEDERATED_TRACING_HEADER_NAME, FederatedTraceRequest, Request, Server,
+    FEDERATED_TRACING_HEADER_NAME, FederatedTracingRequest, Request, Server,
     persisted_query_not_supported_response,
 };
 use axum::extract::FromRequest;
@@ -18,7 +18,7 @@ static FEDERATED_TRACING_HEADER: http::header::HeaderName =
     http::header::HeaderName::from_static(FEDERATED_TRACING_HEADER_NAME);
 
 /// Parse the `apollo-federation-include-trace` HTTP header into a typed
-/// [`artemis_server::FederatedTraceRequest`] context value.
+/// [`artemis_server::FederatedTracingRequest`] context value.
 ///
 /// Both [`crate::GraphQL`] and [`GraphQLRequest::execute`] attach this to
 /// every request automatically when federated tracing is enabled on the server
@@ -27,11 +27,11 @@ static FEDERATED_TRACING_HEADER: http::header::HeaderName =
 /// registering `FederatedTracingInstrumentation` manually via
 /// [`artemis_server::ServerBuilder::instrumentation`]).
 #[inline]
-pub fn federated_trace_request(headers: &HeaderMap) -> Option<FederatedTraceRequest> {
+pub fn federated_tracing_request(headers: &HeaderMap) -> Option<FederatedTracingRequest> {
     headers
         .get(&FEDERATED_TRACING_HEADER)
         .and_then(|v| v.to_str().ok())
-        .and_then(FederatedTraceRequest::from_header_value)
+        .and_then(FederatedTracingRequest::from_header_value)
 }
 
 /// A decoded GET (or HEAD): its parameters, and whether its mutation check
@@ -53,14 +53,14 @@ pub(crate) fn mutation_over_get() -> GraphQLRejection {
 }
 
 /// The `artemis_server::Response` representation of [`mutation_over_get`],
-/// carrying [`artemis_core::OPERATION_NOT_ALLOWED_CODE`] so
+/// carrying [`artemis_core::codes::OPERATION_NOT_ALLOWED`] so
 /// [`GraphQLResponse`] classifies decode-time and execution-time refusals
 /// identically from `(&response, format)` alone.
 pub(crate) fn mutation_over_get_response() -> artemis_server::Response {
     artemis_server::Response::from_errors(vec![
         artemis_core::GraphQLError::new(mutation_over_get().message()).with_extension(
             "code",
-            artemis_core::Value::from(artemis_core::OPERATION_NOT_ALLOWED_CODE),
+            artemis_core::Value::from(artemis_core::codes::OPERATION_NOT_ALLOWED),
         ),
     ])
 }
@@ -265,7 +265,7 @@ pub struct GraphQLRequest {
     request: Request,
     format: ResponseFormat,
     stage: ExtractStage,
-    federated_trace: Option<FederatedTraceRequest>,
+    federated_trace: Option<FederatedTracingRequest>,
 }
 
 impl GraphQLRequest {
@@ -293,7 +293,7 @@ impl GraphQLRequest {
     /// execute manually via [`into_parts`](Self::into_parts) can read it here
     /// before consuming the extractor and attach it with
     /// [`Request::data`](artemis_server::Request::data).
-    pub const fn federated_trace(&self) -> Option<FederatedTraceRequest> {
+    pub const fn federated_trace(&self) -> Option<FederatedTracingRequest> {
         self.federated_trace
     }
 
@@ -311,7 +311,7 @@ impl GraphQLRequest {
     /// excludes them, so the server refuses one whatever resolves its
     /// document (a persisted operation, which the extractor has no server
     /// to look up, or an instrumentation), with a request error coded
-    /// [`OPERATION_NOT_ALLOWED`](artemis_server::OPERATION_NOT_ALLOWED_CODE).
+    /// [`OPERATION_NOT_ALLOWED`](artemis_server::codes::OPERATION_NOT_ALLOWED).
     /// Pair the response with the format in a
     /// [`GraphQLResponse::new`](crate::GraphQLResponse::new) to answer that
     /// refusal as [`GraphQLRequest::execute`] does (`405`, `Allow: POST`).
@@ -335,7 +335,7 @@ impl GraphQLRequest {
     /// When federated tracing is enabled on `server`
     /// ([`artemis_server::ServerBuilder::federated_tracing`]), a recognized
     /// `apollo-federation-include-trace` header parsed during extraction is
-    /// attached as [`FederatedTraceRequest`], matching [`crate::GraphQL`].
+    /// attached as [`FederatedTracingRequest`], matching [`crate::GraphQL`].
     ///
     /// A GET (or HEAD) naming a persisted mutation is refused here, with
     /// `405` and `Allow: POST`, as [`crate::GraphQL`] refuses it (GET
@@ -423,7 +423,7 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
         )));
         let (stage, decoded, federated_trace) = match stage {
             Stage::DecodingQuery(_) => {
-                let federated_trace = federated_trace_request(req.headers());
+                let federated_trace = federated_tracing_request(req.headers());
                 let decoded = decode_get(req.uri().query(), None);
                 let stage = query_event(&decoded).map_or(stage, |event| stage.on(event));
                 (stage, decoded, federated_trace)
@@ -434,7 +434,7 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
                 if let Err(rejection) = checked {
                     (stage, Err(rejection), None)
                 } else {
-                    let federated_trace = federated_trace_request(req.headers());
+                    let federated_trace = federated_tracing_request(req.headers());
                     let decoded = match Bytes::from_request(req, app_state).await {
                         Ok(body) => params::from_json_body(&body),
                         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(

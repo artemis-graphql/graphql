@@ -2,7 +2,7 @@
 
 `artemis-code-first` lets you define GraphQL objects, inputs, enums, unions,
 interfaces, custom scalars, federation entities, subscriptions and resolvers
-directly in Rust. Under the hood, `CodeFirstSchema` builds an
+directly in Rust. Under the hood, `Schema` builds an
 `artemis_parser::Document` and a `ServerBuilder` `Registration`, so every
 feature of `artemis-server` — federation, dataloaders, subscriptions,
 `@defer`/`@stream`, `DocumentCache`, APQ, OpenTelemetry, `artemis-axum` and
@@ -14,7 +14,7 @@ Because both paradigms target `ServerBuilder`, you can also mix them in one
 ## Defining types and resolvers
 
 ```rust
-use artemis_code_first::{CodeFirstSchema, Enum, Id, InputObject, SimpleObject, object};
+use artemis_code_first::{Enum, Id, InputObject, Schema, SimpleObject, object};
 use artemis_server::Server;
 use artemis_test::Tester;
 
@@ -66,7 +66,7 @@ impl Query {
     }
 }
 
-let schema = CodeFirstSchema::builder().query(Query).build();
+let schema = Schema::builder().query(Query).build();
 let sdl = schema.to_sdl();
 assert!(sdl.contains("type Book"));
 assert!(!sdl.contains("authorName"));
@@ -83,7 +83,7 @@ Tester::new(server)
   Each emits both `artemis-server` value conversions and
   `artemis_server::schema` metadata (`GraphQLType`, `OutputType`, `InputType`),
   so a domain struct derived once in a schema-first or shared models crate can
-  be registered directly in a `CodeFirstSchema` with no wrapper types or `From`
+  be registered directly in a `Schema` with no wrapper types or `From`
   conversions.
   - **`SimpleObject`** derives `TypedObject`, `IntoValue`, `AsFieldValue`,
     `GraphQLType`, and `OutputType`. The executor carries the struct directly
@@ -94,14 +94,14 @@ Tester::new(server)
     from another crate) for computed fields and federation `#[entity]`
     resolvers.
   - **`Scalar`** registers its coercer automatically when any field or argument
-    uses it in a `CodeFirstSchema`, and also generates `register_scalar` for
+    uses it in a `Schema`, and also generates `register_scalar` for
     schema-first `ServerBuilder::register`.
 - **`#[object]`** turns an inherent `impl` block into a GraphQL object type
-  (`Query`, `Mutation`, or any object). Parameter role attributes (`#[arg]`,
-  `#[key]`, `#[data]`, `#[local]`, `#[loader]`, `#[parent]`, `#[ctx]`) and
+  (`Query`, `Mutation`, or any object). Parameter attributes (`#[arg]`,
+  `#[field]`, `#[data]`, `#[local]`, `#[loader]`, `#[parent]`) and
   `#[entity]` / `#[entity_key]` syntax match `artemis-schema-first`'s
   `#[resolvers]`. Use `#[object(subscription)]` for a `Subscription` root,
-  `#[graphql(stream)]` for `@stream` async lists, `#[graphql(skip)]` for helper
+  `#[graphql(stream)]` for `@stream` list streams, `#[graphql(skip)]` for helper
   methods, and `#[graphql(default = ...)]` for default argument values. Return
   `WithLocal<T>` (or `Option<WithLocal<T>>` / `Vec<WithLocal<T>>`) to pass
   subtree-scoped `LocalContext` down to descendant resolvers and read it with
@@ -122,7 +122,7 @@ Tester::new(server)
   `#[entity]` / `#[entity(batch)]` / `#[entity_key(loader = MyLoader)]`.
   `extend schema @link(...)` is emitted
   automatically (or pick a version with
-  `CodeFirstSchemaBuilder::federation(FederationVersion::V2_7)`).
+  `SchemaBuilder::federation(FederationVersion::V2_7)`).
 
 See `examples/subgraph-code-first` for the full federated inventory subgraph
 tested for equivalence with `examples/subgraph`.
@@ -133,12 +133,12 @@ A single `ServerBuilder` can load `.graphql` SDL files with
 `artemis-schema-first` resolvers alongside `artemis-code-first` types and
 extensions (`#[object(extends, name = "...")]`), sharing the exact same
 `#[derive(SimpleObject)]` structs across both sides. Mark SDL-defined structs
-with `CodeFirstSchemaBuilder::external_type::<T>()` so code-first fields can
+with `SchemaBuilder::external_type::<T>()` so code-first fields can
 reference them by type without emitting a duplicate definition (or use
 `define_external_type!` + `External<T>` for untyped `Value`s):
 
 ```rust
-use artemis_code_first::{CodeFirstSchema, Id, SimpleObject, object};
+use artemis_code_first::{Id, Schema, SimpleObject, object};
 use artemis_schema_first::resolvers;
 use artemis_server::Server;
 use artemis_test::Tester;
@@ -184,7 +184,7 @@ impl UserExt {
     }
 }
 
-let ext = CodeFirstSchema::builder()
+let ext = Schema::builder()
     .external_type::<User>()
     .extend_object(UserExt)
     .build();
@@ -204,5 +204,5 @@ Tester::new(server)
 ## Runtime API without macros
 
 Disable `artemis-code-first`'s default `macros` feature to build schemas
-programmatically with `TypeRegistry` and `CodeFirstSchemaBuilder::configure`
+programmatically with `TypeRegistry` and `SchemaBuilder::configure`
 without pulling in `syn` or proc macros.

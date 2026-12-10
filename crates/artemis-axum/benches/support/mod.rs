@@ -355,7 +355,7 @@ impl PersistedHttpWorkload {
 
         // Build and warm APQ server.
         let apq_server = server_builder()
-            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .apq(artemis_server::ApqConfig::default())
             .build()
             .expect("valid apq bench server");
         let apq_service = GraphQL::new(apq_server);
@@ -373,7 +373,7 @@ impl PersistedHttpWorkload {
         assert_eq!(reg_resp.status(), StatusCode::OK);
 
         // Build and warm trusted allow-list server.
-        let manifest = artemis_server::OperationManifest::new().with_operation(&hash, query);
+        let manifest = artemis_server::OperationManifest::new().operation(&hash, query);
         let trusted_server = server_builder()
             .trusted_operations(artemis_server::TrustedOperationsConfig::allow_list(
                 manifest,

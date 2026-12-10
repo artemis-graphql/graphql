@@ -1,4 +1,4 @@
-//! Async-list resolvers: list fields whose items are produced by a stream.
+//! List-stream resolvers: list fields whose items are produced by a stream.
 //!
 //! A [`ListStreamResolver`] returns an [`ItemStream`] instead of a complete
 //! list (graphql-js' async iterables, graphql-java's `Publisher`-returning
@@ -27,7 +27,7 @@
 //! let schema = SchemaBuilder::new()
 //!     .add_sdl("type Query { numbers(to: Int!): [Int!]! }")
 //!     .sync_list_stream("Query", "numbers", |ctx| {
-//!         let to = ctx.arg("to").and_then(Value::as_i64).unwrap_or(0);
+//!         let to = ctx.arg_value("to").and_then(Value::as_i64).unwrap_or(0);
 //!         Ok(item_stream(subscription::iter((1..=to).map(|i| Ok(Value::Int(i))))))
 //!     })
 //!     .build()
@@ -51,41 +51,19 @@ use crate::local_context::{ResolvedListBuilder, ResolvedValue};
 use crate::resolver::{BoxFuture, FieldResolver, ResolveContext, ResolveFuture};
 use crate::value::Value;
 
-/// The items of an async list: boxed, `Send` and `'static` (it can outlive
+/// The items of a list stream: boxed, `Send` and `'static` (it can outlive
 /// the resolver call and the payload that started it). Each item is one list
 /// item ([`ResolvedValue`], carrying the [`Value`] and optional per-item local
 /// context), or an error that ends the list.
 pub type ItemStream =
     Pin<Box<dyn Stream<Item = Result<ResolvedValue, FieldError>> + Send + 'static>>;
 
-struct MapResolvedItemStream<S>(Pin<Box<S>>);
-
-impl<S, V> Stream for MapResolvedItemStream<S>
-where
-    S: Stream<Item = Result<V, FieldError>>,
-    V: Into<ResolvedValue>,
-{
-    type Item = Result<ResolvedValue, FieldError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.0.as_mut().poll_next(cx) {
-            Poll::Ready(Some(res)) => Poll::Ready(Some(res.map(Into::into))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
-    }
-}
-
 /// Box any suitable stream of [`Value`] items as an [`ItemStream`].
 pub fn item_stream<S>(stream: S) -> ItemStream
 where
     S: Stream<Item = Result<Value, FieldError>> + Send + 'static,
 {
-    Box::pin(MapResolvedItemStream(Box::pin(stream)))
+    Box::pin(crate::subscription::MapResolvedStream(Box::pin(stream)))
 }
 
 /// Box any suitable stream of [`ResolvedValue`] items (carrying optional
@@ -116,7 +94,7 @@ impl<'a> ListStreamFuture<'a> {
     }
 }
 
-/// Resolves a list field to a stream of items (an "async list"): the
+/// Resolves a list field to a stream of items (a list stream): the
 /// resolver-side counterpart of `@stream`. See the [module docs](self).
 ///
 /// It receives the same [`ResolveContext`] as a [`FieldResolver`]. An error
@@ -192,7 +170,7 @@ where
     }
 }
 
-/// The [`FieldResolver`] registered for an async-list field: collects the
+/// The [`FieldResolver`] registered for a list-stream field: collects the
 /// whole stream into a list (how the field executes without an active
 /// `@stream`).
 pub(crate) struct CollectListStream(pub(crate) Arc<dyn ListStreamResolver>);
@@ -265,11 +243,11 @@ mod tests {
     fn drain_ready_does_not_allocate_locals_for_noop_trees() {
         let mut stream = scoped_item_stream(subscription::iter(vec![
             Ok(ResolvedValue::new(Value::Int(1))),
-            Ok(ResolvedValue::with_tree(
+            Ok(ResolvedValue::with_local_updates(
                 Value::Int(2),
                 Some(Box::new(noop_tree())),
             )),
-            Ok(ResolvedValue::with_tree(
+            Ok(ResolvedValue::with_local_updates(
                 Value::Int(3),
                 Some(Box::new(LocalContextTree::List(Box::new([None, None])))),
             )),
@@ -332,13 +310,13 @@ mod tests {
         let stream = scoped_item_stream(ScriptedStream {
             steps: std::collections::VecDeque::from([
                 Step::Item(Ok(ResolvedValue::new(Value::Int(0)))),
-                Step::Item(Ok(ResolvedValue::with_tree(
+                Step::Item(Ok(ResolvedValue::with_local_updates(
                     Value::Int(1),
                     Some(Box::new(noop_tree())),
                 ))),
                 Step::Pending,
                 Step::Pending,
-                Step::Item(Ok(ResolvedValue::with_tree(
+                Step::Item(Ok(ResolvedValue::with_local_updates(
                     Value::Int(2),
                     Some(Box::new(non_canonical_one)),
                 ))),
@@ -365,7 +343,7 @@ mod tests {
                 Value::Int(4),
             ])
         );
-        let tree = resolved.local_context.expect("expected List tree");
+        let tree = resolved.local_updates.expect("expected List tree");
         let (_, items) = tree.split_for_value(&LocalContext::new());
         let items = items.expect("list items");
         assert_eq!(items.len(), 5);

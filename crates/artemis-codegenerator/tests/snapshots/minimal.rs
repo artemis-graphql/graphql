@@ -42,12 +42,14 @@ pub fn register_schema(builder: ServerBuilder) -> ServerBuilder {
 ")
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Query", "hello", move |ctx| resolvers.hello(&ctx))
+    move |builder: ServerBuilder| {
+        builder.resolver("Query", "hello", move |ctx| resolvers.hello(&ctx))
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -58,7 +60,7 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        register_query(resolvers, builder)
+        register_schema(builder)
+            .register(register_query(resolvers))
     }
 }

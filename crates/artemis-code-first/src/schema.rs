@@ -1,4 +1,4 @@
-//! [`CodeFirstSchemaBuilder`] and [`CodeFirstSchema`]: assemble code-first
+//! [`SchemaBuilder`] and [`Schema`]: assemble code-first
 //! types, resolvers, and extensions into an [`artemis_parser::Document`] and
 //! [`artemis_server::Registration`].
 
@@ -9,17 +9,17 @@ use artemis_server::schema::{
 };
 use artemis_server::{Registration, Server, ServerBuilder};
 
-/// Builds a [`CodeFirstSchema`] from root objects, additional types, and
+/// Builds a [`Schema`] from root objects, additional types, and
 /// object extensions.
 ///
 /// ```
 /// use artemis_code_first::{
-///     CodeFirstSchema, FieldMeta, ObjectMeta, TypeRef, TypeRegistry,
+///     FieldMeta, ObjectMeta, Schema, TypeRef, TypeRegistry,
 /// };
 /// use artemis_server::Server;
 /// use artemis_test::Tester;
 ///
-/// let schema = CodeFirstSchema::builder()
+/// let schema = Schema::builder()
 ///     .configure(|reg: &mut TypeRegistry| {
 ///         reg.register_object(
 ///             ObjectMeta::new("Query")
@@ -39,11 +39,11 @@ use artemis_server::{Registration, Server, ServerBuilder};
 /// ```
 #[derive(Default)]
 #[must_use]
-pub struct CodeFirstSchemaBuilder {
+pub struct SchemaBuilder {
     registry: TypeRegistry,
 }
 
-impl CodeFirstSchemaBuilder {
+impl SchemaBuilder {
     /// Create an empty builder.
     pub fn new() -> Self {
         Self::default()
@@ -52,14 +52,14 @@ impl CodeFirstSchemaBuilder {
     /// Set the root `Query` object type and register its fields and resolvers.
     pub fn query<Q: ObjectType>(mut self, query: Q) -> Self {
         self.registry.set_query_type(Q::type_name());
-        query.register_object(&mut self.registry);
+        query.register_resolvers(&mut self.registry);
         self
     }
 
     /// Set the root `Mutation` object type and register its fields and resolvers.
     pub fn mutation<M: ObjectType>(mut self, mutation: M) -> Self {
         self.registry.set_mutation_type(M::type_name());
-        mutation.register_object(&mut self.registry);
+        mutation.register_resolvers(&mut self.registry);
         self
     }
 
@@ -79,8 +79,8 @@ impl CodeFirstSchemaBuilder {
 
     /// Register an additional [`ObjectType`] instance (for example a stateful
     /// object resolver or entity-only type).
-    pub fn register_object<O: ObjectType>(mut self, object: O) -> Self {
-        object.register_object(&mut self.registry);
+    pub fn object<O: ObjectType>(mut self, object: O) -> Self {
+        object.register_resolvers(&mut self.registry);
         self
     }
 
@@ -141,10 +141,10 @@ impl CodeFirstSchemaBuilder {
         self
     }
 
-    /// Finalize into a [`CodeFirstSchema`].
-    pub fn build(self) -> CodeFirstSchema {
+    /// Finalize into a [`Schema`].
+    pub fn build(self) -> Schema {
         let (document, registrations) = self.registry.into_parts();
-        CodeFirstSchema {
+        Schema {
             document,
             registrations,
         }
@@ -156,15 +156,15 @@ impl CodeFirstSchemaBuilder {
 ///
 /// Implements [`artemis_server::Registration`], so it can be applied to a
 /// standalone or hybrid [`ServerBuilder`] via `Server::builder().register(schema)`.
-pub struct CodeFirstSchema {
+pub struct Schema {
     document: ast::Document,
     registrations: Vec<BuilderStep>,
 }
 
-impl CodeFirstSchema {
-    /// Start building a [`CodeFirstSchema`].
-    pub fn builder() -> CodeFirstSchemaBuilder {
-        CodeFirstSchemaBuilder::new()
+impl Schema {
+    /// Start building a [`Schema`].
+    pub fn builder() -> SchemaBuilder {
+        SchemaBuilder::new()
     }
 
     /// Borrow the generated GraphQL type-system AST.
@@ -184,9 +184,9 @@ impl CodeFirstSchema {
     }
 }
 
-impl Registration for CodeFirstSchema {
+impl Registration for Schema {
     fn register(self, mut builder: ServerBuilder) -> ServerBuilder {
-        builder = builder.sdl_ast(self.document);
+        builder = builder.sdl_document(self.document);
         for step in self.registrations {
             builder = step(builder);
         }

@@ -18,32 +18,35 @@ lookups.
   rejects `batch`), `entity_key` (`decide_entity_key`: `#[entity_key(T, loader = L)]`),
   naming (`decide_stream`, then `decide_naming`: `#[query]` /
   `#[mutation]` / `#[subscription]` (one rule: `RootField`),
-  `#[resolver(T)]` / `(T.field)` / `(T, name = ..)` and the helpers
-  `#[arg]` / `#[key]` / `#[loader]` / `#[parent]`, over every positional
-  list of up to two of a string, `T`, `T.f` and the `stream` keyword:
-  `#[query]`, `#[mutation]` and `#[resolver]` take a trailing `stream`, an
-  async-list resolver, split off first); and the derive options
+  `#[resolver(T)]` / `(T.field)` / `("field")` (with default type) and the
+  parameter attributes `#[arg]` / `#[field]` / `#[loader]` / `#[parent]`, over
+  every positional list of up to two of a string, `T`, `T.f` and the `stream`
+  keyword: `#[query]`, `#[mutation]` and `#[resolver]` take `stream`, a
+  list-stream resolver, split off first); and the derive options
   (`default` / `default = e` / `skip` / `name` on an input field, two enum
-  variants with one GraphQL name). Keys given twice are rejected by
-  `Args::check` (`src/args.rs`). Rules: `batch`, `from_representation`, and
-  `stream` are never type names (`BatchIsNeverAType`, `FromRepIsNeverAType`,
-  `StreamIsNeverAType`), every option given is honoured or the attribute
-  rejected (`BatchHonoured`, `FromRepHonoured`, `ItemLoaderRequiresKey`,
-  `LoaderNameHonoured`, `FnRejectsLoaderAndKey`, `KeyRequiresLoader`,
-  `StreamHonoured`), only the markers that take `stream` stream
-  (`StreamOnlyWhereItStreams`), no key is given twice, no name given two
-  ways, no two variants share a name.
-  Pinned by `forms::tests::entity_fn_decision_table`,
+  variants with one GraphQL name). Keys given twice and `name = "..."` on
+  naming attributes are rejected by `Args::check` (`src/args.rs`). Rules:
+  `batch`, `from_representation`, and `stream` are never type names
+  (`BatchIsNeverAType`, `FromRepIsNeverAType`, `StreamIsNeverAType`), every
+  option given is honoured or the attribute rejected (`BatchHonoured`,
+  `FromRepHonoured`, `ItemLoaderRequiresKey`, `LoaderNameHonoured`,
+  `FnRejectsLoaderAndKey`, `KeyRequiresLoader`, `StreamHonoured`), only the
+  markers that take `stream` stream (`StreamOnlyWhereItStreams`), no
+  `name = "..."` key on naming attributes (`NoNameKey`), no key is given twice,
+  no two variants share a name.
+  Pinned by `forms::tests::naming_decision_table`,
+  `forms::tests::stream_decision_table`,
+  `forms::tests::entity_fn_decision_table`,
   `forms::tests::entity_item_decision_table`,
   `forms::tests::entity_key_decision_table`.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
   `src/func.rs`), site admission (`Site::admits`, including `&Representation`
-  on `Site::EntityLoader`), move/borrow tracking (`Uses::take`), registration
+  on `Site::EntityKey`), move/borrow tracking (`Uses::take`), registration
   constraints (`plan_registration` in `src/item.rs`), and receiver
   classification (`decide_receiver` in `src/func.rs`, replacing dual
   `receiver` + `parent_receiver` booleans with the 3-way `Receiver` enum:
   `None | SelfArc | Parent`), one row per site (resolver, subscribe resolver,
-  async-list resolver, single, batch and dataloader-backed entity) x
+  list-stream resolver, single, batch and dataloader-backed entity) x
   sync/async x two parameters, plus a receiver table over site x
   `ReceiverMode` (`free_fn | self_arc | parent`) x `has_receiver` x
   `is_shared_ref`. Rules: every parameter of an accepted function gets an
@@ -57,9 +60,9 @@ lookups.
   lookup (`LocalContextNotNestedInLocal`), and `LocalContext` /
   `&LocalContext` behave identically with or without `#[local]` at every site
   (`LocalContextHelperMatchesBare`). Pinned by
-  `func::tests::classification_agrees_with_the_model` (6 x 2 x 8 x 15),
+  `func::tests::classification_agrees_with_the_model` (6 x 2 x 7 x 15),
   `func::tests::uses_agree_with_the_model` (every state x use),
-  `func::tests::pairs_agree_with_the_model` (all 172,800 rows through the
+  `func::tests::pairs_agree_with_the_model` (all 132,300 rows through the
   real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
   (all 72 receiver rows through both `decide_receiver` and `func::parse`).
 - [`ObjectAttrs.tla`](ObjectAttrs.tla): `#[object]` container & method
@@ -110,10 +113,10 @@ lookups.
   `Interface` derive) and set of problems (arguments that do not parse, an
   unknown key, a wrong target, a wrong parameter or field, a schema that
   cannot load, a mismatch with the SDL, a stream-returning function returning
-  nothing), for each marker (field, subscribe and async-list resolver).
+  nothing), for each marker (field, subscribe and list-stream resolver).
   Rules: every independent problem is
   reported in the same build, nothing is invented from arguments that did
-  not parse, the emitted item has no helper attributes left, and the
+  not parse, the emitted item has no parameter attributes left, and the
   `register_*` function / `Registration` impl / (placeholder) `FromValue`
   and `IntoValue` impls are always emitted, so the macro's errors are the
   only ones. Pinned by `tests/implicit_states.rs`
@@ -241,7 +244,7 @@ seconds.
 - `AttrArgs.tla`: `decide_entity_fn` / `decide_entity_item` /
   `decide_entity_key` / `decide_stream` / `decide_naming` (`src/forms.rs`),
   `split_stream` / `target` (`src/item.rs`) or `Args::check` / `Args::name`
-  (`src/args.rs`) change; a marker or helper attribute gains an argument; a
+  (`src/args.rs`) change; a marker or parameter attribute gains an argument; a
   derive gains a field or variant option.
 - `Params.tla`: `role`, `context`, `loader`, `batch_input`,
   `Site::admits`, `Use` / `Uses`, `Receiver` / `ReceiverMode` /

@@ -315,7 +315,7 @@ fn sdl_ast_builds_standalone_and_merges_with_sdl_strings() {
 
     // Standalone AST document.
     let standalone = Server::builder()
-        .sdl_ast(base.clone())
+        .sdl_document(base.clone())
         .query("hello", |_| Ok("from-ast"))
         .build()
         .unwrap();
@@ -327,7 +327,7 @@ fn sdl_ast_builds_standalone_and_merges_with_sdl_strings() {
     // Hybrid: SDL string merged with an AST extension.
     let hybrid = Server::builder()
         .sdl("type Query { hello: String! }")
-        .sdl_ast(ext)
+        .sdl_document(ext)
         .query("hello", |_| Ok("from-sdl"))
         .query("extra", |_| Ok(42_i64))
         .build()
@@ -342,7 +342,7 @@ fn sdl_ast_builds_standalone_and_merges_with_sdl_strings() {
 #[allow(clippy::too_many_lines)]
 fn async_trait_handlers_borrow_self_and_context_across_await() {
     use artemis_server::{
-        AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, DetachedAsyncResolver,
+        AsyncEntityResolver, AsyncFieldResolver, AsyncStreamResolver, Ctx, DetachedFieldResolver,
         EntityCtx, IntoEvent, Representation, stream,
     };
 
@@ -352,7 +352,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
         tag: String,
     }
 
-    impl AsyncResolver for RootItem {
+    impl AsyncFieldResolver for RootItem {
         type Output = Value;
 
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Value, Error> {
@@ -370,7 +370,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
         suffix: String,
     }
 
-    impl DetachedAsyncResolver for ItemLabel {
+    impl DetachedFieldResolver for ItemLabel {
         type Output = String;
 
         fn resolve<'a>(
@@ -436,7 +436,7 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
         tag: String,
     }
 
-    impl AsyncResolver for EventStep {
+    impl AsyncFieldResolver for EventStep {
         type Output = String;
 
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
@@ -453,6 +453,9 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
             item(id: ID!): Item!
             numbers(count: Int!): [Int!]!
         }
+        type Mutation {
+            touch(id: ID!): Item!
+        }
         type Subscription {
             ticks(count: Int!): String!
         }
@@ -465,7 +468,8 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
     let server = Server::builder()
         .sdl(sdl)
         .app_data(Prefix("app".into()))
-        .resolver_impl("Query", "item", RootItem { tag: "q".into() })
+        .query_impl("item", RootItem { tag: "q".into() })
+        .mutation_impl("touch", RootItem { tag: "m".into() })
         .resolver_impl(
             "Item",
             "label",
@@ -474,19 +478,28 @@ fn async_trait_handlers_borrow_self_and_context_across_await() {
             },
         )
         .list_stream_impl("Query", "numbers", NumberStream { offset: 10 })
-        .subscription_impl("Subscription", "ticks", NumberStream { offset: 1 })
+        .subscription_impl("ticks", NumberStream { offset: 1 })
         .subscription_event_impl("ticks", EventStep { tag: "ev".into() })
         .entity_impl("Item", ItemEntity { tag: "e".into() })
         .build()
         .unwrap();
 
-    // Query + detached non-root field + async list stream
+    // Query + detached non-root field + list stream
     assert_eq!(
         data(
             &server,
             Request::new(r#"{ item(id: "7") { id label } numbers(count: 3) }"#)
         ),
         r#"{"item":{"id":"q:app:7","label":"7-ok"},"numbers":[13,14,15]}"#
+    );
+
+    // Mutation via mutation_impl
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"mutation { touch(id: "9") { id label } }"#)
+        ),
+        r#"{"touch":{"id":"m:app:9","label":"9-ok"}}"#
     );
 
     // Single entity (len == 1 fast path)

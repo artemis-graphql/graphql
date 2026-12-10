@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_core::{FieldError, Value};
 use artemis_federation::{
-    EntityContext, Representation, Subgraph, SubgraphBuilder, Version, transform_sdl,
+    EntityContext, Representation, Subgraph, SubgraphBuilder, TransformedSubgraph, Version,
 };
 use common::{field, reps, run, run_ok, v};
 
@@ -209,7 +209,10 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
     SubgraphBuilder::new()
         .add_sdl(PRODUCTS_SDL)
         .sync_resolver("Query", "product", |ctx| {
-            let id = ctx.arg("id").and_then(Value::as_str).unwrap_or_default();
+            let id = ctx
+                .arg_value("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             Ok(products()
                 .into_iter()
                 .find(|p| str_field(p, "id") == Some(id))
@@ -217,8 +220,8 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
         })
         .sync_resolver("Query", "deprecatedProduct", |ctx| {
             let dp = deprecated_product();
-            let sku = ctx.arg("sku").and_then(Value::as_str);
-            let package = ctx.arg("package").and_then(Value::as_str);
+            let sku = ctx.arg_value("sku").and_then(Value::as_str);
+            let package = ctx.arg_value("package").and_then(Value::as_str);
             Ok(
                 if sku == str_field(&dp, "sku") && package == str_field(&dp, "package") {
                     dp
@@ -236,14 +239,14 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
                 _ => Value::Null,
             })
         })
-        .entity_batch_resolver_fn(
+        .async_entity_batch_resolver(
             "Product",
             move |_ctx: EntityContext<'_>, reps: Vec<Representation>| {
                 product_batches.fetch_add(1, Ordering::SeqCst);
                 async move { Ok(reps.iter().map(|r| Ok(find_product(r).into())).collect()) }
             },
         )
-        .entity_resolver_fn("DeprecatedProduct", |_ctx, rep| {
+        .sync_entity_resolver("DeprecatedProduct", |_ctx, rep| {
             let dp = deprecated_product();
             Ok(
                 if rep.get("sku") == field(&dp, "sku")
@@ -255,7 +258,7 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
                 },
             )
         })
-        .entity_resolver_fn("ProductResearch", |_ctx, rep| {
+        .sync_entity_resolver("ProductResearch", |_ctx, rep| {
             let case = rep
                 .get("study")
                 .and_then(|s| field(s, "caseNumber"))
@@ -265,7 +268,7 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
                 .find(|r| field(r, "study").and_then(|s| str_field(s, "caseNumber")) == case)
                 .unwrap_or(Value::Null))
         })
-        .entity_resolver_fn("User", |_ctx, rep| {
+        .sync_entity_resolver("User", |_ctx, rep| {
             let Some(email) = rep.get("email").cloned() else {
                 return Err(FieldError::new("User representation without email"));
             };
@@ -281,7 +284,7 @@ fn products_subgraph(batches: &Arc<AtomicUsize>) -> Subgraph {
             }
             Ok(out)
         })
-        .entity_resolver_fn("Inventory", |_ctx, rep| {
+        .sync_entity_resolver("Inventory", |_ctx, rep| {
             Ok(
                 if rep.get("id").and_then(Value::as_str) == Some("apollo-oss") {
                     Value::object([
@@ -336,7 +339,7 @@ fn service_sdl_is_the_subgraph_schema() {
     let sdl = service_sdl(&subgraph);
     assert_eq!(sdl, subgraph.sdl());
     // It is valid SDL that re-transforms to the same entities.
-    let again = transform_sdl(&sdl).expect("_service.sdl re-transforms");
+    let again = TransformedSubgraph::from_sdl(&sdl).expect("_service.sdl re-transforms");
     assert_eq!(
         again.metadata.entities.keys().collect::<Vec<_>>(),
         subgraph.metadata().entities.keys().collect::<Vec<_>>()
@@ -403,7 +406,7 @@ fn link() {
         "interfaceObject",
     ] {
         assert!(
-            subgraph.schema().get_directive(name).is_some(),
+            subgraph.schema().directive(name).is_some(),
             "@{name} should be defined"
         );
     }
@@ -411,17 +414,17 @@ fn link() {
     assert!(
         subgraph
             .schema()
-            .get_directive("federation__authenticated")
+            .directive("federation__authenticated")
             .is_none()
     );
     assert!(
         subgraph
             .schema()
-            .get_directive("federation__requiresScopes")
+            .directive("federation__requiresScopes")
             .is_none()
     );
-    assert!(subgraph.schema().get_type("federation__FieldSet").is_some());
-    assert!(subgraph.schema().get_directive("link").is_some());
+    assert!(subgraph.schema().type_def("federation__FieldSet").is_some());
+    assert!(subgraph.schema().directive("link").is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -628,7 +631,7 @@ fn compose_directive() {
 fn interface_object() {
     let subgraph = subgraph();
     let inventory = subgraph.metadata().entity("Inventory").expect("Inventory");
-    assert!(inventory.is_interface_object);
+    assert!(inventory.interface_object);
     assert!(
         service_sdl(&subgraph).contains("type Inventory @interfaceObject @key(fields: \"id\")")
     );

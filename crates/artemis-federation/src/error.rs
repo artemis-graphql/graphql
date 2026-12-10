@@ -12,7 +12,7 @@ use artemis_core::SchemaError;
 /// Classification of a [`Diagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
-pub enum ErrorCode {
+pub enum DiagnosticCode {
     /// The SDL could not be parsed.
     InvalidGraphQL,
     /// A `@link(url:)` is not a valid link URL.
@@ -25,7 +25,7 @@ pub enum ErrorCode {
     UnknownFederationLinkVersion,
     /// An `@link(import:)` names an element the linked federation version does not define.
     UnknownFederationImport,
-    /// A directive is applied that is not defined (fed v2 only).
+    /// A directive is applied that is not defined (federation v2 only).
     UnknownDirective,
     /// A schema element uses a name reserved for the federation transform
     /// (`_service`, `_entities`, `_Service`, `_Entity`, `_Any`).
@@ -58,10 +58,10 @@ pub enum ErrorCode {
     /// (`add_transformed`) were added to the same [`crate::SubgraphBuilder`].
     ConflictingSchemaSource,
     /// `artemis-core` rejected the transformed schema.
-    Schema,
+    InvalidSchema,
 }
 
-impl ErrorCode {
+impl DiagnosticCode {
     /// The `SCREAMING_SNAKE_CASE` code string.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -86,12 +86,12 @@ impl ErrorCode {
             Self::UnknownEntityType => "UNKNOWN_ENTITY_TYPE",
             Self::MissingEntityResolver => "MISSING_ENTITY_RESOLVER",
             Self::ConflictingSchemaSource => "CONFLICTING_SCHEMA_SOURCE",
-            Self::Schema => "INVALID_SCHEMA",
+            Self::InvalidSchema => "INVALID_SCHEMA",
         }
     }
 }
 
-impl fmt::Display for ErrorCode {
+impl fmt::Display for DiagnosticCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -101,14 +101,14 @@ impl fmt::Display for ErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Error classification.
-    pub code: ErrorCode,
+    pub code: DiagnosticCode,
     /// Human-readable message.
     pub message: String,
 }
 
 impl Diagnostic {
     /// Create a diagnostic.
-    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn new(code: DiagnosticCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -137,12 +137,12 @@ impl FederationError {
     }
 
     /// Create an error holding a single diagnostic.
-    pub fn single(code: ErrorCode, message: impl Into<String>) -> Self {
+    pub fn single(code: DiagnosticCode, message: impl Into<String>) -> Self {
         Self::new(vec![Diagnostic::new(code, message)])
     }
 
     /// Return `true` if any diagnostic has `code`.
-    pub fn has_code(&self, code: ErrorCode) -> bool {
+    pub fn has(&self, code: DiagnosticCode) -> bool {
         self.diagnostics.iter().any(|d| d.code == code)
     }
 }
@@ -166,7 +166,7 @@ impl From<SchemaError> for FederationError {
         Self::new(
             err.errors
                 .into_iter()
-                .map(|e| Diagnostic::new(ErrorCode::Schema, e.message))
+                .map(|e| Diagnostic::new(DiagnosticCode::InvalidSchema, e.message))
                 .collect(),
         )
     }

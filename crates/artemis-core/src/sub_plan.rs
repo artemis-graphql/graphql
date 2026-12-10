@@ -23,7 +23,7 @@
 //! | Aliases, merged duplicates, `__typename`  | yes       |
 //! | Fragments, `@skip` / `@include`           | yes (resolved at subscribe time) |
 //! | `@defer` / `@stream` (validation allows them only when disableable or under a skippable selection) | yes: never active in a subscription, so ignored like any other directive (merged result, as on the executor) |
-//! | Custom field resolvers (incl. async-list resolvers), field arguments | no |
+//! | Custom field resolvers (incl. list-stream resolvers), field arguments | no |
 //! | Abstract types, introspection, nested lists | no      |
 //! | Active instrumentation                    | no        |
 
@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use artemis_parser as ast;
 
 use crate::coerce::{serialize_leaf_value, serialize_leaf_value_owned};
-use crate::error::{ErrorLocation, GraphQLError, PathSegment};
+use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{ExecutionResponse, collect_fields};
 use crate::map::OrderedMap;
 use crate::resolver::{FieldEntry, RequestData, ResolverRegistry};
@@ -237,7 +237,7 @@ impl CompactLocation {
     const NONE: Self = Self { line: 0, column: 0 };
 
     #[inline]
-    fn from_option(loc: Option<ErrorLocation>) -> Self {
+    fn from_option(loc: Option<SourceLocation>) -> Self {
         match loc {
             Some(loc) => match (u32::try_from(loc.line), u32::try_from(loc.column)) {
                 (Ok(line), Ok(column)) if line > 0 => Self { line, column },
@@ -248,11 +248,11 @@ impl CompactLocation {
     }
 
     #[inline]
-    const fn to_option(self) -> Option<ErrorLocation> {
+    const fn to_option(self) -> Option<SourceLocation> {
         if self.line == 0 {
             None
         } else {
-            Some(ErrorLocation {
+            Some(SourceLocation {
                 line: self.line as usize,
                 column: self.column as usize,
             })
@@ -305,7 +305,7 @@ enum SubPlanKind {
 
 /// Incremental 1-based line/column locator for AST spans visited in source
 /// order, avoiding O(N * `query_len`) rescans from byte 0 during plan
-/// compilation. Falls back to [`ErrorLocation::from_span`] for out-of-order
+/// compilation. Falls back to [`SourceLocation::from_span`] for out-of-order
 /// fragments or non-ASCII slices.
 pub(crate) struct SourceLocator<'a> {
     source: &'a str,
@@ -326,10 +326,10 @@ impl<'a> SourceLocator<'a> {
     }
 
     #[inline]
-    pub(crate) fn locate(&mut self, span: ast::Span) -> ErrorLocation {
+    pub(crate) fn locate(&mut self, span: ast::Span) -> SourceLocation {
         let target = (span.start as usize).min(self.source.len());
         if target < self.offset || !self.source.is_char_boundary(target) {
-            return ErrorLocation::from_span(self.source, span);
+            return SourceLocation::from_span(self.source, span);
         }
         let bytes = self.source.as_bytes();
         let mut i = self.offset;
@@ -338,14 +338,14 @@ impl<'a> SourceLocator<'a> {
         while i < target {
             let b = bytes[i];
             if b >= 0x80 {
-                return ErrorLocation::from_span(self.source, span);
+                return SourceLocation::from_span(self.source, span);
             }
             if b == b'\n' {
                 line += 1;
                 col = 1;
             } else if b == b'\r' {
                 if i + 1 == target && bytes.get(target) == Some(&b'\n') {
-                    return ErrorLocation::from_span(self.source, span);
+                    return SourceLocation::from_span(self.source, span);
                 }
                 line += 1;
                 col = 1;
@@ -360,7 +360,7 @@ impl<'a> SourceLocator<'a> {
         self.offset = target;
         self.line = line;
         self.col = col;
-        ErrorLocation { line, column: col }
+        SourceLocation { line, column: col }
     }
 }
 
@@ -392,7 +392,7 @@ impl CompiledSubPlan {
         response_name: &str,
         field_def: &FieldDef,
         field_nodes: &[&'d ast::Field],
-        root_location: Option<ErrorLocation>,
+        root_location: Option<SourceLocation>,
     ) -> Option<Self> {
         let (root_type_idx, _) = schema.get_type_indexed(&root_type.name)?;
         let (root_field_idx_usize, _) = root_type.fields.get_full(&field_def.name)?;
@@ -434,7 +434,7 @@ impl CompiledSubPlan {
     }
 
     #[inline]
-    pub(crate) const fn root_location(&self) -> Option<ErrorLocation> {
+    pub(crate) const fn root_location(&self) -> Option<SourceLocation> {
         self.location.to_option()
     }
 
@@ -806,7 +806,7 @@ fn compile_object<'d>(
 fn push_non_null_error(
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     errors: &mut Vec<GraphQLError>,
 ) {
@@ -825,7 +825,7 @@ fn push_non_null_error(
 fn push_not_iterable_error(
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     errors: &mut Vec<GraphQLError>,
 ) {
@@ -847,7 +847,7 @@ fn complete_value_owned(
     non_null: bool,
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     value: Value,
     errors: &mut Vec<GraphQLError>,
@@ -915,7 +915,7 @@ fn complete_value_borrowed(
     non_null: bool,
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     value: &Value,
     errors: &mut Vec<GraphQLError>,
@@ -1062,18 +1062,20 @@ fn complete_object_owned(
     let fields = &obj_plan.fields;
 
     let in_place = !obj_plan.any_alias
-        && parent_map.len() >= fields.len()
-        && if obj_plan.has_typename {
-            parent_map.as_slice()[..fields.len()]
-                .iter()
-                .zip(fields.iter())
-                .all(|((k, _), f)| k == f.field_name(obj))
-        } else {
-            parent_map.as_slice()[..fields.len()]
-                .iter()
-                .zip(fields.iter())
-                .all(|((k, _), f)| k == &obj_fields[f.field_idx as usize].0)
-        };
+        && parent_map.try_as_slice().is_some_and(|parent_slice| {
+            parent_slice.len() >= fields.len()
+                && if obj_plan.has_typename {
+                    parent_slice[..fields.len()]
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|((k, _), f)| k == f.field_name(obj))
+                } else {
+                    parent_slice[..fields.len()]
+                        .iter()
+                        .zip(fields.iter())
+                        .all(|((k, _), f)| k == &obj_fields[f.field_idx as usize].0)
+                }
+        });
 
     let mut bubbled = false;
 
@@ -1261,7 +1263,7 @@ fn complete_list_of_object_owned(
     item_non_null: bool,
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     value: Value,
     errors: &mut Vec<GraphQLError>,
@@ -1309,7 +1311,7 @@ fn complete_list_of_object_borrowed(
     item_non_null: bool,
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     value: &Value,
     errors: &mut Vec<GraphQLError>,
@@ -1358,7 +1360,7 @@ fn complete_list_of_leaf_owned(
     item_non_null: bool,
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     value: Value,
     errors: &mut Vec<GraphQLError>,
@@ -1410,7 +1412,7 @@ fn complete_list_of_leaf_borrowed(
     item_non_null: bool,
     parent_type_name: &str,
     field_name: &str,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     path: &PlanPath<'_, '_>,
     value: &Value,
     errors: &mut Vec<GraphQLError>,

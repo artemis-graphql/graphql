@@ -1,6 +1,6 @@
 [package]
 name = "artemis-macros-impl"
-description = "Shared proc_macro2 expansion logic for Artemis proc-macro crates (used by artemis-schema-first, and soon artemis-code-first-macros); lockstep implementation detail"
+description = "Shared proc_macro2 expansion logic for Artemis proc-macro crates (used by artemis-schema-first and artemis-code-first-macros); lockstep implementation detail"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

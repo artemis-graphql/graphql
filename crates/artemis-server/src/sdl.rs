@@ -296,12 +296,12 @@ fn estimate_capacities(docs: &[ast::Document]) -> IndexCapacities {
             match def {
                 ast::Definition::Schema(s) => {
                     for r in &s.root_operation_types {
-                        cap.strings += r.named_type.value.len();
+                        cap.strings += r.type_name.value.len();
                     }
                 }
                 ast::Definition::SchemaExtension(s) => {
                     for r in &s.root_operation_types {
-                        cap.strings += r.named_type.value.len();
+                        cap.strings += r.type_name.value.len();
                     }
                 }
                 ast::Definition::Directive(d) => {
@@ -314,8 +314,8 @@ fn estimate_capacities(docs: &[ast::Document]) -> IndexCapacities {
                     match t {
                         ast::TypeDefinition::Object(o) => {
                             cap.count_fields(&o.fields);
-                            cap.implements += o.implements.len();
-                            for imp in &o.implements {
+                            cap.implements += o.interfaces.len();
+                            for imp in &o.interfaces {
                                 cap.strings += imp.value.len();
                             }
                         }
@@ -329,8 +329,8 @@ fn estimate_capacities(docs: &[ast::Document]) -> IndexCapacities {
                     match t {
                         ast::TypeExtension::Object(o) => {
                             cap.count_fields(&o.fields);
-                            cap.implements += o.implements.len();
-                            for imp in &o.implements {
+                            cap.implements += o.interfaces.len();
+                            for imp in &o.interfaces {
                                 cap.strings += imp.value.len();
                             }
                         }
@@ -426,7 +426,7 @@ impl SchemaIndex {
 
     fn add_roots(&mut self, roots: &[ast::RootOperationTypeDefinition]) {
         for r in roots {
-            let span = self.intern(r.named_type.value.as_str());
+            let span = self.intern(r.type_name.value.as_str());
             self.roots[op_index(r.operation_type)] = Some(span);
         }
     }
@@ -616,7 +616,7 @@ impl SchemaIndex {
                 let idx = self.entry_idx(name, Kind::Object);
                 self.types[idx].kind = Kind::Object;
                 self.extend_fields(idx, &o.fields);
-                self.extend_implements(idx, &o.implements);
+                self.extend_implements(idx, &o.interfaces);
             }
             ast::TypeDefinition::Interface(i) => {
                 self.federation_detected |= has_key(&i.directives);
@@ -653,7 +653,7 @@ impl SchemaIndex {
                 self.federation_detected |= has_key(&o.directives);
                 let idx = self.entry_idx(name, Kind::Object);
                 self.extend_fields(idx, &o.fields);
-                self.extend_implements(idx, &o.implements);
+                self.extend_implements(idx, &o.interfaces);
             }
             ast::TypeExtension::Interface(i) => {
                 self.federation_detected |= has_key(&i.directives);

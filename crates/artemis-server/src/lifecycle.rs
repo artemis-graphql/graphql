@@ -36,7 +36,7 @@ pub(crate) const fn decide_federation(mode: FederationMode, detection: Detection
         (FederationMode::Enabled, _) | (FederationMode::Auto, Detection::Detected) => {
             Federation::On
         }
-        (FederationMode::Disabled, _) | (FederationMode::Auto, Detection::NotDetected) => {
+        (FederationMode::Off, _) | (FederationMode::Auto, Detection::NotDetected) => {
             Federation::Off
         }
         (FederationMode::Auto, Detection::Unknown) => Federation::Unknown,
@@ -213,9 +213,9 @@ mod tests {
             (M::Enabled, D::Detected, F::On),
             (M::Enabled, D::NotDetected, F::On),
             (M::Enabled, D::Unknown, F::On),
-            (M::Disabled, D::Detected, F::Off),
-            (M::Disabled, D::NotDetected, F::Off),
-            (M::Disabled, D::Unknown, F::Off),
+            (M::Off, D::Detected, F::Off),
+            (M::Off, D::NotDetected, F::Off),
+            (M::Off, D::Unknown, F::Off),
             (M::Auto, D::Detected, F::On),
             (M::Auto, D::NotDetected, F::Off),
             (M::Auto, D::Unknown, F::Unknown),

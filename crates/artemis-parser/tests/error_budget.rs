@@ -2,7 +2,7 @@
 //! `spec/StringScan.tla` `OneErrorBuilt`): an error that will be dropped must
 //! not be built. Before the fix every dropped lexical error (past `max_errors`,
 //! or after the first bad escape in a string) still built a `ParseError`, whose
-//! `Location` scans the source from the start, so 100 KB of `'` took ~5 s.
+//! `SourceLocation` scans the source from the start, so 100 KB of `'` took ~5 s.
 //!
 //! Building an error allocates (the `Box` and its message), so the
 //! deterministic signal is that allocations do not grow with the number of

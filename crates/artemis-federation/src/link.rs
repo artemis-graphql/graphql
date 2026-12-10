@@ -7,7 +7,7 @@ use std::fmt;
 
 use artemis_parser as ast;
 
-use crate::error::{Diagnostic, ErrorCode};
+use crate::error::{Diagnostic, DiagnosticCode};
 
 /// The link spec's own identity URL (without version).
 pub const LINK_SPEC_IDENTITY: &str = "https://specs.apollo.dev/link";
@@ -68,7 +68,7 @@ impl LinkUrl {
     pub fn parse(url: &str) -> Result<Self, Diagnostic> {
         let (identity, name, version) = split_link_url(url).map_err(|why| {
             Diagnostic::new(
-                ErrorCode::InvalidLinkIdentifier,
+                DiagnosticCode::InvalidLinkIdentifier,
                 format!("Invalid @link url \"{url}\": {why}"),
             )
         })?;
@@ -162,7 +162,7 @@ pub struct Link {
 impl Link {
     /// Parse a `@link` application from its AST directive.
     pub fn from_directive(directive: &ast::Directive) -> Result<Self, Diagnostic> {
-        let usage = |msg: String| Diagnostic::new(ErrorCode::InvalidLinkDirectiveUsage, msg);
+        let usage = |msg: String| Diagnostic::new(DiagnosticCode::InvalidLinkDirectiveUsage, msg);
         let mut url = None;
         let mut alias = None;
         let mut imports = Vec::new();
@@ -374,7 +374,7 @@ pub(crate) const fn classify_application(is_link_name: bool, url: UrlKind) -> Ap
 #[derive(Debug, Clone, Default)]
 pub struct Links {
     /// The local name of the link directive (normally `link`).
-    pub directive_name: String,
+    pub link_directive_name: String,
     /// The parsed links in source order.
     pub links: Vec<Link>,
 }
@@ -386,7 +386,7 @@ impl Links {
     /// with `as:` (`@mylink(url: ".../link/v1.0", as: "mylink")`); the
     /// application that links the link spec must already use that name.
     /// An application of the link or federation spec under any other name is
-    /// reported as [`ErrorCode::InvalidLinkDirectiveUsage`].
+    /// reported as [`DiagnosticCode::InvalidLinkDirectiveUsage`].
     pub fn collect(docs: &[ast::Document], diagnostics: &mut Vec<Diagnostic>) -> Self {
         let schema_directives = || {
             docs.iter().flat_map(|doc| {
@@ -451,13 +451,13 @@ impl Links {
         }
 
         Self {
-            directive_name,
+            link_directive_name: directive_name,
             links,
         }
     }
 
-    /// The link for `identity`, if linked.
-    pub fn find(&self, identity: &str) -> impl Iterator<Item = &Link> {
+    /// Return an iterator over all links matching `identity`, in source order.
+    pub fn links_for(&self, identity: &str) -> impl Iterator<Item = &Link> {
         self.links
             .iter()
             .filter(move |l| l.url.identity == identity)
@@ -497,7 +497,7 @@ fn misnamed(dir: &ast::Directive, url: &str, kind: UrlKind, link_name: &str) -> 
              @{link_name}"
         )
     };
-    Diagnostic::new(ErrorCode::InvalidLinkDirectiveUsage, message)
+    Diagnostic::new(DiagnosticCode::InvalidLinkDirectiveUsage, message)
 }
 
 /// `true` if `s` is a valid GraphQL name (`/[_A-Za-z][_0-9A-Za-z]*/`).

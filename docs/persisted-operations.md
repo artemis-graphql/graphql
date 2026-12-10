@@ -19,11 +19,11 @@ subscriptions).
 
 ## Automatic Persisted Queries (APQ)
 
-Enable APQ on `ServerBuilder` with `automatic_persisted_queries(ApqConfig)`:
+Enable APQ on `ServerBuilder` with `apq(ApqConfig)`:
 
 ```rust
 use artemis_server::{
-    ApqConfig, OrderedMap, PERSISTED_QUERY_NOT_FOUND_CODE, Request, Server, Value, sha256_hex,
+    ApqConfig, OrderedMap, Request, Server, Value, codes, sha256_hex,
 };
 
 let server = Server::builder()
@@ -32,7 +32,7 @@ let server = Server::builder()
         let name: String = ctx.arg("name")?;
         Ok(format!("Hello, {name}!"))
     })
-    .automatic_persisted_queries(
+    .apq(
         ApqConfig::new()
             .max_entries(1_024)
             .max_bytes(4 * 1024 * 1024)
@@ -61,7 +61,7 @@ rt.block_on(async {
     let miss = server.execute(Request::new("").extensions(apq_ext())).await;
     assert_eq!(
         miss.errors[0].extensions.get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_FOUND_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_FOUND))
     );
 
     // 2. Client retries with query + hash -> verified, validated, registered, executed.
@@ -122,8 +122,7 @@ implementation:
 
 ```rust
 use artemis_server::{
-    OperationManifest, PERSISTED_QUERY_NOT_IN_LIST_CODE, PERSISTED_QUERY_ONLY_CODE, Request,
-    Server, TrustedOperationsConfig, Value,
+    OperationManifest, Request, Server, TrustedOperationsConfig, Value, codes,
 };
 
 let mut manifest = OperationManifest::new();
@@ -146,14 +145,14 @@ rt.block_on(async {
     let refused = server.execute(Request::new("{ secret }")).await;
     assert_eq!(
         refused.errors[0].extensions.get("code"),
-        Some(&Value::from(PERSISTED_QUERY_ONLY_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_ONLY))
     );
 
     // Unknown ID returns a static error without echoing the ID.
     let unknown = server.execute(Request::new("").document_id("unknown")).await;
     assert_eq!(
         unknown.errors[0].extensions.get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_IN_LIST_CODE))
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_IN_LIST))
     );
 
     // Allowed operation succeeds via `documentId` (bare hex or GraphQL-over-HTTP
@@ -191,7 +190,7 @@ Allow-list mode cannot be combined with APQ; `ServerBuilder::build` rejects
 that combination at startup with `DiagnosticCode::InvalidPersistedOperations`.
 If you want pre-registered operations *and* dynamic APQ during a migration, use
 `TrustedOperationsConfig::permissive` together with
-`automatic_persisted_queries`.
+`apq`.
 
 ## Security properties
 
@@ -199,7 +198,7 @@ If you want pre-registered operations *and* dynamic APQ during a migration, use
 |---|---|
 | **Hash verification before parsing** | APQ verifies `sha256(query) == sha256Hash` in constant time in `on_request_start` before parsing begins. |
 | **Registration only after validation** | APQ admits an entry in `wrap_validate` only after parsing, built-in GraphQL validation, `MaxDepthInstrumentation` / `MaxComplexityInstrumentation`, custom `PerRequest` validation hooks, and the built-in `max_depth` guard all succeed (and never when `ExecutionRequest::validate` is `false`). |
-| **Bounded APQ memory & flood resistance** | By default APQ uses its own bounded `DocumentCache` (`max_entries`, `max_bytes`, `max_document_bytes`) with TinyLFU doorkeeper + Count-Min Sketch + CLOCK eviction. One-shot registration floods stop at the doorkeeper without evicting hot APQ entries, and normal non-APQ queries cannot evict APQ entries (use `ApqConfig::with_shared_cache` to opt into a single shared budget). |
+| **Bounded APQ memory & flood resistance** | By default APQ uses its own bounded `DocumentCache` (`max_entries`, `max_bytes`, `max_document_bytes`) with TinyLFU doorkeeper + Count-Min Sketch + CLOCK eviction. One-shot registration floods stop at the doorkeeper without evicting hot APQ entries, and normal non-APQ queries cannot evict APQ entries (use `ApqConfig::shared_cache` to opt into a single shared budget). |
 | **Un-evictable trusted store** | `OperationManifest` entries and their lazily validated `Arc<ast::Document>` ASTs live in a fixed-size, server-local table (`OnceLock` per manifest entry) that client traffic can never evict. Custom `OperationStore` backends are never mutated or evicted by Artemis. |
 | **Minimal error surface** | In allow-list mode, unknown and malformed IDs return the same static `PersistedQueryNotFound` (`PERSISTED_QUERY_NOT_IN_LIST`) error without echoing the ID, store size, or lookup details. Any request carrying a `query` returns `PersistedQueryOnly` before inspecting the store. |
 | **Per-request validation & depth guard** | Following `ValidationCacheability`, custom `PerRequest` validation hooks (the default) and `ServerBuilder::max_depth` still run on every APQ and trusted-store hit. |

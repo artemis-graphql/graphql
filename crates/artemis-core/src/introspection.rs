@@ -483,7 +483,7 @@ pub(crate) fn resolve_introspection_field(
         if field_name == "__type" {
             let name = arguments.get("name").and_then(Value::as_str);
             return Some(match name {
-                Some(n) if schema.get_type(n).is_some() => named_type_descriptor(n),
+                Some(n) if schema.type_def(n).is_some() => named_type_descriptor(n),
                 _ => Value::Null,
             });
         }
@@ -564,7 +564,7 @@ fn resolve_type_field(
     let Some(type_name) = map.get("__name").and_then(Value::as_str) else {
         return Value::Null;
     };
-    let Some(ty) = schema.get_type(type_name) else {
+    let Some(ty) = schema.type_def(type_name) else {
         return Value::Null;
     };
 
@@ -670,7 +670,7 @@ fn resolve_field_meta(
         return Value::Null;
     };
     let Some(def) = schema
-        .get_type(owner)
+        .type_def(owner)
         .and_then(TypeDef::fields)
         .and_then(|fields| fields.get(fname))
     else {
@@ -719,7 +719,7 @@ fn resolve_directive_meta(
     else {
         return Value::Null;
     };
-    let Some(def) = schema.get_directive(dir_name) else {
+    let Some(def) = schema.directive(dir_name) else {
         return Value::Null;
     };
     let include_deprecated = arguments
@@ -776,7 +776,7 @@ impl<'a> IntrospectionTarget<'a> {
     #[inline]
     pub(crate) fn from_type_ref(schema: &'a Schema, ty: &'a TypeRef) -> Option<Self> {
         match ty {
-            TypeRef::Named(name) => schema.get_type(name).map(Self::NamedType),
+            TypeRef::Named(name) => schema.type_def(name).map(Self::NamedType),
             TypeRef::List(_) | TypeRef::NonNull(_) => Some(Self::TypeRef(ty)),
         }
     }
@@ -823,12 +823,12 @@ pub(crate) struct IntroSchemaObjs<'a> {
 impl<'a> IntroSchemaObjs<'a> {
     pub(crate) fn from_schema(schema: &'a Schema) -> Option<Self> {
         Some(Self {
-            schema: schema.get_type("__Schema")?.as_object()?,
-            ty: schema.get_type("__Type")?.as_object()?,
-            field: schema.get_type("__Field")?.as_object()?,
-            input_value: schema.get_type("__InputValue")?.as_object()?,
-            enum_value: schema.get_type("__EnumValue")?.as_object()?,
-            directive: schema.get_type("__Directive")?.as_object()?,
+            schema: schema.type_def("__Schema")?.as_object()?,
+            ty: schema.type_def("__Type")?.as_object()?,
+            field: schema.type_def("__Field")?.as_object()?,
+            input_value: schema.type_def("__InputValue")?.as_object()?,
+            enum_value: schema.type_def("__EnumValue")?.as_object()?,
+            directive: schema.type_def("__Directive")?.as_object()?,
         })
     }
 

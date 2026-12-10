@@ -129,8 +129,8 @@ fn builder() -> ServerBuilder {
         .query("nonNull", |_| -> Result<i64, Error> {
             Err(ShopError::Unauthorized)?
         })
-        .map_error::<ShopError>()
-        .error_mapper(|e: &DbError| {
+        .map_error_impl::<ShopError>()
+        .map_error(|e: &DbError| {
             FieldError::new("The database is busy")
                 .with_extension("code", Value::from("DB_BUSY"))
                 .with_extension("detail", Value::from(e.query.len().to_string()))
@@ -249,7 +249,9 @@ fn errors_below_a_field_and_null_propagation() {
 #[test]
 fn transports_map_their_own_errors_consistently() {
     let server = builder().build().unwrap();
-    let e = server.map_error(Error::from(DbError { query: "x" }));
+    let e = server
+        .error_policy()
+        .map(Error::from(DbError { query: "x" }));
     assert_eq!(code(&e), Some("DB_BUSY"));
     assert!(!server.error_policy().exposes_internal_errors());
 }

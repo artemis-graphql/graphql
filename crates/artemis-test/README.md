@@ -2,7 +2,7 @@
 
 Test helpers for Artemis subgraphs: an in-process request builder with
 assertions and typed extraction, federation helpers, deterministic stream
-collection, incremental payload merging, and (features `axum`, `ws`)
+collection, incremental payload merging, and (features `http`, `ws`)
 in-process HTTP, SSE, multipart and WebSocket clients.
 
 Part of [Artemis](https://github.com/artemis-graphql/graphql), a Rust GraphQL

@@ -22,6 +22,7 @@
 
 #![allow(dead_code, unreachable_pub)]
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -32,8 +33,9 @@ use std::task::{Context, Poll, Waker};
 use artemis_core::incremental::__private::{FastPath, IncrementalPathProbe};
 use artemis_core::incremental::{ItemStream, item_stream};
 use artemis_core::{
-    ExecutionRequest, ExecutionResponse, FieldError, OrderedMap, ResolveContext, ScalarCoercer,
-    Schema, SchemaBuilder, Stream, Value,
+    ExecutionRequest, ExecutionResponse, FieldError, FieldInstrumentationContext, Instrumentation,
+    InstrumentationPhases, ObjectField, OrderedMap, ResolveContext, ScalarCoercer, Schema,
+    SchemaBuilder, Stream, TypedObject, Value,
 };
 
 /// Ticks after which a run is declared stuck.
@@ -47,9 +49,28 @@ pub struct World {
     live: Arc<AtomicIsize>,
     /// Resolver calls (field resolvers and list streams).
     calls: Arc<AtomicUsize>,
+    /// When `true`, resolvers rebuild returned objects through [`Value::object`]
+    /// so every resolved value is a fresh uniquely-owned `SharedSlice` (or
+    /// `Hashed` when `> 12` fields).
+    reshape_resolver_outputs: bool,
 }
 
 impl World {
+    pub fn with_reshape(reshape_resolver_outputs: bool) -> Self {
+        Self {
+            reshape_resolver_outputs,
+            ..Self::default()
+        }
+    }
+
+    fn maybe_reshape(&self, v: Value) -> Value {
+        if self.reshape_resolver_outputs {
+            reshape(&v)
+        } else {
+            v
+        }
+    }
+
     fn now(&self) -> usize {
         self.clock.load(Ordering::SeqCst)
     }
@@ -109,6 +130,61 @@ impl Future for Gate {
     }
 }
 
+/// No-op field-callback instrumentation that forces `execute` onto the
+/// general path (`has_field_callbacks == true`) as a differential reference.
+pub struct NoopFieldCallbacks;
+
+impl Instrumentation for NoopFieldCallbacks {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn on_field_start(
+        &self,
+        _ctx: &FieldInstrumentationContext<'_>,
+    ) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+}
+
+/// Dynamic [`TypedObject`] backed by an [`OrderedMap`] for differential testing
+/// of `Value::Typed` parents against `Value::Object` shapes.
+pub struct DynamicTypedObject {
+    type_name: &'static str,
+    fields: OrderedMap<String, Value>,
+}
+
+impl DynamicTypedObject {
+    pub fn into_arc(
+        type_name: &'static str,
+        fields: OrderedMap<String, Value>,
+    ) -> Arc<dyn TypedObject> {
+        Arc::new(Self { type_name, fields })
+    }
+}
+
+impl TypedObject for DynamicTypedObject {
+    fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        self.fields.get(name).map(ObjectField::Value)
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        self.fields.clone()
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 fn str_of(v: &Value) -> Option<&str> {
     match v {
         Value::String(s) => Some(s.as_str()),
@@ -120,6 +196,28 @@ fn obj_get<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
     match v {
         Value::Object(map) => map.get(key),
         _ => None,
+    }
+}
+
+fn parent_field_owned(v: &Value, key: &str) -> Value {
+    match v {
+        Value::Object(map) => map.get(key).cloned().unwrap_or(Value::Null),
+        Value::Typed(obj) => obj.field(key).map_or(Value::Null, ObjectField::into_value),
+        _ => Value::Null,
+    }
+}
+
+/// Deep-rebuild every object through [`Value::object`] (producing fresh
+/// `SharedSlice` / `Hashed` maps instead of JSON-decoded `Linear` maps).
+pub fn reshape(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let pairs: Vec<(String, Value)> =
+                map.iter().map(|(k, v)| (k.clone(), reshape(v))).collect();
+            Value::object(pairs)
+        }
+        Value::List(items) => Value::List(items.iter().map(reshape).collect()),
+        other => other.clone(),
     }
 }
 
@@ -146,13 +244,11 @@ fn delayed(v: Value) -> (usize, Value) {
 }
 
 fn own_value(ctx: &ResolveContext<'_>) -> Value {
-    obj_get(ctx.parent, &ctx.field_def.name)
-        .cloned()
-        .unwrap_or(Value::Null)
+    parent_field_owned(ctx.parent, &ctx.field_def.name)
 }
 
 fn world(ctx: &ResolveContext<'_>) -> World {
-    ctx.data::<World>()
+    ctx.data_opt::<World>()
         .cloned()
         .expect("every request has a World")
 }
@@ -182,7 +278,7 @@ impl Stream for GatedItems {
         }
         let entry = self.entries.pop_front().expect("checked");
         let (_, v) = delayed(entry);
-        Poll::Ready(Some(interpret(v)))
+        Poll::Ready(Some(interpret(v).map(|val| self.world.maybe_reshape(val))))
     }
 }
 
@@ -238,16 +334,16 @@ pub fn wire(
             let w = world(&ctx);
             w.calls.fetch_add(1, Ordering::SeqCst);
             let (_, v) = delayed(own_value(&ctx));
-            interpret(v)
+            interpret(v).map(|val| w.maybe_reshape(val))
         }),
         Kind::Async => builder.async_resolver(type_name, field_name, |ctx| {
             let w = world(&ctx);
             w.calls.fetch_add(1, Ordering::SeqCst);
             let (at, v) = delayed(own_value(&ctx));
-            let gate = Gate::new(w, at);
+            let gate = Gate::new(w.clone(), at);
             async move {
                 gate.await;
-                interpret(v)
+                interpret(v).map(|val| w.maybe_reshape(val))
             }
         }),
         Kind::AsyncList => builder.sync_list_stream(type_name, field_name, |ctx| {
@@ -381,7 +477,20 @@ pub fn run(
     mode: Mode,
     stop_after: Option<usize>,
 ) -> (Trace, Arc<IncrementalPathProbe>) {
-    let world = World::default();
+    run_shaped(schema, case, force_general, mode, stop_after, false)
+}
+
+/// Like [`run`], with optional reshaping of resolver outputs through
+/// [`Value::object`].
+pub fn run_shaped(
+    schema: &Schema,
+    case: &Case,
+    force_general: bool,
+    mode: Mode,
+    stop_after: Option<usize>,
+    reshape_resolver_outputs: bool,
+) -> (Trace, Arc<IncrementalPathProbe>) {
+    let world = World::with_reshape(reshape_resolver_outputs);
     if mode == Mode::Lazy {
         world.clock.store(MAX_TICKS / 2, Ordering::SeqCst);
     }

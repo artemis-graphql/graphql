@@ -24,7 +24,7 @@ use artemis_server::{Error, Request, Response, Server, ServerBuilder, Value};
 
 /// The benchmarked schema: root fields with arguments and input objects,
 /// injected data, async dataloader-backed fields, parent-field resolvers,
-/// a dataloader-backed entity, and two async lists (a root one with sync
+/// a dataloader-backed entity, and two list streams (a root one with sync
 /// setup, a per-parent one with async setup).
 pub const SDL: &str = r#"
 extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
@@ -383,20 +383,20 @@ impl Workload {
                 incremental: false,
             },
             Self {
-                name: "async list (collected)",
+                name: "list stream (collected)",
                 query: "{ productStream(first: 100) { id name } }".into(),
                 viewer: false,
                 incremental: false,
             },
             Self {
-                name: "async list (@stream)",
+                name: "list stream (@stream)",
                 query: "{ productStream(first: 100) @stream(initialCount: 10) { id name } }"
                     .into(),
                 viewer: false,
                 incremental: true,
             },
             Self {
-                name: "async list per parent (async)",
+                name: "list stream per parent (async)",
                 query: "{ products(first: 20) { related(first: 5) { id } } }".into(),
                 viewer: false,
                 incremental: false,

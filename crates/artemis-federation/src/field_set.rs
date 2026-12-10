@@ -7,7 +7,7 @@ use std::fmt;
 use artemis_core::{FieldDef, OrderedMap, Schema, TypeDef, Value};
 use artemis_parser as ast;
 
-use crate::error::{Diagnostic, ErrorCode};
+use crate::error::{Diagnostic, DiagnosticCode};
 
 /// A parsed field set such as `"sku variation { id }"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +50,11 @@ pub enum FieldSetUsage {
 }
 
 impl FieldSetUsage {
-    const fn invalid_code(self) -> ErrorCode {
+    const fn invalid_code(self) -> DiagnosticCode {
         match self {
-            Self::Key => ErrorCode::KeyInvalidFields,
-            Self::Requires => ErrorCode::RequiresInvalidFields,
-            Self::Provides => ErrorCode::ProvidesInvalidFields,
+            Self::Key => DiagnosticCode::KeyInvalidFields,
+            Self::Requires => DiagnosticCode::RequiresInvalidFields,
+            Self::Provides => DiagnosticCode::ProvidesInvalidFields,
         }
     }
 
@@ -162,7 +162,7 @@ impl FieldSet {
         if count_flat_field_names(source) == 0 {
             return false;
         }
-        let Some(parent) = schema.get_type(parent_type) else {
+        let Some(parent) = schema.type_def(parent_type) else {
             out.push(Diagnostic::new(
                 usage.invalid_code(),
                 format!("{context}: unknown type \"{parent_type}\""),
@@ -207,7 +207,7 @@ impl FieldSet {
         context: &dyn fmt::Display,
         out: &mut Vec<Diagnostic>,
     ) {
-        let Some(parent) = schema.get_type(parent_type) else {
+        let Some(parent) = schema.type_def(parent_type) else {
             out.push(Diagnostic::new(
                 usage.invalid_code(),
                 format!("{context}: unknown type \"{parent_type}\""),
@@ -421,7 +421,7 @@ struct Validator<'a> {
 }
 
 impl Validator<'_> {
-    fn err(&self, out: &mut Vec<Diagnostic>, code: ErrorCode, msg: impl fmt::Display) {
+    fn err(&self, out: &mut Vec<Diagnostic>, code: DiagnosticCode, msg: impl fmt::Display) {
         out.push(Diagnostic::new(
             code,
             format!(
@@ -453,9 +453,9 @@ impl Validator<'_> {
                 } => {
                     let target = match type_condition {
                         None => parent,
-                        Some(cond) => match self.schema.get_type(cond) {
+                        Some(cond) => match self.schema.type_def(cond) {
                             Some(t) if t.is_composite_type() => {
-                                if !self.schema.do_types_overlap(parent.name(), cond) {
+                                if !self.schema.types_overlap(parent.name(), cond) {
                                     self.err(
                                         out,
                                         self.usage.invalid_code(),
@@ -514,7 +514,7 @@ impl Validator<'_> {
         };
         if has_arguments {
             let code = match self.usage {
-                FieldSetUsage::Key => ErrorCode::KeyFieldsHasArgs,
+                FieldSetUsage::Key => DiagnosticCode::KeyFieldsHasArgs,
                 _ => invalid,
             };
             self.err(
@@ -528,7 +528,7 @@ impl Validator<'_> {
         } else if !field.arguments.is_empty() && self.usage == FieldSetUsage::Key {
             self.err(
                 out,
-                ErrorCode::KeyFieldsHasArgs,
+                DiagnosticCode::KeyFieldsHasArgs,
                 format_args!(
                     "field \"{}.{name}\" cannot be included because it has arguments",
                     parent.name()
@@ -537,8 +537,8 @@ impl Validator<'_> {
         }
         if depth == 0 && self.require_external && !(self.is_external)(parent, field) {
             let code = match self.usage {
-                FieldSetUsage::Requires => ErrorCode::RequiresFieldsMissingExternal,
-                FieldSetUsage::Provides => ErrorCode::ProvidesFieldsMissingExternal,
+                FieldSetUsage::Requires => DiagnosticCode::RequiresFieldsMissingExternal,
+                FieldSetUsage::Provides => DiagnosticCode::ProvidesFieldsMissingExternal,
                 FieldSetUsage::Key => invalid,
             };
             self.err(
@@ -552,13 +552,13 @@ impl Validator<'_> {
                 ),
             );
         }
-        let Some(target) = self.schema.get_type(field.ty.named_type()) else {
+        let Some(target) = self.schema.type_def(field.ty.type_name()) else {
             return;
         };
         if self.usage == FieldSetUsage::Key && target.is_abstract_type() {
             self.err(
                 out,
-                ErrorCode::KeyFieldsSelectInvalidType,
+                DiagnosticCode::KeyFieldsSelectInvalidType,
                 format_args!(
                     "field \"{}.{name}\" is a {} type which is not allowed in @key",
                     parent.name(),

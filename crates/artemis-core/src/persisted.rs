@@ -45,7 +45,7 @@ use artemis_parser as ast;
 
 use crate::cache::{DocumentCache, DocumentCacheConfig};
 use crate::depth::measure_document_depth;
-use crate::error::GraphQLError;
+use crate::error::{GraphQLError, codes};
 use crate::executor::ExecutionResponse;
 use crate::instrumentation::{
     Instrumentation, InstrumentationPhases, NextParse, NextValidate, ParseContext, ParseResult,
@@ -53,7 +53,7 @@ use crate::instrumentation::{
 };
 use crate::json;
 use crate::map::OrderedMap;
-use crate::sha256::{ct_eq_digest, parse_sha256_hex_fast as parse_sha256_hex, sha256, sha256_hex};
+use crate::sha256::{ct_eq_digest, decode_hex, sha256, sha256_hex};
 use crate::value::Value;
 
 /// Supported APQ protocol version (`1`).
@@ -68,20 +68,11 @@ pub const APOLLO_MANIFEST_VERSION: i64 = 1;
 /// Error message for an unknown APQ hash or unlisted persisted operation.
 pub const PERSISTED_QUERY_NOT_FOUND_MESSAGE: &str = "PersistedQueryNotFound";
 
-/// Extension `code` for an APQ cache miss (triggers client retry with query text).
-pub const PERSISTED_QUERY_NOT_FOUND_CODE: &str = "PERSISTED_QUERY_NOT_FOUND";
-
 /// Error message when persisted queries / APQ are not supported by the server.
 pub const PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE: &str = "PersistedQueryNotSupported";
 
-/// Extension `code` when persisted queries / APQ are not supported by the server.
-pub const PERSISTED_QUERY_NOT_SUPPORTED_CODE: &str = "PERSISTED_QUERY_NOT_SUPPORTED";
-
 /// Error message when a client-supplied `sha256Hash` does not match `query`.
 pub const PERSISTED_QUERY_HASH_MISMATCH_MESSAGE: &str = "provided sha does not match query";
-
-/// Extension `code` when a client-supplied `sha256Hash` does not match `query`.
-pub const PERSISTED_QUERY_HASH_MISMATCH_CODE: &str = "PERSISTED_QUERY_HASH_MISMATCH";
 
 /// Error message when `extensions.persistedQuery.version` is not `1`.
 pub const PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE: &str = "Unsupported persisted query version";
@@ -89,27 +80,16 @@ pub const PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE: &str = "Unsupported persi
 /// Error message when an allow-list server rejects an arbitrary query document.
 pub const PERSISTED_QUERY_ONLY_MESSAGE: &str = "PersistedQueryOnly";
 
-/// Extension `code` when an allow-list server rejects an arbitrary query document.
-pub const PERSISTED_QUERY_ONLY_CODE: &str = "PERSISTED_QUERY_ONLY";
-
-/// Extension `code` when an operation ID is not found in a trusted store (and
-/// APQ is disabled).
-pub const PERSISTED_QUERY_NOT_IN_LIST_CODE: &str = "PERSISTED_QUERY_NOT_IN_LIST";
-
 /// Error message when both an operation ID and a query body are sent while APQ
 /// is disabled.
 pub const CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE: &str =
     "Sending a persisted query ID and a body in the same request is disallowed";
 
-/// Extension `code` when both an operation ID and a query body are sent while
-/// APQ is disabled.
-pub const CANNOT_SEND_PQ_ID_AND_BODY_CODE: &str = "CANNOT_SEND_PQ_ID_AND_BODY";
-
 /// Build the standard `PersistedQueryNotFound` APQ miss response.
 pub fn persisted_query_not_found_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new(PERSISTED_QUERY_NOT_FOUND_MESSAGE)
-            .with_extension("code", Value::from(PERSISTED_QUERY_NOT_FOUND_CODE)),
+            .with_extension("code", Value::from(codes::PERSISTED_QUERY_NOT_FOUND)),
     ])
 }
 
@@ -117,28 +97,28 @@ pub fn persisted_query_not_found_response() -> ExecutionResponse {
 pub fn persisted_query_not_supported_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new(PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE)
-            .with_extension("code", Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE)),
+            .with_extension("code", Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
     ])
 }
 
 fn persisted_query_not_in_list_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new(PERSISTED_QUERY_NOT_FOUND_MESSAGE)
-            .with_extension("code", Value::from(PERSISTED_QUERY_NOT_IN_LIST_CODE)),
+            .with_extension("code", Value::from(codes::PERSISTED_QUERY_NOT_IN_LIST)),
     ])
 }
 
 fn persisted_query_only_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new(PERSISTED_QUERY_ONLY_MESSAGE)
-            .with_extension("code", Value::from(PERSISTED_QUERY_ONLY_CODE)),
+            .with_extension("code", Value::from(codes::PERSISTED_QUERY_ONLY)),
     ])
 }
 
 fn hash_mismatch_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new(PERSISTED_QUERY_HASH_MISMATCH_MESSAGE)
-            .with_extension("code", Value::from(PERSISTED_QUERY_HASH_MISMATCH_CODE)),
+            .with_extension("code", Value::from(codes::PERSISTED_QUERY_HASH_MISMATCH)),
     ])
 }
 
@@ -151,14 +131,14 @@ fn unsupported_version_response() -> ExecutionResponse {
 fn cannot_send_id_and_body_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new(CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE)
-            .with_extension("code", Value::from(CANNOT_SEND_PQ_ID_AND_BODY_CODE)),
+            .with_extension("code", Value::from(codes::CANNOT_SEND_PQ_ID_AND_BODY)),
     ])
 }
 
 fn ambiguous_id_response() -> ExecutionResponse {
     ExecutionResponse::from_errors(vec![
         GraphQLError::new("Request must not specify both documentId and extensions.persistedQuery")
-            .with_extension("code", Value::from("BAD_REQUEST")),
+            .with_extension("code", Value::from(codes::BAD_REQUEST)),
     ])
 }
 
@@ -343,13 +323,13 @@ impl OperationManifest {
     }
 
     /// Chainable version of [`OperationManifest::insert`].
-    pub fn with_operation(mut self, id: impl Into<String>, body: impl Into<String>) -> Self {
+    pub fn operation(mut self, id: impl Into<String>, body: impl Into<String>) -> Self {
         self.insert(id, body);
         self
     }
 
     /// Chainable version of [`OperationManifest::insert_hashed`].
-    pub fn with_hashed_operation(mut self, body: impl Into<String>) -> Self {
+    pub fn hashed_operation(mut self, body: impl Into<String>) -> Self {
         self.insert_hashed(body);
         self
     }
@@ -615,7 +595,7 @@ impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for OperationManifes
 ///   admission without evicting hot APQ entries, and
 /// - normal non-APQ traffic and APQ traffic do not compete for eviction slots.
 ///
-/// Call [`ApqConfig::with_shared_cache`] to share an explicit
+/// Call [`ApqConfig::shared_cache`] to share an explicit
 /// `Arc<DocumentCache>` (for example the server's document cache) if you prefer
 /// a single combined memory cap.
 #[derive(Debug, Clone)]
@@ -667,12 +647,12 @@ impl ApqConfig {
 
     /// Store APQ registrations in a caller-supplied shared [`DocumentCache`]
     /// instead of allocating a dedicated APQ cache.
-    pub fn with_shared_cache(mut self, cache: Arc<DocumentCache>) -> Self {
+    pub fn shared_cache(mut self, cache: Arc<DocumentCache>) -> Self {
         self.shared_cache = Some(cache);
         self
     }
 
-    /// The configured cache bounds (ignored when [`Self::with_shared_cache`] is
+    /// The configured cache bounds (ignored when [`Self::shared_cache`] is
     /// set).
     pub const fn bounds(&self) -> DocumentCacheConfig {
         self.cache_config
@@ -776,7 +756,7 @@ struct CachedManifestEntry {
     /// Pre-wrapped `PARSE`-only instrumentation slice returning
     /// `ParseResult::validated(doc)` so `artemis-server` can serve manifest
     /// hits on the unboxed fast path with zero per-request `Arc`/`Vec`
-    /// allocations via `ExecutionRequest::with_shared_instrumentations`.
+    /// allocations via `ExecutionRequest::shared_instrumentations`.
     parse_hit: Arc<[Arc<dyn Instrumentation>]>,
 }
 
@@ -944,7 +924,7 @@ fn parse_persisted_query_ext(extensions: &OrderedMap<String, Value>) -> Persiste
 /// present, returning the bare 64-character hex string.
 fn strip_sha256_prefix(id: &str) -> Option<&str> {
     let hex = id.strip_prefix("sha256:")?;
-    parse_sha256_hex(hex).map(|_| hex)
+    decode_hex(hex).map(|_| hex)
 }
 
 /// Persisted operations [`Instrumentation`] supporting Automatic Persisted
@@ -1085,7 +1065,7 @@ impl PersistedOperations {
                 return Some(op);
             }
             if let Some(apq) = &self.apq
-                && let Some(digest) = parse_sha256_hex(id)
+                && let Some(digest) = decode_hex(id)
                 && let Some(doc) = apq.peek_by_sha256(&digest)
             {
                 return Some(StoredOperation::Validated(doc));
@@ -1291,7 +1271,7 @@ impl PersistedOperations {
                     }
                     // Fall back to bounded APQ cache if enabled.
                     if let Some(apq) = &self.apq {
-                        if let Some(digest) = parse_sha256_hex(id)
+                        if let Some(digest) = decode_hex(id)
                             && let Some(doc) = apq.get_by_sha256(&digest)
                         {
                             return StartAction::ValidatedDocHit(doc);
@@ -1305,7 +1285,7 @@ impl PersistedOperations {
                 let Some(apq) = &self.apq else {
                     return StartAction::Respond(cannot_send_id_and_body_response());
                 };
-                let Some(provided_digest) = parse_sha256_hex(id) else {
+                let Some(provided_digest) = decode_hex(id) else {
                     return StartAction::Respond(hash_mismatch_response());
                 };
                 let computed = sha256(query.as_bytes());

@@ -18,7 +18,7 @@ use crate::context::{
     RecycleScope, RequestExtensions, RequestScope, ScopeGuard, Shared, take_spare_scope,
     thread_inst_stripe,
 };
-use crate::error::{Error, ErrorPolicy};
+use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 
@@ -54,7 +54,7 @@ pub struct Request {
     /// The operation types this request may run (default
     /// [`OperationTypes::ALL`]): an operation of another type is refused
     /// before it is validated or executed, with a request error coded
-    /// [`artemis_core::OPERATION_NOT_ALLOWED_CODE`], on every entry point
+    /// [`artemis_core::codes::OPERATION_NOT_ALLOWED`], on every entry point
     /// ([`Server::execute`], [`Server::subscribe`],
     /// [`Server::execute_incremental`]) and whatever resolved the document
     /// (`query` text, persisted operations, an instrumentation, a cache).
@@ -347,7 +347,7 @@ impl Server {
     ///
     /// A **subscription** operation is not executed: it returns a stream of
     /// responses, so the response is a request error (no `data`, message
-    /// [`artemis_core::SUBSCRIPTION_NEEDS_STREAM`]) telling the caller to use
+    /// [`artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE`]) telling the caller to use
     /// [`Server::subscribe`]. No subscribe resolver runs.
     ///
     /// The returned future is `Send` and does not depend on any async
@@ -508,7 +508,7 @@ impl Server {
     /// resolver error.
     ///
     /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
-    /// stream cancels all pending work at once, including async-list item
+    /// stream cancels all pending work at once, including list-stream item
     /// streams (registered by returning a [`stream::Stream`](crate::stream::Stream)
     /// from [`ServerBuilder::query`](crate::ServerBuilder::query),
     /// [`ServerBuilder::mutation`](crate::ServerBuilder::mutation), or
@@ -614,11 +614,11 @@ impl Server {
                     let stripe = thread_inst_stripe();
                     let shared_insts =
                         self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
-                    exec = exec.with_shared_instrumentations(Arc::clone(shared_insts));
+                    exec = exec.shared_instrumentations(Arc::clone(shared_insts));
                 }
             }
             ExecInstrumentations::Shared(insts) => {
-                exec = exec.with_shared_instrumentations(insts);
+                exec = exec.shared_instrumentations(insts);
             }
             ExecInstrumentations::Owned(insts) => {
                 exec.instrumentations = insts;
@@ -634,8 +634,7 @@ impl Server {
     }
 
     /// `true` if Apollo federated tracing (`ftv1`) was enabled via
-    /// [`ServerBuilder::federated_tracing`] or
-    /// [`ServerBuilder::federated_tracing_options`].
+    /// [`ServerBuilder::federated_tracing`].
     #[inline]
     pub fn has_federated_tracing(&self) -> bool {
         self.inner.pipeline.has_federated_tracing()
@@ -708,11 +707,5 @@ impl Server {
     /// `false`.
     pub fn handles_persisted_requests(&self) -> bool {
         self.inner.pipeline.handles_persisted_requests()
-    }
-
-    /// Map `error` to the GraphQL error clients would see (for transports
-    /// reporting their own failures consistently).
-    pub fn map_error(&self, error: Error) -> artemis_core::FieldError {
-        self.inner.shared.policy.map(error)
     }
 }

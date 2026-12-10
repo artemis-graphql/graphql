@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use artemis_parser as ast;
 
-use crate::error::{Diagnostic, ErrorCode};
+use crate::error::{Diagnostic, DiagnosticCode};
 use crate::link::{Link, Links, Version};
 
 /// The federation spec identity URL (without version).
@@ -190,7 +190,7 @@ impl FederationDirective {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FederationType {
-    /// `FieldSet` (`_FieldSet` in fed v1).
+    /// `FieldSet` (`_FieldSet` in federation v1).
     FieldSet,
     /// `Scope` (v2.5+).
     Scope,
@@ -296,11 +296,11 @@ impl FederationSpec {
     #[allow(clippy::too_many_lines)]
     pub fn from_links(links: &Links) -> Result<Self, Vec<Diagnostic>> {
         let mut diagnostics = Vec::new();
-        let mut fed_links = links.find(FEDERATION_SPEC_IDENTITY);
+        let mut fed_links = links.links_for(FEDERATION_SPEC_IDENTITY);
         let link = fed_links.next().cloned();
         if fed_links.next().is_some() {
             diagnostics.push(Diagnostic::new(
-                ErrorCode::DuplicateFederationLink,
+                DiagnosticCode::DuplicateFederationLink,
                 "The federation spec may only be @link-ed once",
             ));
         }
@@ -318,7 +318,7 @@ impl FederationSpec {
             return if diagnostics.is_empty() {
                 Ok(Self {
                     linkage: Linkage::V1,
-                    link_directive: links.directive_name.clone(),
+                    link_directive: links.link_directive_name.clone(),
                     directives,
                     types,
                 })
@@ -331,7 +331,7 @@ impl FederationSpec {
             Some(v) if v.major == 2 && v <= MAX_FEDERATION_VERSION => v,
             Some(v) => {
                 diagnostics.push(Diagnostic::new(
-                    ErrorCode::UnknownFederationLinkVersion,
+                    DiagnosticCode::UnknownFederationLinkVersion,
                     format!(
                         "Unsupported federation version {v}: supported versions are \
                          {MIN_FEDERATION_VERSION} to {MAX_FEDERATION_VERSION}"
@@ -341,7 +341,7 @@ impl FederationSpec {
             }
             None => {
                 diagnostics.push(Diagnostic::new(
-                    ErrorCode::UnknownFederationLinkVersion,
+                    DiagnosticCode::UnknownFederationLinkVersion,
                     format!("Federation @link url \"{}\" has no version", link.url.url),
                 ));
                 return Err(diagnostics);
@@ -366,7 +366,7 @@ impl FederationSpec {
                         }
                     }
                     Some(d) => diagnostics.push(Diagnostic::new(
-                        ErrorCode::UnknownFederationImport,
+                        DiagnosticCode::UnknownFederationImport,
                         format!(
                             "Cannot import \"{}\": it requires federation {} but the schema \
                              links federation {version}",
@@ -375,7 +375,7 @@ impl FederationSpec {
                         ),
                     )),
                     None => diagnostics.push(Diagnostic::new(
-                        ErrorCode::UnknownFederationImport,
+                        DiagnosticCode::UnknownFederationImport,
                         format!(
                             "Cannot import unknown element \"{}\" from federation {version}",
                             imp.name
@@ -394,7 +394,7 @@ impl FederationSpec {
                         }
                     }
                     Some(t) => diagnostics.push(Diagnostic::new(
-                        ErrorCode::UnknownFederationImport,
+                        DiagnosticCode::UnknownFederationImport,
                         format!(
                             "Cannot import \"{}\": it requires federation {} but the schema \
                              links federation {version}",
@@ -403,7 +403,7 @@ impl FederationSpec {
                         ),
                     )),
                     None => diagnostics.push(Diagnostic::new(
-                        ErrorCode::UnknownFederationImport,
+                        DiagnosticCode::UnknownFederationImport,
                         format!(
                             "Cannot import unknown element \"{}\" from federation {version}",
                             imp.name
@@ -442,7 +442,7 @@ impl FederationSpec {
 
         Ok(Self {
             linkage: Linkage::V2 { version, link },
-            link_directive: links.directive_name.clone(),
+            link_directive: links.link_directive_name.clone(),
             directives,
             types,
         })
@@ -457,7 +457,7 @@ impl FederationSpec {
     }
 
     /// `true` for federation v2 subgraphs (those that `@link` the federation spec).
-    pub const fn is_fed2(&self) -> bool {
+    pub const fn is_v2(&self) -> bool {
         matches!(self.linkage, Linkage::V2 { .. })
     }
 
@@ -494,7 +494,7 @@ impl FederationSpec {
     }
 
     /// If `local` is the bare spec name of a federation directive this
-    /// subgraph did not import (`@key` in a fed2 schema importing nothing),
+    /// subgraph did not import (`@key` in a federation v2 schema importing nothing),
     /// return that directive.
     pub fn unimported_spec_directive(&self, local: &str) -> Option<FederationDirective> {
         let d = FederationDirective::from_spec_name(local)?;
@@ -502,7 +502,7 @@ impl FederationSpec {
         (name != local).then_some(d)
     }
 
-    /// SDL definitions for the link spec (fed v2 only) and every federation
+    /// SDL definitions for the link spec (federation v2 only) and every federation
     /// directive and type of this version, skipping any name in `existing`
     /// (elements the user defined themselves).
     pub fn definitions_sdl(&self, existing: &HashSet<String>) -> String {
@@ -530,7 +530,7 @@ impl FederationSpec {
         mut has_type: impl FnMut(&str) -> bool,
         mut has_directive: impl FnMut(&str) -> bool,
     ) {
-        if self.is_fed2() {
+        if self.is_v2() {
             let ns = &self.link_directive;
             let (import_name, purpose_name) = if ns == "link" {
                 (
@@ -594,7 +594,7 @@ impl FederationSpec {
     ) {
         const TAG_LOCATIONS: &str = "FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION";
         const AUTH_LOCATIONS: &str = "FIELD_DEFINITION | OBJECT | INTERFACE | SCALAR | ENUM";
-        let fed2 = self.is_fed2();
+        let fed2 = self.is_v2();
         let ty = |t: FederationType| self.type_name(t).unwrap_or(t.spec_name());
         match d {
             FederationDirective::Key if fed2 => {
@@ -693,7 +693,7 @@ impl FederationSpec {
         };
         let mut count = 0usize;
 
-        if self.is_fed2() {
+        if self.is_v2() {
             let ns = &self.link_directive;
             let (import_name, purpose_name) = if ns == "link" {
                 (
@@ -733,7 +733,7 @@ impl FederationSpec {
         (existing, count)
     }
 
-    /// Append AST definitions for the link spec (fed v2 only) and every
+    /// Append AST definitions for the link spec (federation v2 only) and every
     /// federation directive and type of this version directly into `out`,
     /// skipping any user-defined elements recorded in `existing`.
     ///
@@ -839,7 +839,7 @@ impl FederationSpec {
             })
         };
 
-        if self.is_fed2() {
+        if self.is_v2() {
             let ns = &self.link_directive;
             let (import_name, purpose_name) = if ns == "link" {
                 (
@@ -914,7 +914,7 @@ impl FederationSpec {
             .type_name(FederationType::FieldSet)
             .unwrap_or("FieldSet");
         let version = self.version().unwrap_or(Version::new(1, 0));
-        let fed2 = self.is_fed2();
+        let fed2 = self.is_v2();
         let ty = |t: FederationType| self.type_name(t).unwrap_or(t.spec_name());
 
         for d in FederationDirective::ALL {

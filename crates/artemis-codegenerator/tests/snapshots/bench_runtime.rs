@@ -22,8 +22,8 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    AsFieldValue, AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, EntityCtx, Error,
-    FromValue, IntoEvent, IntoValue, ObjectField, OrderedMap, Registration, Representation,
+    AsFieldValue, AsyncEntityResolver, AsyncFieldResolver, AsyncStreamResolver, Ctx, EntityCtx,
+    Error, FromValue, IntoEvent, IntoValue, ObjectField, OrderedMap, Registration, Representation,
     ServerBuilder, StreamItem, TakeFieldValue, TypedObject, Value, codes, enum_value, input_field,
     input_field_or_else, input_object, stream::Stream, unknown_enum_value,
 };
@@ -45,7 +45,7 @@ pub enum ListingStatus {
 
 impl ListingStatus {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Draft => "DRAFT",
             Self::Active => "ACTIVE",
@@ -67,13 +67,13 @@ impl FromValue for ListingStatus {
 
 impl IntoValue for ListingStatus {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for ListingStatus {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -255,7 +255,7 @@ pub struct Listing {
     pub status: ListingStatus,
     /// The field `price`.
     pub price: i32,
-    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` key `authorId`).
+    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` name `authorId`).
     pub author_id: String,
 }
 
@@ -359,7 +359,7 @@ pub struct Product {
     pub name: String,
     /// The field `price`.
     pub price: i32,
-    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` key `authorId`).
+    /// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` name `authorId`).
     pub author_id: String,
 }
 
@@ -553,7 +553,7 @@ impl QueryProductStreamArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// Resolvers of `Listing`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Listing`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ListingResolvers {
     /// Resolves `Listing.summary: String!`.
     fn summary(&self, ctx: &Ctx<'_>, parent: &Listing) -> Result<String, Error>;
@@ -569,7 +569,7 @@ pub trait ListingResolvers {
     ) -> impl Future<Output = Result<Author, Error>> + Send;
 }
 
-/// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.label: String!`.
     fn label(&self, ctx: &Ctx<'_>, parent: &Product) -> Result<String, Error>;
@@ -581,7 +581,7 @@ pub trait ProductResolvers {
         parent: &Product,
     ) -> impl Future<Output = Result<Author, Error>> + Send;
 
-    /// Resolves `Product.related: [Product!]!` as an async list: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    /// Resolves `Product.related: [Product!]!` as a list stream: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
     fn related(
         &self,
         ctx: &Ctx<'_>,
@@ -618,7 +618,7 @@ pub trait QueryResolvers {
     /// Resolves `Query.viewer: String`.
     fn viewer(&self, ctx: &Ctx<'_>) -> Result<Option<String>, Error>;
 
-    /// Resolves `Query.productStream: [Product!]!` as an async list: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    /// Resolves `Query.productStream: [Product!]!` as a list stream: returns the stream of its items (`Product!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
     fn product_stream(
         &self,
         ctx: &Ctx<'_>,
@@ -710,124 +710,132 @@ input ListingFilter {
 "#)
 }
 
-/// Register the resolvers of [`ListingResolvers`] with `builder`.
-pub fn register_listing<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`ListingResolvers`] as a [`Registration`].
+pub fn register_listing<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: ListingResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Listing", "summary", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.summary(&ctx, ctx.parent::<Listing>()?)
-        })
-        .resolver("Listing", "badge", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.badge(&ctx, ctx.parent::<Listing>()?)
-        })
-        .resolver_impl("Listing", "author", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: ListingResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
-                type Output = Author;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
-                    let parent = ctx.parent::<Listing>()?;
-                    self.0.author(ctx, parent).await
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Listing", "summary", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.summary(&ctx, ctx.parent::<Listing>()?)
+            })
+            .resolver("Listing", "badge", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.badge(&ctx, ctx.parent::<Listing>()?)
+            })
+            .resolver_impl("Listing", "author", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: ListingResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
+                    type Output = Author;
+                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
+                        let parent = ctx.parent::<Listing>()?;
+                        self.0.author(ctx, parent).await
+                    }
                 }
-            }
-            __Handler(resolvers)
-        })
+                __Handler(resolvers)
+            })
+    }
 }
 
-/// Register the resolvers of [`ProductResolvers`] with `builder`.
-pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`ProductResolvers`] as a [`Registration`].
+pub fn register_product<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Product", "label", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.label(&ctx, ctx.parent::<Product>()?)
-        })
-        .resolver_impl("Product", "author", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: ProductResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
-                type Output = Author;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
-                    let parent = ctx.parent::<Product>()?;
-                    self.0.author(ctx, parent).await
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Product", "label", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.label(&ctx, ctx.parent::<Product>()?)
+            })
+            .resolver_impl("Product", "author", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: ProductResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
+                    type Output = Author;
+                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
+                        let parent = ctx.parent::<Product>()?;
+                        self.0.author(ctx, parent).await
+                    }
                 }
-            }
-            __Handler(Arc::clone(&resolvers))
-        })
-        .list_stream_impl("Product", "related", {
+                __Handler(Arc::clone(&resolvers))
+            })
+            .list_stream_impl("Product", "related", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: ProductResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                    async fn resolve(
+                        &self,
+                        ctx: &Ctx<'_>,
+                    ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
+                        let parent = ctx.parent::<Product>()?;
+                        let args = ProductRelatedArgs::from_ctx(ctx)?;
+                        self.0.related(ctx, parent, args).await
+                    }
+                }
+                __Handler(resolvers)
+            })
+    }
+}
+
+/// Register the resolvers of [`ProductEntity`] as a [`Registration`].
+pub fn register_product_entity<R>(resolvers: Arc<R>) -> impl Registration
+where
+    R: ProductEntity + Send + Sync + 'static,
+{
+    move |builder: ServerBuilder| {
+        builder.entity_impl("Product", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: ProductResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+            impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
+                type Output = Option<Product>;
                 async fn resolve(
                     &self,
-                    ctx: &Ctx<'_>,
-                ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
-                    let parent = ctx.parent::<Product>()?;
-                    let args = ProductRelatedArgs::from_ctx(ctx)?;
-                    self.0.related(ctx, parent, args).await
+                    ctx: &EntityCtx<'_>,
+                    representation: Representation,
+                ) -> Result<Option<Product>, Error> {
+                    let key = ProductKey::from_representation(&representation)?;
+                    self.0.resolve_reference(ctx, key).await
                 }
             }
             __Handler(resolvers)
         })
+    }
 }
 
-/// Register the resolvers of [`ProductEntity`] with `builder`.
-pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
-where
-    R: ProductEntity + Send + Sync + 'static,
-{
-    builder.entity_impl("Product", {
-        struct __Handler<__R>(Arc<__R>);
-        impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
-            type Output = Option<Product>;
-            async fn resolve(
-                &self,
-                ctx: &EntityCtx<'_>,
-                representation: Representation,
-            ) -> Result<Option<Product>, Error> {
-                let key = ProductKey::from_representation(&representation)?;
-                self.0.resolve_reference(ctx, key).await
-            }
-        }
-        __Handler(resolvers)
-    })
-}
-
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver_impl("Query", "product", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
-                type Output = Option<Product>;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
-                    let args = QueryProductArgs::from_ctx(ctx)?;
-                    self.0.product(ctx, args).await
+    move |builder: ServerBuilder| {
+        builder
+            .resolver_impl("Query", "product", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
+                    type Output = Option<Product>;
+                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
+                        let args = QueryProductArgs::from_ctx(ctx)?;
+                        self.0.product(ctx, args).await
+                    }
                 }
-            }
-            __Handler(Arc::clone(&resolvers))
-        })
-        .resolver("Query", "products", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "listings", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.listings(&ctx, QueryListingsArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "viewer", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.viewer(&ctx)
-        })
-        .resolver("Query", "productStream", move |ctx| {
-            resolvers.product_stream(&ctx, QueryProductStreamArgs::from_ctx(&ctx)?)
-        })
+                __Handler(Arc::clone(&resolvers))
+            })
+            .resolver("Query", "products", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "listings", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.listings(&ctx, QueryListingsArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "viewer", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.viewer(&ctx)
+            })
+            .resolver("Query", "productStream", move |ctx| {
+                resolvers.product_stream(&ctx, QueryProductStreamArgs::from_ctx(&ctx)?)
+            })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -838,11 +846,11 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_listing(Arc::clone(&resolvers), builder);
-        let builder = register_product(Arc::clone(&resolvers), builder);
-        let builder = register_product_entity(Arc::clone(&resolvers), builder);
-        register_query(resolvers, builder)
+        register_schema(builder)
+            .register(register_listing(Arc::clone(&resolvers)))
+            .register(register_product(Arc::clone(&resolvers)))
+            .register(register_product_entity(Arc::clone(&resolvers)))
+            .register(register_query(resolvers))
     }
 }
 

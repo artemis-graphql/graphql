@@ -6,13 +6,13 @@
 //! shape.
 //!
 //! Each row is generated, the builder calls the generated registration
-//! makes (`resolver`, `resolver_impl`, `default_resolver`, `entity`,
+//! makes (`resolver`, `resolver_impl`, `property_field`, `entity`,
 //! `entity_impl`, and `subscription` / `subscription_impl` for
 //! subscription root fields, `subscription_event` /
-//! `subscription_event_impl` for their per-event steps, `resolver` /
-//! `list_stream_impl` for async-list fields) are read from the code and made on a real
+//! `subscription_event_impl` for their event resolvers, `resolver` /
+//! `list_stream_impl` for list-stream fields) are read from the code and made on a real
 //! `ServerBuilder` with the same SDL and the default
-//! `ResolverRequirements`, and `build` must succeed: codegen and the
+//! `Requirements`, and `build` must succeed: codegen and the
 //! server never disagree about which resolvers are required. The row's
 //! outcome in the generated code (method or struct field, sync or async,
 //! return type) is checked against the model too.
@@ -48,14 +48,11 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| Ok(Value::Null));
     }
-    for a in calls(code, "subscription") {
+    for a in calls(code, "subscription")
+        .into_iter()
+        .chain(calls(code, "subscription_impl"))
+    {
         b = b.subscription(a[0].clone(), |_| {
-            Ok(artemis_server::stream::iter(Vec::<Value>::new()))
-        });
-    }
-    for a in calls(code, "subscription_impl") {
-        // `subscription_impl("Subscription", "f", ...)`
-        b = b.subscription(a[1].clone(), |_| {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
         });
     }
@@ -67,15 +64,15 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     {
         b = b.subscription_event(a[0].clone(), |_| Ok(Value::Null));
     }
-    // Async-list resolvers: the server checks the field is a list and not
+    // List-stream resolvers: the server checks the field is a list and not
     // of the subscription root.
     for a in calls(code, "list_stream_impl") {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| {
             Ok(artemis_server::stream::iter(Vec::<Value>::new()))
         });
     }
-    for a in calls(code, "default_resolver") {
-        b = b.default_resolver(a[0].clone(), a[1].clone());
+    for a in calls(code, "property_field") {
+        b = b.property_field(a[0].clone(), a[1].clone());
     }
     for a in calls(code, "entity")
         .into_iter()
@@ -169,8 +166,8 @@ impl Row {
         let coordinate = format!("{}.f", self.parent());
         match self.mode {
             Mode::None => Config::new(),
-            Mode::Resolve => Config::new().resolve(coordinate),
-            Mode::Async => Config::new().resolve_async(coordinate),
+            Mode::Resolve => Config::new().resolver(coordinate),
+            Mode::Async => Config::new().resolver_async(coordinate),
             Mode::Property => Config::new().property(coordinate),
             Mode::Stream => Config::new().list_stream(coordinate),
             Mode::StreamAsync => Config::new().list_stream_async(coordinate),
@@ -262,7 +259,7 @@ fn check(row: &Row) -> Option<String> {
     let Some((method, is_async, streamed)) = row.model() else {
         return match generated {
             Ok(_) => Some("accepted a configuration error".to_owned()),
-            // An async-list option on a field that is not a list (or of
+            // A list-stream option on a field that is not a list (or of
             // the subscription root) is located in the SDL.
             Err(e) if row.stream() => {
                 let d = &e.diagnostics[0];
@@ -279,8 +276,8 @@ fn check(row: &Row) -> Option<String> {
         Err(e) => return Some(format!("generation failed: {e}")),
     };
     let (_, ty, item) = SHAPES[row.shape];
-    // A subscription root field's method returns its event stream, an
-    // async list's the stream of its items.
+    // A subscription root field's method returns its event stream, a
+    // list stream's the stream of its items.
     let ty = &if row.root == Root::Subscription {
         format!("impl Stream<Item: StreamItem<{ty}>> + Send + use<Self>")
     } else if streamed {
@@ -301,7 +298,7 @@ fn check(row: &Row) -> Option<String> {
     };
     if !stream_ok {
         return Some(format!(
-            "async list registration mismatch (streamed={streamed}, is_async={is_async})"
+            "list stream registration mismatch (streamed={streamed}, is_async={is_async})"
         ));
     }
     let returns = if is_async {

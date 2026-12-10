@@ -2,7 +2,7 @@
 //! `spec/` (see `spec/README.md`). Each test failed before its fix.
 
 use artemis_parser::{
-    ErrorKind, ParseOptions, parse_value_with_options, parse_with_options, print_value,
+    ParseErrorKind, ParseOptions, parse_value_with_options, parse_with_options, print_value,
 };
 
 fn no_room(options: ParseOptions) -> ParseOptions {
@@ -25,7 +25,7 @@ fn a_failed_parse_is_never_reported_as_success() {
     let err = parse_value_with_options("[1", no_room(ParseOptions::default()))
         .expect_err("an unterminated list is not a value");
     assert_eq!(err.len(), 1);
-    assert_eq!(err[0].kind, ErrorKind::UnexpectedEof);
+    assert_eq!(err[0].kind, ParseErrorKind::UnexpectedEof);
 }
 
 /// D-2 (`spec/Diagnostics.tla`, `AbortIsVisible`): a token- or comment-limit
@@ -39,7 +39,7 @@ fn a_limit_abort_is_never_reported_as_success() {
     });
     let out = parse_with_options("{ a b c d }", tokens);
     assert!(!out.is_ok());
-    assert_eq!(out.errors[0].kind, ErrorKind::TokenLimitExceeded);
+    assert_eq!(out.errors[0].kind, ParseErrorKind::TokenLimitExceeded);
 
     let comments = no_room(ParseOptions {
         max_comments: Some(1),
@@ -47,7 +47,7 @@ fn a_limit_abort_is_never_reported_as_success() {
     });
     let out = parse_with_options("# one\n# two\n{ a }", comments);
     assert!(!out.is_ok());
-    assert_eq!(out.errors[0].kind, ErrorKind::CommentLimitExceeded);
+    assert_eq!(out.errors[0].kind, ParseErrorKind::CommentLimitExceeded);
 
     let value = no_room(ParseOptions {
         max_tokens: Some(3),
@@ -77,7 +77,7 @@ fn the_error_cap_still_bounds_the_list() {
         assert!(
             out.errors
                 .iter()
-                .all(|e| e.kind == ErrorKind::UnexpectedCharacter)
+                .all(|e| e.kind == ParseErrorKind::UnexpectedCharacter)
         );
         let starts: Vec<u32> = out.errors.iter().map(|e| e.span.start).collect();
         assert_eq!(starts, (0..).take(max_errors).collect::<Vec<u32>>());

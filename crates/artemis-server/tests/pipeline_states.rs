@@ -7,9 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_server::{
-    ApqConfig, OperationManifest, OperationStore, OrderedMap, PERSISTED_QUERY_NOT_SUPPORTED_CODE,
+    ApqConfig, FederatedTracingOptions, OperationManifest, OperationStore, OrderedMap,
     PersistedOperations, Request, Server, ServerBuilder, StoredOperation, TrustedOperationsConfig,
-    Value, sha256_hex, stream,
+    Value, codes, sha256_hex, stream,
 };
 
 fn builder() -> ServerBuilder {
@@ -38,14 +38,17 @@ fn apq_hash_only(query: &str) -> OrderedMap<String, Value> {
 /// `PERSISTED_QUERY_NOT_SUPPORTED`, the answer the router falls back on.
 #[test]
 fn federated_tracing_alone_does_not_handle_persisted_requests() {
-    let server = builder().federated_tracing(true).build().unwrap();
+    let server = builder()
+        .federated_tracing(FederatedTracingOptions::new())
+        .build()
+        .unwrap();
     assert!(server.has_federated_tracing());
     assert!(!server.handles_persisted_requests());
 
     // Every combination that does resolve them still says so.
     let with_apq = builder()
-        .federated_tracing(true)
-        .automatic_persisted_queries(ApqConfig::default())
+        .federated_tracing(FederatedTracingOptions::new())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     assert!(with_apq.handles_persisted_requests());
@@ -59,7 +62,10 @@ fn federated_tracing_alone_does_not_handle_persisted_requests() {
 /// `artemis-axum` makes before calling `execute`.
 #[tokio::test]
 async fn tracing_server_answers_hash_only_apq_with_not_supported() {
-    let server = builder().federated_tracing(true).build().unwrap();
+    let server = builder()
+        .federated_tracing(FederatedTracingOptions::new())
+        .build()
+        .unwrap();
     let request = Request::new("").extensions(apq_hash_only("{ hello }"));
     let response = if request.query.is_empty() && !server.handles_persisted_requests() {
         artemis_server::persisted_query_not_supported_response()
@@ -68,7 +74,7 @@ async fn tracing_server_answers_hash_only_apq_with_not_supported() {
     };
     assert_eq!(
         response.errors[0].extensions.get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE)),
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
         "{}",
         response.to_json_string()
     );
@@ -118,7 +124,7 @@ async fn an_observing_request_hook_does_not_handle_persisted_requests() {
         builder().instrumentation(RequestObserver),
         builder()
             .instrumentation(RequestObserver)
-            .federated_tracing(true),
+            .federated_tracing(FederatedTracingOptions::new()),
         builder()
             .instrumentation(RequestObserver)
             .persisted_operations(Arc::new(PersistedOperations::apq_not_supported())),
@@ -132,7 +138,7 @@ async fn an_observing_request_hook_does_not_handle_persisted_requests() {
             let response = through_transport(&server, request).await;
             assert_eq!(
                 response.errors[0].extensions.get("code"),
-                Some(&Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE)),
+                Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
                 "{}",
                 response.to_json_string()
             );
@@ -151,7 +157,7 @@ async fn a_supplying_instrumentation_handles_persisted_requests() {
             .instrumentation(RequestObserver)
             .instrumentation(IdResolver),
         builder()
-            .federated_tracing(true)
+            .federated_tracing(FederatedTracingOptions::new())
             .instrumentation(IdResolver),
     ] {
         let server = b.build().unwrap();
@@ -233,14 +239,14 @@ fn persisted_builder(kind: Persisted, cache: bool, observer: bool) -> ServerBuil
         .resolver("Node", "label", |_| Ok("n"))
         .max_depth(Some(4));
     b = match kind {
-        Persisted::Apq => b.automatic_persisted_queries(ApqConfig::default()),
+        Persisted::Apq => b.apq(ApqConfig::default()),
         Persisted::AllowList => b.trusted_operations(TrustedOperationsConfig::allow_list(manifest)),
         Persisted::Permissive => {
             b.trusted_operations(TrustedOperationsConfig::permissive(manifest))
         }
         Persisted::PermissiveApq => b
             .trusted_operations(TrustedOperationsConfig::permissive(manifest))
-            .automatic_persisted_queries(ApqConfig::default()),
+            .apq(ApqConfig::default()),
         Persisted::NotSupported => {
             b.persisted_operations(Arc::new(PersistedOperations::apq_not_supported()))
         }
@@ -386,7 +392,7 @@ async fn request_extensions_agree_on_every_route() {
                         .to_owned();
                     Ok(stream::iter([k]))
                 })
-                .automatic_persisted_queries(ApqConfig::default());
+                .apq(ApqConfig::default());
             if loaders {
                 b = b.loader(Echo);
             }

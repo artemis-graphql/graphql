@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use artemis_axum::Shutdown;
-use artemis_code_first::{CodeFirstSchema, Id, object};
+use artemis_code_first::{Id, Schema, object};
 use artemis_dataloader::DataLoader;
 use artemis_server::stream::{Iter, Stream, iter};
 use artemis_server::{Error, Server, codes};
@@ -112,8 +112,8 @@ impl Subscription {
 }
 
 /// Build the code-first schema definition (useful for inspecting `.to_sdl()`).
-pub fn schema() -> CodeFirstSchema {
-    CodeFirstSchema::builder()
+pub fn schema() -> Schema {
+    Schema::builder()
         .query(Query)
         .mutation(Mutation)
         .subscription(Subscription)
@@ -128,7 +128,7 @@ pub fn server(inventory: &Arc<Inventory>) -> Result<Server, artemis_server::Buil
         .app_data_arc(Arc::clone(inventory))
         .loader(ProductLoader(Arc::clone(inventory)))
         .loader(WarehouseLoader(Arc::clone(inventory)))
-        .map_error::<InventoryError>()
+        .map_error_impl::<InventoryError>()
         .register(schema())
         .build()
 }

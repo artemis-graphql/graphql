@@ -74,21 +74,21 @@ pub const FEDERATED_TRACING_EXTENSION_KEY: &str = "ftv1";
 ///
 /// Instrumentations do not read HTTP headers directly; instead, the transport
 /// parses the `apollo-federation-include-trace` header and places
-/// `FederatedTraceRequest::Ftv1` into [`artemis_core::RequestData`] (or
+/// `FederatedTracingRequest::Ftv1` into [`artemis_core::RequestData`] (or
 /// `artemis_server::Request::data`). `artemis-axum`'s `GraphQL` service does
 /// this automatically when federated tracing is enabled on the server, and
 /// also exposes a helper for custom handlers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum FederatedTraceRequest {
+pub enum FederatedTracingRequest {
     /// Federated tracing v1 (`apollo-federation-include-trace: ftv1`).
     #[default]
     Ftv1,
 }
 
-impl FederatedTraceRequest {
+impl FederatedTracingRequest {
     /// Parse an `apollo-federation-include-trace` header value.
     ///
-    /// Returns `Some(FederatedTraceRequest::Ftv1)` when `value` (ignoring
+    /// Returns `Some(FederatedTracingRequest::Ftv1)` when `value` (ignoring
     /// surrounding ASCII whitespace) equals [`FEDERATED_TRACING_HEADER_VALUE`],
     /// and `None` otherwise.
     #[inline]
@@ -106,7 +106,7 @@ pub type ShouldTraceFn = Arc<dyn Fn(&RequestContext<'_>) -> bool + Send + Sync>;
 
 /// Controls how GraphQL errors are recorded inside an `ftv1` trace.
 #[derive(Clone, Default)]
-pub enum FederatedTracingErrors {
+pub enum FederatedTracingErrorPolicy {
     /// Record errors as they appear in the GraphQL response (default, matching
     /// `federation-jvm`; `artemis-server`'s `ErrorPolicy` has already masked
     /// internal resolver errors before they reach the response).
@@ -121,7 +121,7 @@ pub enum FederatedTracingErrors {
     Transform(ErrorTransformFn),
 }
 
-impl fmt::Debug for FederatedTracingErrors {
+impl fmt::Debug for FederatedTracingErrorPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unmodified => f.write_str("Unmodified"),
@@ -134,7 +134,7 @@ impl fmt::Debug for FederatedTracingErrors {
 /// Configuration for [`FederatedTracingInstrumentation`].
 #[derive(Clone)]
 pub struct FederatedTracingOptions {
-    errors: FederatedTracingErrors,
+    errors: FederatedTracingErrorPolicy,
     include_error_json: bool,
     should_trace: Option<ShouldTraceFn>,
 }
@@ -142,7 +142,7 @@ pub struct FederatedTracingOptions {
 impl Default for FederatedTracingOptions {
     fn default() -> Self {
         Self {
-            errors: FederatedTracingErrors::Unmodified,
+            errors: FederatedTracingErrorPolicy::Unmodified,
             include_error_json: true,
             should_trace: None,
         }
@@ -160,7 +160,7 @@ impl fmt::Debug for FederatedTracingOptions {
 }
 
 impl FederatedTracingOptions {
-    /// Default options: trace when [`FederatedTraceRequest::Ftv1`] is present
+    /// Default options: trace when [`FederatedTracingRequest::Ftv1`] is present
     /// in [`artemis_core::RequestData`], include response errors unmodified
     /// with their JSON payload.
     pub fn new() -> Self {
@@ -168,14 +168,14 @@ impl FederatedTracingOptions {
     }
 
     /// Set how errors are recorded in the trace.
-    pub fn errors(mut self, errors: FederatedTracingErrors) -> Self {
+    pub fn errors(mut self, errors: FederatedTracingErrorPolicy) -> Self {
         self.errors = errors;
         self
     }
 
     /// Mask all error messages and extensions in traces (`"<masked>"`).
     pub fn mask_errors(mut self) -> Self {
-        self.errors = FederatedTracingErrors::Masked;
+        self.errors = FederatedTracingErrorPolicy::Masked;
         self
     }
 
@@ -184,7 +184,7 @@ impl FederatedTracingOptions {
     where
         F: Fn(&GraphQLError) -> Option<GraphQLError> + Send + Sync + 'static,
     {
-        self.errors = FederatedTracingErrors::Transform(Arc::new(f));
+        self.errors = FederatedTracingErrorPolicy::Transform(Arc::new(f));
         self
     }
 
@@ -197,7 +197,7 @@ impl FederatedTracingOptions {
 
     /// Override the predicate that decides whether a request is traced.
     ///
-    /// By default, tracing runs only when [`FederatedTraceRequest::Ftv1`] is
+    /// By default, tracing runs only when [`FederatedTracingRequest::Ftv1`] is
     /// present in [`artemis_core::RequestData`].
     pub fn should_trace<F>(mut self, predicate: F) -> Self
     where
@@ -212,20 +212,20 @@ impl FederatedTracingOptions {
             return pred(ctx);
         }
         matches!(
-            ctx.data().get::<FederatedTraceRequest>(),
-            Some(FederatedTraceRequest::Ftv1)
+            ctx.data().get::<FederatedTracingRequest>(),
+            Some(FederatedTracingRequest::Ftv1)
         )
     }
 
     /// Map `err` for the trace, returning the response path it is recorded
-    /// at (the transformed error's path for [`FederatedTracingErrors::Transform`],
+    /// at (the transformed error's path for [`FederatedTracingErrorPolicy::Transform`],
     /// so the node agrees with the error's `json`) and the trace error.
     fn map_error<'e>(&self, err: &'e GraphQLError) -> Option<(Cow<'e, [PathSegment]>, TraceError)> {
         let mapped = match &self.errors {
-            FederatedTracingErrors::Unmodified => {
+            FederatedTracingErrorPolicy::Unmodified => {
                 return Some((Cow::Borrowed(&err.path), self.trace_error(err)));
             }
-            FederatedTracingErrors::Masked => {
+            FederatedTracingErrorPolicy::Masked => {
                 let mut extensions = OrderedMap::with_capacity(1);
                 extensions.insert("maskedBy".to_owned(), Value::from("artemis-federation"));
                 GraphQLError {
@@ -235,7 +235,7 @@ impl FederatedTracingOptions {
                     extensions,
                 }
             }
-            FederatedTracingErrors::Transform(f) => {
+            FederatedTracingErrorPolicy::Transform(f) => {
                 let mapped = f(err)?;
                 let error = self.trace_error(&mapped);
                 return Some((Cow::Owned(mapped.path), error));
@@ -271,7 +271,7 @@ impl FederatedTracingOptions {
 /// (`extensions.ftv1`).
 ///
 /// Enable on a server with `ServerBuilder::federated_tracing(true)` (or attach
-/// directly via `ExecutionRequest::with_instrumentation`). When the
+/// directly via `ExecutionRequest::instrumentation`). When the
 /// `apollo-federation-include-trace: ftv1` header is absent, the
 /// instrumentation returns [`RequestAction::Skip`] from
 /// [`Instrumentation::on_request_start`], incurring zero per-request

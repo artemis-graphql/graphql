@@ -13,12 +13,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use artemis_core::SUBSCRIPTION_NEEDS_STREAM;
+use artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE;
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{self, Stream};
 use artemis_server::{
-    DiagnosticCode, Error, EventStream, Request, ResolverRequirements, Response, ResponseStream,
-    Server, ServerBuilder, ToFieldError, Value,
+    DiagnosticCode, Error, EventStream, Request, Requirements, Response, ResponseStream, Server,
+    ServerBuilder, ToFieldError, Value,
 };
 use common::{build_err, message, problems};
 
@@ -262,7 +262,6 @@ fn core_subscription_resolver_on_the_subscription_root() {
     let server = base()
         .subscription("postAdded", |_| Ok(stream::iter(Vec::<Value>::new())))
         .subscription_impl(
-            "Subscription",
             "ticks",
             artemis_core::SyncSubscriber(|_ctx: artemis_core::ResolveContext<'_>| {
                 Ok(artemis_core::subscription::event_stream(stream::iter([
@@ -296,7 +295,7 @@ fn a_subscription_field_without_subscribe_resolver_fails_startup() {
     );
     // Not required without root-field requirements.
     base()
-        .requirements(ResolverRequirements::none())
+        .requirements(Requirements::none())
         .build()
         .expect("no requirements");
 }
@@ -306,17 +305,17 @@ fn a_field_resolver_on_a_subscription_field_fails_startup() {
     let err = build_err(
         with_streams(base(), &Feed::default())
             .resolver("Subscription", "ticks", |_| Ok(1))
-            .default_resolver("Subscription", "postAdded"),
+            .property_field("Subscription", "postAdded"),
     );
     assert_eq!(
         problems(&err),
         vec![
             (
-                DiagnosticCode::SubscriptionFieldResolver,
+                DiagnosticCode::ResolverOnSubscriptionField,
                 Some("Subscription.ticks".into())
             ),
             (
-                DiagnosticCode::SubscriptionFieldResolver,
+                DiagnosticCode::ResolverOnSubscriptionField,
                 Some("Subscription.postAdded".into())
             ),
         ]
@@ -326,57 +325,46 @@ fn a_field_resolver_on_a_subscription_field_fails_startup() {
 }
 
 #[test]
-fn a_subscribe_resolver_outside_the_subscription_root_fails_startup() {
+fn a_subscribe_resolver_without_a_subscription_root_fails_startup() {
     let resolver = || {
         artemis_core::SyncSubscriber(|_: artemis_core::ResolveContext<'_>| {
             Ok(artemis_core::subscription::event_stream(stream::iter(None)))
         })
     };
-    let err = build_err(
-        with_streams(base(), &Feed::default())
-            .subscription_impl("Query", "hello", resolver())
-            .subscription_impl("Post", "title", resolver()),
-    );
-    assert_eq!(
-        problems(&err),
-        vec![
-            (
-                DiagnosticCode::NotASubscriptionField,
-                Some("Query.hello".into())
-            ),
-            (
-                DiagnosticCode::NotASubscriptionField,
-                Some("Post.title".into())
-            ),
-        ]
-    );
-    assert!(err.to_string().contains("(type \"Subscription\")"), "{err}");
-
-    // On a schema without a subscription root.
-    let err = build_err(
-        Server::builder()
-            .sdl("type Query { a: Int }")
-            .query("a", |_| Ok(1))
-            .subscription("a", |_| Ok(stream::iter(0..1_i64))),
-    );
-    assert_eq!(
-        problems(&err),
-        vec![(
-            DiagnosticCode::UnknownType,
-            Some("<subscription root>.a".into())
-        )]
-    );
-    assert!(
-        err.to_string().contains("no subscription root type"),
-        "{err}"
-    );
+    // On a schema without a subscription root (both closure and trait forms).
+    for err in [
+        build_err(
+            Server::builder()
+                .sdl("type Query { a: Int }")
+                .query("a", |_| Ok(1))
+                .subscription("a", |_| Ok(stream::iter(0..1_i64))),
+        ),
+        build_err(
+            Server::builder()
+                .sdl("type Query { a: Int }")
+                .query("a", |_| Ok(1))
+                .subscription_impl("a", resolver()),
+        ),
+    ] {
+        assert_eq!(
+            problems(&err),
+            vec![(
+                DiagnosticCode::UnknownType,
+                Some("<subscription root>.a".into())
+            )]
+        );
+        assert!(
+            err.to_string().contains("no subscription root type"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
 fn an_event_resolver_needs_a_subscribe_resolver_and_a_subscription_field() {
     let err = build_err(
         base()
-            .requirements(ResolverRequirements::none())
+            .requirements(Requirements::none())
             .subscription_event("ticks", |_| Ok(1))
             .resolver_impl("Post", "title", artemis_server::PropertyResolver),
     );
@@ -426,7 +414,7 @@ fn a_renamed_subscription_root_is_verified_by_its_name() {
         problems(&err),
         vec![
             (
-                DiagnosticCode::SubscriptionFieldResolver,
+                DiagnosticCode::ResolverOnSubscriptionField,
                 Some("Events.e".into())
             ),
             (
@@ -655,7 +643,7 @@ impl std::error::Error for DbDown {}
 #[test]
 fn subscribe_time_errors_are_mapped_and_masked() {
     let server = base()
-        .map_error::<NotAllowed>()
+        .map_error_impl::<NotAllowed>()
         .subscription("postAdded", |_| {
             Err::<stream::Iter<std::vec::IntoIter<Value>>, _>(Error::internal(NotAllowed))
         })
@@ -681,7 +669,7 @@ fn subscribe_time_errors_are_mapped_and_masked() {
 fn per_event_errors_are_mapped_and_masked() {
     let feed = Feed::default();
     let server = base()
-        .map_error::<NotAllowed>()
+        .map_error_impl::<NotAllowed>()
         .subscription("postAdded", {
             let feed = feed.clone();
             move |_| Ok(feed.subscribe())
@@ -743,7 +731,7 @@ fn execute_and_subscribe_for_each_operation_type() {
     assert_eq!(r.to_json_string(), r#"{"data":{"bump":1}}"#);
     let r = runtime.block_on(server.execute(Request::new("subscription { postAdded { id } }")));
     assert!(r.data.is_none());
-    assert_eq!(r.errors[0].message, SUBSCRIPTION_NEEDS_STREAM);
+    assert_eq!(r.errors[0].message, SUBSCRIPTION_NEEDS_STREAM_MESSAGE);
     assert_eq!(feed.live(), 0, "execute never subscribes");
 
     // subscribe: queries and mutations yield their one response.

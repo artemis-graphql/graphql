@@ -59,7 +59,7 @@ fn emit_member_into_arms(
         emit::colon2(out, cs);
         m.ident.to_tokens(out);
         emit::group(out, Delimiter::Parenthesis, cs, |p| {
-            emit::ident(p, "__inner", cs);
+            emit::ident(p, "__artemis_inner", cs);
         });
         emit::punct(out, '=', Spacing::Joint, cs);
         emit::punct(out, '>', Spacing::Alone, cs);
@@ -70,7 +70,7 @@ fn emit_member_into_arms(
             emit::colon2(tup, cs);
             emit::ident(tup, "into_value", cs);
             emit::group(tup, Delimiter::Parenthesis, cs, |a| {
-                emit::ident(a, "__inner", cs);
+                emit::ident(a, "__artemis_inner", cs);
             });
             emit::punct(tup, ',', Spacing::Alone, cs);
             emit::punct(tup, '<', Spacing::Alone, cs);
@@ -189,16 +189,16 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
     } else {
         let into_arms = lazy(|out| emit_member_into_arms(&members, &cf, server, out));
         quote! {
-            let (mut __val, __typename) = match self {
+            let (mut __artemis_value, __artemis_typename) = match self {
                 #into_arms
             };
-            if let #server::Value::Object(ref mut __map) = __val {
-                __map.insert(
+            if let #server::Value::Object(ref mut __artemis_map) = __artemis_value {
+                __artemis_map.insert(
                     ::std::string::String::from("__typename"),
-                    #server::Value::String(__typename.into_owned()),
+                    #server::Value::String(__artemis_typename.into_owned()),
                 );
             }
-            __val
+            __artemis_value
         }
     };
 
@@ -208,7 +208,7 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
                 meta,
                 "register_output",
                 m.inner_ty,
-                Some("__registry"),
+                Some("__artemis_registry"),
                 true,
                 out,
             );
@@ -252,12 +252,12 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
                 ::std::borrow::Cow::Borrowed(#gql_name)
             }
 
-            fn register(__registry: &mut #cf::TypeRegistry) {
-                if !__registry.begin_type(#gql_name) {
+            fn register(__artemis_registry: &mut #cf::TypeRegistry) {
+                if !__artemis_registry.begin_type(#gql_name) {
                     return;
                 }
                 #register_members
-                __registry.register_union(
+                __artemis_registry.register_union(
                     #cf::UnionMeta::new(#gql_name)
                         #container_desc_call
                         #container_dir_calls
@@ -470,16 +470,16 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
     } else {
         let into_arms = lazy(|out| emit_member_into_arms(&members, &cf, server, out));
         quote! {
-            let (mut __val, __typename) = match self {
+            let (mut __artemis_value, __artemis_typename) = match self {
                 #into_arms
             };
-            if let #server::Value::Object(ref mut __map) = __val {
-                __map.insert(
+            if let #server::Value::Object(ref mut __artemis_map) = __artemis_value {
+                __artemis_map.insert(
                     ::std::string::String::from("__typename"),
-                    #server::Value::String(__typename.into_owned()),
+                    #server::Value::String(__artemis_typename.into_owned()),
                 );
             }
-            __val
+            __artemis_value
         }
     };
 
@@ -490,11 +490,11 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                 meta,
                 "register_output",
                 m.inner_ty,
-                Some("__registry"),
+                Some("__artemis_registry"),
                 true,
                 out,
             );
-            emit::ident(out, "__registry", cs);
+            emit::ident(out, "__artemis_registry", cs);
             emit::punct(out, '.', Spacing::Alone, cs);
             emit::ident(out, "add_interface_impl", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -521,12 +521,19 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                 meta,
                 "register_output",
                 &f.ty,
-                Some("__registry"),
+                Some("__artemis_registry"),
                 true,
                 out,
             );
             for a in &f.args {
-                emit_type_fn(meta, "register_input", &a.ty, Some("__registry"), true, out);
+                emit_type_fn(
+                    meta,
+                    "register_input",
+                    &a.ty,
+                    Some("__artemis_registry"),
+                    true,
+                    out,
+                );
             }
         }
     });
@@ -592,12 +599,12 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                 ::std::borrow::Cow::Borrowed(#gql_name)
             }
 
-            fn register(__registry: &mut #cf::TypeRegistry) {
-                if !__registry.begin_type(#gql_name) {
+            fn register(__artemis_registry: &mut #cf::TypeRegistry) {
+                if !__artemis_registry.begin_type(#gql_name) {
                     return;
                 }
                 #register_field_types
-                __registry.register_interface(
+                __artemis_registry.register_interface(
                     #cf::InterfaceMeta::new(#gql_name)
                         #container_desc_call
                         #implements_calls

@@ -43,7 +43,7 @@ pub struct TestResponse {
 
 impl fmt::Debug for TestResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.json())
+        f.write_str(&self.to_json_string())
     }
 }
 
@@ -70,7 +70,7 @@ impl TestResponse {
     }
 
     /// The response as compact JSON (what a transport sends).
-    pub fn json(&self) -> String {
+    pub fn to_json_string(&self) -> String {
         self.response.to_json_string()
     }
 
@@ -103,7 +103,7 @@ impl TestResponse {
 
     /// The value at `path` in `data` (`""` is `data` itself), or why there
     /// is none.
-    pub fn try_value_at(&self, path: &str) -> Result<&Value, PathError> {
+    pub fn try_get_value(&self, path: &str) -> Result<&Value, PathError> {
         match &self.response.data {
             Some(data) => path::lookup(data, path),
             None => Err(PathError {
@@ -121,8 +121,8 @@ impl TestResponse {
     /// If there is no value at `path`; the message says where the path
     /// stopped resolving and shows the response.
     #[track_caller]
-    pub fn value_at(&self, path: &str) -> &Value {
-        match self.try_value_at(path) {
+    pub fn get_value(&self, path: &str) -> &Value {
+        match self.try_get_value(path) {
             Ok(v) => v,
             Err(e) => panic!("{e}\n{}", self.context()),
         }
@@ -133,7 +133,7 @@ impl TestResponse {
     /// `bool`, `Option<T>`, `Vec<T>`, input objects and enums deriving
     /// them, …).
     pub fn try_get<T: FromValue>(&self, path: &str) -> Result<T, String> {
-        let value = self.try_value_at(path).map_err(|e| e.to_string())?;
+        let value = self.try_get_value(path).map_err(|e| e.to_string())?;
         T::from_value(value).map_err(|e| {
             format!(
                 "the value at `{path}` is not a `{}`: {e} (it is {})",
@@ -164,7 +164,7 @@ impl TestResponse {
     /// If there is no value at `path` or it does not convert to `T`.
     #[track_caller]
     pub fn get_ref<'a, T: FromValueRef<'a>>(&'a self, path: &str) -> T {
-        let value = self.value_at(path);
+        let value = self.get_value(path);
         match T::from_value_ref(value) {
             Ok(v) => v,
             Err(e) => panic!(
@@ -174,16 +174,6 @@ impl TestResponse {
                 self.context()
             ),
         }
-    }
-
-    /// The list at `path` in `data`.
-    ///
-    /// # Panics
-    ///
-    /// If there is no list at `path`.
-    #[track_caller]
-    pub fn list_at(&self, path: &str) -> &[Value] {
-        self.get_ref(path)
     }
 
     /// Assert that there are no errors.
@@ -312,9 +302,9 @@ impl TestResponse {
     ///
     /// If there is no value at `path` or it differs.
     #[track_caller]
-    pub fn assert_at(&self, path: &str, expected: &str) -> &Self {
+    pub fn assert_data_at(&self, path: &str, expected: &str) -> &Self {
         let expected_value = parse_expected(expected);
-        let actual = self.value_at(path);
+        let actual = self.get_value(path);
         if *actual != expected_value {
             let at = first_difference(actual, &expected_value);
             panic!(
@@ -355,7 +345,7 @@ impl TestResponse {
     }
 
     fn context(&self) -> String {
-        format!("response: {}", truncate(&self.json(), 4000))
+        format!("response: {}", truncate(&self.to_json_string(), 4000))
     }
 }
 
@@ -539,7 +529,7 @@ fn error_line(e: &GraphQLError) -> String {
 /// ```
 /// use artemis_test::ExpectedError;
 ///
-/// let expected = ExpectedError::containing("not found").path("product").code("NOT_FOUND");
+/// let expected = ExpectedError::message_containing("not found").path("product").code("NOT_FOUND");
 /// assert_eq!(
 ///     expected.to_string(),
 ///     r#"{message containing "not found", path `product`, code "NOT_FOUND"}"#
@@ -568,7 +558,7 @@ impl ExpectedError {
     }
 
     /// An error whose message contains `fragment`.
-    pub fn containing(fragment: impl Into<String>) -> Self {
+    pub fn message_containing(fragment: impl Into<String>) -> Self {
         Self {
             message: Some((fragment.into(), true)),
             ..Self::default()

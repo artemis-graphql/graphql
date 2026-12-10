@@ -96,8 +96,8 @@ impl<'a> ResolveFuture<'a> {
         self.map(move |res| match res {
             Ok(ResolvedValue {
                 value,
-                local_context,
-            }) => f(Ok(value)).map(|v| ResolvedValue::with_tree(v, local_context)),
+                local_updates,
+            }) => f(Ok(value)).map(|v| ResolvedValue::with_local_updates(v, local_updates)),
             Err(e) => f(Err(e)).map(ResolvedValue::new),
         })
     }
@@ -170,17 +170,31 @@ impl RequestData {
     }
 
     /// Retrieve a reference to a stored value of type `T`.
+    #[inline]
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.entries
-            .get(&TypeId::of::<T>())
-            .and_then(|arc| arc.downcast_ref::<T>())
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.get_any(TypeId::of::<T>())?.downcast_ref::<T>()
+    }
+
+    #[inline(never)]
+    fn get_any(&self, id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
+        self.entries.get(&id).map(Arc::as_ref)
     }
 
     /// Retrieve a cloned `Arc<T>` for a stored value of type `T`.
+    #[inline]
     pub fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        self.entries
-            .get(&TypeId::of::<T>())
-            .and_then(|arc| Arc::clone(arc).downcast::<T>().ok())
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.get_any_arc(TypeId::of::<T>())?.downcast::<T>().ok()
+    }
+
+    #[inline(never)]
+    fn get_any_arc(&self, id: TypeId) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.entries.get(&id).cloned()
     }
 
     /// Remove and return a stored value of type `T`, if present.
@@ -221,20 +235,20 @@ pub struct ResolveContext<'a> {
     /// Named fragment definitions in the document.
     pub fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     /// Execution-scoped error collector for errors beyond the resolver's own
-    /// result (see [`ResolveContext::add_error_at`]).
+    /// result (see [`ResolveContext::report_error_at`]).
     pub errors: &'a ErrorSink<'a>,
 }
 
 impl<'a> ResolveContext<'a> {
     /// Look up a coerced field argument by name.
     #[inline]
-    pub fn arg(&self, name: &str) -> Option<&'a Value> {
+    pub fn arg_value(&self, name: &str) -> Option<&'a Value> {
         self.arguments.get(name)
     }
 
     /// Look up a request-scoped context value by type.
     #[inline]
-    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.data.get::<T>()
     }
 
@@ -246,7 +260,7 @@ impl<'a> ResolveContext<'a> {
 
     /// Look up a subtree-scoped local context value by type.
     #[inline]
-    pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.local_context.get::<T>()
     }
 
@@ -289,7 +303,7 @@ impl<'a> ResolveContext<'a> {
     /// This lets a list-returning resolver fail individual items: return
     /// `Value::Null` for the failed (nullable) item and report its error at
     /// `[PathSegment::Index(i)]`, e.g. `["_entities", 3]`.
-    pub fn add_error_at(&self, relative_path: &[PathSegment], error: FieldError) {
+    pub fn report_error_at(&self, relative_path: &[PathSegment], error: FieldError) {
         let mut path = Vec::with_capacity(self.path.len() + relative_path.len());
         path.extend_from_slice(self.path);
         path.extend_from_slice(relative_path);
@@ -449,7 +463,7 @@ impl<'a> OwnedResolveContext<'a> {
 
     /// Look up a coerced field argument by name.
     #[inline]
-    pub fn arg(&self, name: &str) -> Option<&Value> {
+    pub fn arg_value(&self, name: &str) -> Option<&Value> {
         self.arguments.get(name)
     }
 
@@ -474,8 +488,8 @@ impl<'a> OwnedResolveContext<'a> {
     }
 
     /// Report an additional error located at this field extended by
-    /// `relative_path` (see [`ResolveContext::add_error_at`]).
-    pub fn add_error_at(&self, relative_path: &[PathSegment], error: FieldError) {
+    /// `relative_path` (see [`ResolveContext::report_error_at`]).
+    pub fn report_error_at(&self, relative_path: &[PathSegment], error: FieldError) {
         let base = self.path();
         let mut path = Vec::with_capacity(base.len() + relative_path.len());
         path.extend_from_slice(base);
@@ -515,7 +529,7 @@ pub trait FieldResolver: Send + Sync {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a>;
 
     /// Optional fast-path hook for resolvers whose result does not borrow from
-    /// [`ResolveContext`] (such as [`SyncResolver`] and [`AsyncResolver`]).
+    /// [`ResolveContext`] (such as [`SyncResolver`] and [`AsyncFnResolver`]).
     ///
     /// Returning `Some(fut)` lets the executor avoid cloning the parent value
     /// and boxing an extra wrapper future. Returning `None` falls back to
@@ -540,7 +554,7 @@ pub trait FieldResolver: Send + Sync {
     }
 
     /// Optional fast-path hook for async resolvers whose future borrows from
-    /// [`ResolveContext`] (for example `artemis-server`'s `AsyncResolver`):
+    /// [`ResolveContext`] (for example `artemis-server`'s `AsyncFieldResolver`):
     /// takes ownership of the per-field values from `ctx` so the resolver can
     /// move them into a single boxed future and stay on the executor's
     /// detached list-join path without an extra wrapper box.
@@ -678,9 +692,9 @@ where
 }
 
 /// Adapter wrapping an async closure returning [`Value`] as a [`FieldResolver`].
-pub struct AsyncResolver<F>(pub F);
+pub struct AsyncFnResolver<F>(pub F);
 
-impl<F, Fut> FieldResolver for AsyncResolver<F>
+impl<F, Fut> FieldResolver for AsyncFnResolver<F>
 where
     F: Fn(ResolveContext<'_>) -> Fut + Send + Sync,
     Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
@@ -789,10 +803,10 @@ pub(crate) enum FieldEntryKind {
 /// [`ResolverRegistry`] (`spec/ResolverRegistry.tla`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolverEntryEvent {
-    /// `ResolverRegistry::register_field` (including `ServerBuilder::apply_wirings`
+    /// `ResolverRegistry::register_resolver_impl` (including `ServerBuilder::apply_wirings`
     /// wrapping a field or list-stream resolver into a plain `FieldResolver`).
     RegisterField,
-    /// `ResolverRegistry::register_list_stream`.
+    /// `ResolverRegistry::register_list_stream_impl`.
     RegisterListStream,
 }
 
@@ -860,7 +874,7 @@ pub(crate) const fn resolve_stream_lookup(
 /// Unified entry stored in [`ResolverRegistry::fields`] for one
 /// `(TypeName, FieldName)` coordinate (`spec/ResolverRegistry.tla`).
 ///
-/// Keeping plain field resolvers and async-list stream resolvers in a single
+/// Keeping plain field resolvers and list-stream resolvers in a single
 /// map makes dual-map desynchronization (`fields[T][f] != list_streams[T][f]`)
 /// unrepresentable.
 #[derive(Clone)]
@@ -968,7 +982,7 @@ impl ResolverRegistry {
     /// Register a [`FieldResolver`] (owned, `Arc<R>`, or `Arc<dyn FieldResolver>`)
     /// for `type_name.field_name`, replacing any field or list-stream resolver
     /// previously registered for it.
-    pub fn register_field(
+    pub fn register_resolver_impl(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -983,7 +997,7 @@ impl ResolverRegistry {
     }
 
     /// Convenience helper to register a synchronous resolver closure.
-    pub fn register_sync<F>(
+    pub fn register_sync_resolver<F>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -992,12 +1006,12 @@ impl ResolverRegistry {
     where
         F: Fn(ResolveContext<'_>) -> Result<Value, FieldError> + Send + Sync + 'static,
     {
-        self.register_field(type_name, field_name, SyncResolver(f))
+        self.register_resolver_impl(type_name, field_name, SyncResolver(f))
     }
 
     /// Convenience helper to register a synchronous resolver closure returning
     /// a [`ResolvedValue`] (with optional [`crate::LocalContextTree`]).
-    pub fn register_sync_scoped<F>(
+    pub fn register_sync_scoped_resolver<F>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1006,11 +1020,11 @@ impl ResolverRegistry {
     where
         F: Fn(ResolveContext<'_>) -> Result<ResolvedValue, FieldError> + Send + Sync + 'static,
     {
-        self.register_field(type_name, field_name, SyncScopedResolver(f))
+        self.register_resolver_impl(type_name, field_name, SyncScopedResolver(f))
     }
 
     /// Convenience helper to register an async resolver closure.
-    pub fn register_async<F, Fut>(
+    pub fn register_async_resolver<F, Fut>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1020,12 +1034,12 @@ impl ResolverRegistry {
         F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Value, FieldError>> + Send + 'static,
     {
-        self.register_field(type_name, field_name, AsyncResolver(f))
+        self.register_resolver_impl(type_name, field_name, AsyncFnResolver(f))
     }
 
     /// Convenience helper to register an async resolver closure returning a
     /// [`ResolvedValue`] (with optional [`crate::LocalContextTree`]).
-    pub fn register_async_scoped<F, Fut>(
+    pub fn register_async_scoped_resolver<F, Fut>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1035,7 +1049,7 @@ impl ResolverRegistry {
         F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ResolvedValue, FieldError>> + Send + 'static,
     {
-        self.register_field(type_name, field_name, AsyncScopedResolver(f))
+        self.register_resolver_impl(type_name, field_name, AsyncScopedResolver(f))
     }
 
     /// Register a [`SubscriptionResolver`] (owned, `Arc<R>`, or
@@ -1044,7 +1058,7 @@ impl ResolverRegistry {
     /// (spec `ResolveFieldEventStream`). A [`FieldResolver`] registered for
     /// the same field, if any, maps each event to the field's value;
     /// without one the event is the value.
-    pub fn register_subscription(
+    pub fn register_subscription_impl(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1064,7 +1078,7 @@ impl ResolverRegistry {
     }
 
     /// Convenience helper to register a synchronous subscribe closure.
-    pub fn register_subscription_sync<F>(
+    pub fn register_sync_subscription<F>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1073,12 +1087,12 @@ impl ResolverRegistry {
     where
         F: Fn(ResolveContext<'_>) -> Result<EventStream, FieldError> + Send + Sync + 'static,
     {
-        self.register_subscription(type_name, field_name, SyncSubscriber(f))
+        self.register_subscription_impl(type_name, field_name, SyncSubscriber(f))
     }
 
     /// Convenience helper to register an async subscribe closure (for a
     /// setup that awaits, such as connecting to a message broker).
-    pub fn register_subscription_async<F, Fut>(
+    pub fn register_async_subscription<F, Fut>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1088,12 +1102,12 @@ impl ResolverRegistry {
         F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<EventStream, FieldError>> + Send + 'static,
     {
-        self.register_subscription(type_name, field_name, AsyncSubscriber(f))
+        self.register_subscription_impl(type_name, field_name, AsyncSubscriber(f))
     }
 
     /// Look up a registered [`SubscriptionResolver`] by `(type_name, field_name)`.
     #[inline]
-    pub fn get_subscription(
+    pub fn subscription_resolver(
         &self,
         type_name: &str,
         field_name: &str,
@@ -1106,13 +1120,13 @@ impl ResolverRegistry {
 
     /// Register a [`ListStreamResolver`] (owned, `Arc<R>`, or
     /// `Arc<dyn ListStreamResolver>`) for the list field
-    /// `type_name.field_name` (an async list; see
+    /// `type_name.field_name` (a list stream; see
     /// [`crate::incremental::list_stream`]).
     ///
     /// The field also gets a [`FieldResolver`] that collects the stream into
     /// a list, used wherever the field is executed without an active
     /// `@stream` (replacing any field resolver registered for it before).
-    pub fn register_list_stream(
+    pub fn register_list_stream_impl(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1131,8 +1145,8 @@ impl ResolverRegistry {
         self
     }
 
-    /// Convenience helper to register a synchronous async-list closure.
-    pub fn register_list_stream_sync<F>(
+    /// Convenience helper to register a synchronous list-stream closure.
+    pub fn register_sync_list_stream<F>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1141,12 +1155,12 @@ impl ResolverRegistry {
     where
         F: Fn(ResolveContext<'_>) -> Result<ItemStream, FieldError> + Send + Sync + 'static,
     {
-        self.register_list_stream(type_name, field_name, SyncListStreamer(f))
+        self.register_list_stream_impl(type_name, field_name, SyncListStreamer(f))
     }
 
-    /// Convenience helper to register an async async-list closure (for an
+    /// Convenience helper to register an async list-stream closure (for an
     /// item stream that needs async setup).
-    pub fn register_list_stream_async<F, Fut>(
+    pub fn register_async_list_stream<F, Fut>(
         &mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1156,12 +1170,12 @@ impl ResolverRegistry {
         F: Fn(ResolveContext<'_>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<ItemStream, FieldError>> + Send + 'static,
     {
-        self.register_list_stream(type_name, field_name, AsyncListStreamer(f))
+        self.register_list_stream_impl(type_name, field_name, AsyncListStreamer(f))
     }
 
     /// Look up a registered [`ListStreamResolver`] by `(type_name, field_name)`.
     #[inline]
-    pub fn get_list_stream(
+    pub fn list_stream_resolver(
         &self,
         type_name: &str,
         field_name: &str,
@@ -1171,7 +1185,7 @@ impl ResolverRegistry {
             .list_stream()
     }
 
-    /// Iterate over every registered async-list field as
+    /// Iterate over every registered list-stream field as
     /// `(type_name, field_name)`.
     pub fn list_stream_fields(&self) -> impl Iterator<Item = (&str, &str)> {
         self.fields.iter().flat_map(|(type_name, by_field)| {
@@ -1184,7 +1198,7 @@ impl ResolverRegistry {
     }
 
     /// Register a [`TypeResolver`] for an abstract type (interface or union).
-    pub fn register_type_resolver(
+    pub fn register_type_resolver_impl(
         &mut self,
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
@@ -1207,7 +1221,11 @@ impl ResolverRegistry {
 
     /// Look up a registered [`FieldResolver`] by `(type_name, field_name)` without allocating.
     #[inline]
-    pub fn get_field(&self, type_name: &str, field_name: &str) -> Option<&Arc<dyn FieldResolver>> {
+    pub fn field_resolver(
+        &self,
+        type_name: &str,
+        field_name: &str,
+    ) -> Option<&Arc<dyn FieldResolver>> {
         self.get_type_fields(type_name)?
             .get(field_name)
             .map(FieldEntry::field_resolver)
@@ -1215,7 +1233,7 @@ impl ResolverRegistry {
 
     /// Look up a registered [`TypeResolver`] for an abstract type.
     #[inline]
-    pub fn get_type_resolver(&self, abstract_type: &str) -> Option<&Arc<dyn TypeResolver>> {
+    pub fn type_resolver(&self, abstract_type: &str) -> Option<&Arc<dyn TypeResolver>> {
         if self.types.is_empty() {
             return None;
         }
@@ -1260,16 +1278,16 @@ mod arc_unwrap_tests {
         let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
         let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
 
-        reg.register_field("Query", "owned", DummyResolver)
-            .register_field("Query", "concrete", Arc::clone(&concrete))
-            .register_field("Query", "dyn", Arc::clone(&dyn_arc));
+        reg.register_resolver_impl("Query", "owned", DummyResolver)
+            .register_resolver_impl("Query", "concrete", Arc::clone(&concrete))
+            .register_resolver_impl("Query", "dyn", Arc::clone(&dyn_arc));
 
         assert_eq!(
-            Arc::as_ptr(reg.get_field("Query", "concrete").unwrap()).cast::<()>(),
+            Arc::as_ptr(reg.field_resolver("Query", "concrete").unwrap()).cast::<()>(),
             concrete_ptr
         );
         assert_eq!(
-            Arc::as_ptr(reg.get_field("Query", "dyn").unwrap()).cast::<()>(),
+            Arc::as_ptr(reg.field_resolver("Query", "dyn").unwrap()).cast::<()>(),
             dyn_ptr
         );
         assert_eq!(Arc::strong_count(&concrete), 2);
@@ -1284,16 +1302,20 @@ mod arc_unwrap_tests {
         let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
         let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
 
-        reg.register_subscription("Subscription", "owned", DummyResolver)
-            .register_subscription("Subscription", "concrete", Arc::clone(&concrete))
-            .register_subscription("Subscription", "dyn", Arc::clone(&dyn_arc));
+        reg.register_subscription_impl("Subscription", "owned", DummyResolver)
+            .register_subscription_impl("Subscription", "concrete", Arc::clone(&concrete))
+            .register_subscription_impl("Subscription", "dyn", Arc::clone(&dyn_arc));
 
         assert_eq!(
-            Arc::as_ptr(reg.get_subscription("Subscription", "concrete").unwrap()).cast::<()>(),
+            Arc::as_ptr(
+                reg.subscription_resolver("Subscription", "concrete")
+                    .unwrap()
+            )
+            .cast::<()>(),
             concrete_ptr
         );
         assert_eq!(
-            Arc::as_ptr(reg.get_subscription("Subscription", "dyn").unwrap()).cast::<()>(),
+            Arc::as_ptr(reg.subscription_resolver("Subscription", "dyn").unwrap()).cast::<()>(),
             dyn_ptr
         );
         assert_eq!(Arc::strong_count(&concrete), 2);
@@ -1308,16 +1330,16 @@ mod arc_unwrap_tests {
         let concrete_ptr = Arc::as_ptr(&concrete).cast::<()>();
         let dyn_ptr = Arc::as_ptr(&dyn_arc).cast::<()>();
 
-        reg.register_list_stream("Query", "owned", DummyResolver)
-            .register_list_stream("Query", "concrete", Arc::clone(&concrete))
-            .register_list_stream("Query", "dyn", Arc::clone(&dyn_arc));
+        reg.register_list_stream_impl("Query", "owned", DummyResolver)
+            .register_list_stream_impl("Query", "concrete", Arc::clone(&concrete))
+            .register_list_stream_impl("Query", "dyn", Arc::clone(&dyn_arc));
 
         assert_eq!(
-            Arc::as_ptr(reg.get_list_stream("Query", "concrete").unwrap()).cast::<()>(),
+            Arc::as_ptr(reg.list_stream_resolver("Query", "concrete").unwrap()).cast::<()>(),
             concrete_ptr
         );
         assert_eq!(
-            Arc::as_ptr(reg.get_list_stream("Query", "dyn").unwrap()).cast::<()>(),
+            Arc::as_ptr(reg.list_stream_resolver("Query", "dyn").unwrap()).cast::<()>(),
             dyn_ptr
         );
         // One in local var, one in FieldEntry::ListStream::stream, one in CollectListStream fallback.
@@ -1358,7 +1380,7 @@ mod arc_unwrap_tests {
         };
         let schema = crate::SchemaBuilder::new()
             .add_sdl("type Query { answer: Int! }")
-            .field_resolver("Query", "answer", resolver)
+            .resolver_impl("Query", "answer", resolver)
             .build()
             .unwrap();
 
@@ -1417,24 +1439,24 @@ mod resolver_registry_state_tests {
             );
 
             // Verify live `ResolverRegistry` reaches the exact same kind and
-            // keeps `get_field`, `get_list_stream`, and `list_stream_fields`
+            // keeps `field_resolver`, `list_stream_resolver`, and `list_stream_fields`
             // consistent.
             let mut reg = ResolverRegistry::new();
             match initial {
                 K::Empty => {}
                 K::Field => {
-                    reg.register_field("Query", "f", MarkerResolver);
+                    reg.register_resolver_impl("Query", "f", MarkerResolver);
                 }
                 K::ListStream => {
-                    reg.register_list_stream("Query", "f", MarkerResolver);
+                    reg.register_list_stream_impl("Query", "f", MarkerResolver);
                 }
             }
             match event {
                 E::RegisterField => {
-                    reg.register_field("Query", "f", MarkerResolver);
+                    reg.register_resolver_impl("Query", "f", MarkerResolver);
                 }
                 E::RegisterListStream => {
-                    reg.register_list_stream("Query", "f", MarkerResolver);
+                    reg.register_list_stream_impl("Query", "f", MarkerResolver);
                 }
             }
             let actual = reg
@@ -1445,9 +1467,9 @@ mod resolver_registry_state_tests {
                 actual, expected,
                 "live registry mismatch for ({initial:?}, {event:?})"
             );
-            assert!(reg.get_field("Query", "f").is_some());
+            assert!(reg.field_resolver("Query", "f").is_some());
             assert_eq!(
-                reg.get_list_stream("Query", "f").is_some(),
+                reg.list_stream_resolver("Query", "f").is_some(),
                 expected == K::ListStream
             );
             assert_eq!(
@@ -1460,6 +1482,7 @@ mod resolver_registry_state_tests {
     /// Pins `resolve_stream_lookup` and live `TypeResolvers::resolve_for_stream`
     /// to `spec/ResolverRegistry.tla::ResolveLookup` on all 3 x 3 x 2 = 18 triples.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn resolve_stream_lookup_agrees_with_spec_on_every_triple() {
         use FieldEntryKind as K;
         use ResolvedLookup as L;
@@ -1499,10 +1522,10 @@ mod resolver_registry_state_tests {
             match req_kind {
                 K::Empty => {}
                 K::Field => {
-                    req_reg.register_field("Query", "f", Arc::clone(&req_field_arc));
+                    req_reg.register_resolver_impl("Query", "f", Arc::clone(&req_field_arc));
                 }
                 K::ListStream => {
-                    req_reg.register_list_stream("Query", "f", Arc::clone(&req_stream_arc));
+                    req_reg.register_list_stream_impl("Query", "f", Arc::clone(&req_stream_arc));
                 }
             }
 
@@ -1512,10 +1535,14 @@ mod resolver_registry_state_tests {
             match schema_kind {
                 K::Empty => {}
                 K::Field => {
-                    schema_reg.register_field("Query", "f", Arc::clone(&schema_field_arc));
+                    schema_reg.register_resolver_impl("Query", "f", Arc::clone(&schema_field_arc));
                 }
                 K::ListStream => {
-                    schema_reg.register_list_stream("Query", "f", Arc::clone(&schema_stream_arc));
+                    schema_reg.register_list_stream_impl(
+                        "Query",
+                        "f",
+                        Arc::clone(&schema_stream_arc),
+                    );
                 }
             }
 
@@ -1536,7 +1563,7 @@ mod resolver_registry_state_tests {
                     assert!(stream_res.is_none());
                     assert_eq!(
                         Arc::as_ptr(f).cast::<()>(),
-                        Arc::as_ptr(req_reg.get_field("Query", "f").unwrap()).cast::<()>()
+                        Arc::as_ptr(req_reg.field_resolver("Query", "f").unwrap()).cast::<()>()
                     );
                 }
                 L::RequestListStream => {
@@ -1552,7 +1579,7 @@ mod resolver_registry_state_tests {
                     assert!(stream_res.is_none());
                     assert_eq!(
                         Arc::as_ptr(f).cast::<()>(),
-                        Arc::as_ptr(schema_reg.get_field("Query", "f").unwrap()).cast::<()>()
+                        Arc::as_ptr(schema_reg.field_resolver("Query", "f").unwrap()).cast::<()>()
                     );
                 }
                 L::SchemaListStream => {

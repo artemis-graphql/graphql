@@ -510,8 +510,8 @@ impl ObjectAugmentation {
         obj.directives
             .extend(self.directives.iter().map(DirectiveMeta::to_ast));
         for iface in self.implements {
-            if !obj.implements.iter().any(|n| n.as_str() == iface) {
-                obj.implements.push(ast_name(&iface));
+            if !obj.interfaces.iter().any(|n| n.as_str() == iface) {
+                obj.interfaces.push(ast_name(&iface));
             }
         }
     }
@@ -519,7 +519,7 @@ impl ObjectAugmentation {
     fn into_extension_ast(self, name: &str) -> ast::Definition {
         ast::Definition::TypeExtension(ast::TypeExtension::Object(ast::ObjectTypeExtension {
             name: ast_name(name),
-            implements: self.implements.iter().map(|i| ast_name(i)).collect(),
+            interfaces: self.implements.iter().map(|i| ast_name(i)).collect(),
             directives: self.directives.iter().map(DirectiveMeta::to_ast).collect(),
             fields: self.fields.iter().map(FieldMeta::to_ast).collect(),
             span: Span::default(),
@@ -815,7 +815,7 @@ pub struct TypeRegistry {
     definitions: Vec<ast::Definition>,
     /// Deferred `ServerBuilder` registration callbacks.
     registrations: Vec<BuilderStep>,
-    /// Root operation type names (set by `CodeFirstSchemaBuilder`).
+    /// Root operation type names (set by `artemis_code_first::SchemaBuilder`).
     query_type: Option<String>,
     mutation_type: Option<String>,
     subscription_type: Option<String>,
@@ -1003,7 +1003,7 @@ impl TypeRegistry {
         let obj = ast::ObjectTypeDefinition {
             description: ast_description(meta.description.as_deref()),
             name: ast_name(&meta.name),
-            implements,
+            interfaces: implements,
             directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
             fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
             span: Span::default(),
@@ -1107,7 +1107,7 @@ impl TypeRegistry {
             .push(ast::Definition::TypeExtension(ast::TypeExtension::Object(
                 ast::ObjectTypeExtension {
                     name: ast_name(&meta.name),
-                    implements: meta.implements.iter().map(|i| ast_name(i)).collect(),
+                    interfaces: meta.implements.iter().map(|i| ast_name(i)).collect(),
                     directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
                     fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
                     span: Span::default(),
@@ -1201,7 +1201,7 @@ impl TypeRegistry {
                     ast::InterfaceTypeDefinition {
                         description: ast_description(meta.description.as_deref()),
                         name: ast_name(&meta.name),
-                        implements: meta.implements.iter().map(|i| ast_name(i)).collect(),
+                        interfaces: meta.implements.iter().map(|i| ast_name(i)).collect(),
                         directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
                         fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
                         span: Span::default(),
@@ -1346,7 +1346,7 @@ impl TypeRegistry {
                 let name = self.query_type.as_deref().unwrap_or("Query");
                 roots.push(ast::RootOperationTypeDefinition {
                     operation_type: OperationType::Query,
-                    named_type: ast_name(name),
+                    type_name: ast_name(name),
                     span: Span::default(),
                 });
             }
@@ -1354,7 +1354,7 @@ impl TypeRegistry {
                 let name = self.mutation_type.as_deref().unwrap_or("Mutation");
                 roots.push(ast::RootOperationTypeDefinition {
                     operation_type: OperationType::Mutation,
-                    named_type: ast_name(name),
+                    type_name: ast_name(name),
                     span: Span::default(),
                 });
             }
@@ -1362,7 +1362,7 @@ impl TypeRegistry {
                 let name = self.subscription_type.as_deref().unwrap_or("Subscription");
                 roots.push(ast::RootOperationTypeDefinition {
                     operation_type: OperationType::Subscription,
-                    named_type: ast_name(name),
+                    type_name: ast_name(name),
                     span: Span::default(),
                 });
             }
@@ -1664,7 +1664,7 @@ mod tests {
                     ast::Definition::Type(ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
                         description: None,
                         name: ast_name("T"),
-                        implements: Vec::new(),
+                        interfaces: Vec::new(),
                         directives: Vec::new(),
                         fields: vec![
                             FieldMeta::new(
