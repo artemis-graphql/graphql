@@ -11,23 +11,45 @@ The crate is not published and nothing depends on it.
 
 ## Running the kit
 
-The kit needs Node 22 or later. `0.1.0` is the version the adapter was
-written against.
+The kit needs Node 22 or later. `@0no-co/graphql-tla` `0.1.0` is pinned in
+`package.json` and `package-lock.json` (with integrity hashes) and installed
+with `npm ci`.
+
+Run all five areas in strict mode with one command:
 
 ```bash
-cargo build --release -p artemis-conformance-graphql-tla
-ADAPTER="$PWD/target/release/artemis-graphql-tla-adapter"
-
-npx --yes @0no-co/graphql-tla@0.1.0 run execution  --adapter "$ADAPTER"
-npx --yes @0no-co/graphql-tla@0.1.0 run parse      --adapter "$ADAPTER"
-npx --yes @0no-co/graphql-tla@0.1.0 run validate   --adapter "$ADAPTER"
-npx --yes @0no-co/graphql-tla@0.1.0 run schema     --adapter "$ADAPTER"
-npx --yes @0no-co/graphql-tla@0.1.0 run introspect --adapter "$ADAPTER"
+./conformance/graphql-tla/run.sh
 ```
 
-Each command exits non-zero when a MUST fails. `--strict` also fails on
-SHOULDs, and `--report FILE` writes every check with its counts and the
-shortest failing case as JSON.
+Or pass specific areas, and optionally write `--report` JSON files:
+
+```bash
+./conformance/graphql-tla/run.sh parse schema
+./conformance/graphql-tla/run.sh --report-dir target/graphql-tla-reports
+```
+
+`run.sh` installs the pinned kit via `npm ci` when needed, builds
+`artemis-graphql-tla-adapter` in release mode (pass `--no-build` to skip), and
+runs each requested area with `--strict`. Each area exits non-zero when a MUST
+or SHOULD fails; `run.sh` runs every requested area so all failures appear in
+the output and exits non-zero if any failed.
+
+The `conformance` job in `.github/workflows/ci.yml` runs the same script on
+every pull request and push to `main`, uploading the `--report` JSON files as a
+build artifact on failure.
+
+## Current results
+
+All five areas pass with `--strict` against `@0no-co/graphql-tla@0.1.0`
+(September 2026 profile):
+
+| Area | Result | Notes |
+|---|---|---|
+| `execution` | 6016 / 6016 | 36 subscription streams; 87 negative controls |
+| `validate` | 3357 / 3357 | 31 rules; 13 unspecified not graded; 15 negative controls |
+| `parse` | 2832 / 2832 | 15 lone-surrogate vectors not graded; 10 negative controls |
+| `schema` | 501 / 501 | 62 / 62 checks; 4 unspecified not graded; 1015 negative controls |
+| `introspect` | 71 / 71 | September 2026 profile; 353 negative controls |
 
 ## How the adapter maps the protocol
 
