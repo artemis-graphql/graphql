@@ -35,7 +35,7 @@ impl BatchLoader for ProfileBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -58,7 +58,7 @@ impl BatchLoader for OrgBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -86,7 +86,11 @@ async fn executor_batches_nested_dataloader_waves_across_list_fanout() {
         batch_calls: Arc::clone(&org_batches),
     });
 
-    let registry = Arc::new(LoaderRegistry::new().with(profile_loader).with(org_loader));
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .loader(profile_loader)
+            .loader(org_loader),
+    );
 
     let schema = SchemaBuilder::new()
         .add_sdl(
@@ -277,7 +281,7 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
     let profile_batches = Arc::new(AtomicUsize::new(0));
     let profile_keys = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(
-        LoaderRegistry::new().with(DataLoader::new(ProfileBatchLoader {
+        LoaderRegistry::new().loader(DataLoader::new(ProfileBatchLoader {
             batch_calls: Arc::clone(&profile_batches),
             total_keys: Arc::clone(&profile_keys),
         })),
@@ -347,7 +351,7 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
 #[tokio::test]
 async fn a_ready_stream_does_not_starve_a_deferred_load() {
     let registry = Arc::new(
-        LoaderRegistry::new().with(DataLoader::new(ProfileBatchLoader {
+        LoaderRegistry::new().loader(DataLoader::new(ProfileBatchLoader {
             batch_calls: Arc::new(AtomicUsize::new(0)),
             total_keys: Arc::new(AtomicUsize::new(0)),
         })),

@@ -31,7 +31,7 @@ impl BatchLoader for BioLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, String>, String>> + Send {

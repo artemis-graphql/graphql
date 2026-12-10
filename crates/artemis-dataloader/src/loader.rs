@@ -1,4 +1,4 @@
-//! Core [`BatchLoader`], [`LoaderConfig`], [`DataLoader`], and [`Dispatchable`] types.
+//! Core [`BatchLoader`], [`LoaderConfig`], [`DataLoader`], [`DispatchFuture`], and [`Dispatchable`] types.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -33,7 +33,7 @@ pub trait BatchLoader: Send + Sync {
     type Error: Clone + Send + Sync + 'static;
 
     /// Load values for `keys` in a single batch call.
-    fn load(
+    fn load_batch(
         &self,
         keys: &[Self::Key],
     ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send;
@@ -48,7 +48,7 @@ pub struct LoaderConfig {
     /// `caching` is disabled (default: `true`).
     pub deduplicate: bool,
     /// Optional upper bound on the number of keys passed to a single
-    /// [`BatchLoader::load`] call. When exceeded, batches are split into chunks
+    /// [`BatchLoader::load_batch`] call. When exceeded, batches are split into chunks
     /// executed concurrently during [`DataLoader::dispatch`]. `None` means unlimited.
     pub max_batch_size: Option<usize>,
     /// Whether batch errors should be cached when `caching` is enabled (default: `false`).
@@ -74,22 +74,22 @@ impl LoaderConfig {
     }
 
     /// Enable or disable per-request caching.
-    pub const fn with_caching(mut self, enabled: bool) -> Self {
+    pub const fn caching(mut self, enabled: bool) -> Self {
         self.caching = enabled;
         self
     }
 
     /// Enable or disable within-batch deduplication (applies when caching is disabled;
     /// when caching is enabled, duplicate keys always share the cached entry).
-    pub const fn with_deduplication(mut self, enabled: bool) -> Self {
+    pub const fn deduplication(mut self, enabled: bool) -> Self {
         self.deduplicate = enabled;
         self
     }
 
-    /// Set the maximum number of keys per [`BatchLoader::load`] invocation.
+    /// Set the maximum number of keys per [`BatchLoader::load_batch`] invocation.
     ///
     /// A value of `0` is clamped to `1`.
-    pub const fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
+    pub const fn max_batch_size(mut self, max_batch_size: usize) -> Self {
         let clamped = if max_batch_size == 0 {
             1
         } else {
@@ -99,14 +99,8 @@ impl LoaderConfig {
         self
     }
 
-    /// Remove any maximum batch size limit.
-    pub const fn with_unlimited_batch_size(mut self) -> Self {
-        self.max_batch_size = None;
-        self
-    }
-
     /// Configure whether batch errors are cached (only applies when `caching` is `true`).
-    pub const fn with_cache_errors(mut self, enabled: bool) -> Self {
+    pub const fn cache_errors(mut self, enabled: bool) -> Self {
         self.cache_errors = enabled;
         self
     }
@@ -360,7 +354,7 @@ fn ensure_uncached_batch<'a, V, E>(
 }
 
 struct LoaderInner<L: BatchLoader> {
-    loader: L,
+    batch_loader: L,
     config: LoaderConfig,
     has_pending: AtomicBool,
     state: Mutex<LoaderState<L::Key, L::Value, L::Error>>,
@@ -416,9 +410,9 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         f.debug_struct("DataLoader")
             .field("config", &self.inner.config)
-            .field("cached", &(state.cache.len() + state.primed.len()))
-            .field("pending", &state.pending_keys.len())
-            .finish()
+            .field("cache_len", &(state.cache.len() + state.primed.len()))
+            .field("pending_len", &state.pending_keys.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -427,15 +421,15 @@ where
     L: BatchLoader,
 {
     /// Create a new `DataLoader` with the default [`LoaderConfig`].
-    pub fn new(loader: L) -> Self {
-        Self::with_config(loader, LoaderConfig::new())
+    pub fn new(batch_loader: L) -> Self {
+        Self::with_config(batch_loader, LoaderConfig::new())
     }
 
     /// Create a new `DataLoader` with an explicit [`LoaderConfig`].
-    pub fn with_config(loader: L, config: LoaderConfig) -> Self {
+    pub fn with_config(batch_loader: L, config: LoaderConfig) -> Self {
         Self {
             inner: Arc::new(LoaderInner {
-                loader,
+                batch_loader,
                 config,
                 has_pending: AtomicBool::new(false),
                 state: Mutex::new(LoaderState::new()),
@@ -449,8 +443,8 @@ where
     }
 
     /// Access the underlying [`BatchLoader`].
-    pub fn loader(&self) -> &L {
-        &self.inner.loader
+    pub fn batch_loader(&self) -> &L {
+        &self.inner.batch_loader
     }
 
     /// Enqueue `key` for loading (or return a cached result immediately).
@@ -787,7 +781,7 @@ where
     }
 
     /// Number of keys currently queued for the next [`DataLoader::dispatch`].
-    pub fn pending_count(&self) -> usize {
+    pub fn pending_len(&self) -> usize {
         if !self.inner.has_pending.load(Ordering::Acquire) {
             return 0;
         }
@@ -873,7 +867,7 @@ where
                 .await;
             }
             _ => {
-                let result = self.inner.loader.load(&keys).await;
+                let result = self.inner.batch_loader.load_batch(&keys).await;
                 resolve_single_batch(
                     &self.inner,
                     &keys,
@@ -2009,7 +2003,7 @@ where
 
     macro_rules! run_n {
         ($($var:ident : $idx:expr),+ $(,)?) => {{
-            $(let $var = std::pin::pin!(inner.loader.load(chunk_slice($idx)));)+
+            $(let $var = std::pin::pin!(inner.batch_loader.load_batch(chunk_slice($idx)));)+
             let mut slots = [$(Some($var),)+];
             std::future::poll_fn(|cx| {
                 poll_group_slots(
@@ -2373,7 +2367,7 @@ fn remove_pending_cache_entries<L>(
 }
 
 /// Ensures that if `dispatch()` is cancelled (dropped mid-flight) or its
-/// [`BatchLoader::load`] panics, any unresolved slots are aborted and stale
+/// [`BatchLoader::load_batch`] panics, any unresolved slots are aborted and stale
 /// `Pending` cache entries are cleaned up rather than hanging waiters forever.
 struct DispatchGuard<'a, L>
 where
@@ -2403,22 +2397,24 @@ where
     }
 }
 
-/// Object-safe dispatch interface implemented by every [`DataLoader`].
+/// Boxed, `Send` future returned by [`Dispatchable::dispatch_boxed`].
+pub type DispatchFuture<'a> = Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
+
+/// Object-safe dispatch interface implemented by every [`DataLoader`] and
+/// [`LoaderRegistry`](crate::LoaderRegistry).
 ///
-/// Used by [`LoaderRegistry`](crate::LoaderRegistry) and external executors
-/// (such as `artemis-core`) to drive batching without knowing concrete key/value types.
+/// Used by [`LoaderRegistry`](crate::LoaderRegistry) and external request
+/// scopes (such as `artemis-server`) to drive batching without knowing concrete
+/// key or value types.
 pub trait Dispatchable: Send + Sync {
-    /// Returns `true` if this loader has keys waiting to be dispatched.
+    /// Returns `true` if any queued keys are waiting to be dispatched.
     fn has_pending(&self) -> bool;
 
     /// Returns the number of keys currently queued for dispatch.
-    fn pending_count(&self) -> usize;
+    fn pending_len(&self) -> usize;
 
     /// Dispatch all currently queued keys, returning the number of keys dispatched.
-    fn dispatch_boxed(&self) -> Pin<Box<dyn Future<Output = usize> + Send + '_>>;
-
-    /// Clear all cached entries in this loader.
-    fn clear_all(&self);
+    fn dispatch_boxed(&self) -> DispatchFuture<'_>;
 }
 
 impl<L> Dispatchable for DataLoader<L>
@@ -2429,15 +2425,11 @@ where
         DataLoader::has_pending(self)
     }
 
-    fn pending_count(&self) -> usize {
-        DataLoader::pending_count(self)
+    fn pending_len(&self) -> usize {
+        DataLoader::pending_len(self)
     }
 
-    fn dispatch_boxed(&self) -> Pin<Box<dyn Future<Output = usize> + Send + '_>> {
+    fn dispatch_boxed(&self) -> DispatchFuture<'_> {
         Box::pin(self.dispatch())
-    }
-
-    fn clear_all(&self) {
-        DataLoader::clear_all(self);
     }
 }

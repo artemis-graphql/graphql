@@ -357,7 +357,7 @@ impl BatchLoader for ItemLoader {
     type Value = Item;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Item>, Self::Error>> + Send {

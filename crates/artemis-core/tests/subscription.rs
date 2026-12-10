@@ -488,7 +488,7 @@ impl BatchLoader for NameLoader {
     type Key = i64;
     type Value = String;
     type Error = String;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, String>, String>> + Send {
@@ -519,7 +519,7 @@ struct FreshLoaders {
 impl EventScope for FreshLoaders {
     fn event_context(&self, data: &RequestData) -> EventContext {
         self.created.fetch_add(1, Ordering::SeqCst);
-        let registry = Arc::new(LoaderRegistry::new().with(DataLoader::new(NameLoader {
+        let registry = Arc::new(LoaderRegistry::new().loader(DataLoader::new(NameLoader {
             batches: Arc::clone(&self.batches),
         })));
         EventContext {
@@ -603,7 +603,7 @@ async fn without_an_event_scope_the_request_dispatcher_is_shared_by_events() {
     let (tx, rx) = channel();
     let schema = users_schema(Arc::new(Mutex::new(Some(rx))));
     let batches = Arc::new(Mutex::new(Vec::new()));
-    let registry = Arc::new(LoaderRegistry::new().with(DataLoader::new(NameLoader {
+    let registry = Arc::new(LoaderRegistry::new().loader(DataLoader::new(NameLoader {
         batches: Arc::clone(&batches),
     })));
     let mut stream = subscribe(

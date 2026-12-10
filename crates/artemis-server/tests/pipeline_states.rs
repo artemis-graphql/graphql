@@ -342,7 +342,7 @@ impl artemis_dataloader::BatchLoader for Echo {
     type Key = i64;
     type Value = i64;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {
