@@ -34,6 +34,10 @@ use futures_util::StreamExt;
 /// scalar, which every custom scalar's result coercion rejects.
 const UNREPRESENTABLE: &str = "unrepresentable";
 
+/// The key used to attach the kit's `parent-values` token to root values,
+/// subscription events and resolved objects.
+const TOKEN_KEY: &str = "__token";
+
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
 // ---------------------------------------------------------------------------
@@ -88,7 +92,7 @@ fn text<'a>(message: &'a Value, key: &str) -> &'a str {
 
 /// What the kit's source stream does next.
 enum Action {
-    Emit,
+    Emit(Option<Value>),
     Complete,
     Fail(String),
 }
@@ -102,6 +106,10 @@ struct Execution {
     applied: AtomicI64,
     pending: Mutex<HashMap<i64, oneshot::Sender<Value>>>,
     ended: AtomicBool,
+    /// Whether the kit asked for `parent-values` tokens on this execution.
+    parent_values: bool,
+    /// The one event's token for a non-streamed subscription with `parent-values`.
+    event_token: Option<Value>,
     /// Whether the kit drives the source stream.
     streamed: bool,
     source: Mutex<Option<mpsc::UnboundedReceiver<Action>>>,
@@ -113,7 +121,12 @@ struct Execution {
 
 impl Execution {
     /// Report a call and return the channel its `settle` arrives on.
-    fn call(&self, path: &[PathSegment], return_type: &TypeRef) -> oneshot::Receiver<Value> {
+    fn call(
+        &self,
+        path: &[PathSegment],
+        return_type: &TypeRef,
+        parent: Option<Value>,
+    ) -> oneshot::Receiver<Value> {
         let call = self.next_call.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(call, tx);
@@ -124,14 +137,18 @@ impl Execution {
                 PathSegment::Index(index) => Value::Int(i64::try_from(*index).unwrap_or(i64::MAX)),
             })
             .collect();
-        send([
+        let mut fields = vec![
             ("type", "call".into()),
             ("id", self.id.clone()),
             ("call", Value::Int(call)),
             ("path", Value::List(path)),
             ("returnType", Value::String(return_type.to_string())),
             ("after", Value::Int(self.applied.load(Ordering::SeqCst))),
-        ]);
+        ];
+        if let Some(parent) = parent {
+            fields.push(("parent", parent));
+        }
+        send_line(&Value::object(fields).to_json_string());
         rx
     }
 }
@@ -200,7 +217,15 @@ fn value_for(ty: &TypeRef, kind: &Kind, outcome: &Value) -> Value {
             Kind::Boolean | Kind::CustomScalar | Kind::Other => unrepresentable(),
         },
         // Abstract types resolve through `__typename`, Artemis's default.
-        "object" => Value::object([("__typename", Value::String(text(outcome, "type").into()))]),
+        "object" => {
+            let typename = Value::String(text(outcome, "type").into());
+            match member(outcome, "token") {
+                Some(token) => {
+                    Value::object([("__typename", typename), (TOKEN_KEY, token.clone())])
+                }
+                None => Value::object([("__typename", typename)]),
+            }
+        }
         "list" => {
             let item_ty = match ty {
                 TypeRef::List(inner) => inner,
@@ -226,7 +251,12 @@ fn resolve(ctx: &Ctx<'_>) -> Result<impl Future<Output = Result<Value, Error>> +
     let ty = ctx.field().ty.clone();
     let kind = kind_of(ctx);
     let path = ctx.path().to_vec();
-    let rx = exec.call(&path, &ty);
+    let parent = exec.parent_values.then(|| {
+        ctx.parent_field_value(TOKEN_KEY)
+            .cloned()
+            .unwrap_or(Value::Null)
+    });
+    let rx = exec.call(&path, &ty, parent);
     Ok(async move {
         let outcome = rx
             .await
@@ -269,22 +299,30 @@ impl Drop for SourceGuard {
 /// `complete` ends the stream and `fail` yields an `Err` item, which is how
 /// an Artemis source stream fails. Otherwise it yields one event and stays
 /// open.
+fn token_object(token: Option<&Value>) -> Value {
+    match token {
+        Some(token) => Value::object([(TOKEN_KEY, token.clone())]),
+        None => Value::object::<&str>([]),
+    }
+}
+
 fn source(exec: Arc<Execution>) -> impl Stream<Item = Result<Value, Error>> + Send + 'static {
-    let event = || Value::object::<&str>([]);
     let actions = exec.source.lock().unwrap().take();
     let streamed = exec.streamed;
+    let event_token = exec.event_token.clone();
     let guard = SourceGuard {
         exec,
         over: !streamed,
     };
     futures_util::stream::unfold(
-        (guard, actions, false),
-        move |(mut guard, mut actions, emitted)| async move {
+        (guard, actions, event_token, false),
+        move |(mut guard, mut actions, event_token, emitted)| async move {
             if !streamed {
                 if emitted {
                     return std::future::pending().await;
                 }
-                return Some((Ok(event()), (guard, actions, true)));
+                let ev = token_object(event_token.as_ref());
+                return Some((Ok(ev), (guard, actions, event_token, true)));
             }
             if guard.over {
                 return None;
@@ -294,10 +332,16 @@ fn source(exec: Arc<Execution>) -> impl Stream<Item = Result<Value, Error>> + Se
                 None => None,
             };
             match action {
-                Some(Action::Emit) => Some((Ok(event()), (guard, actions, true))),
+                Some(Action::Emit(token)) => {
+                    let ev = token_object(token.as_ref());
+                    Some((Ok(ev), (guard, actions, event_token, true)))
+                }
                 Some(Action::Fail(message)) => {
                     guard.over = true;
-                    Some((Err(Error::new(message)), (guard, actions, true)))
+                    Some((
+                        Err(Error::new(message)),
+                        (guard, actions, event_token, true),
+                    ))
                 }
                 Some(Action::Complete) | None => {
                     guard.over = true;
@@ -378,6 +422,162 @@ impl Plain {
     }
 }
 
+/// Recorded calls of one `coerce` vector.
+struct CoerceRun {
+    subscribe_raise: bool,
+    calls: Mutex<Vec<Value>>,
+    source_calls: Mutex<Vec<Value>>,
+}
+
+/// Convert a coerced argument [`Value`] to JSON for `calls` / `sourceCalls`.
+/// Enum values become strings and non-finite floats become strings
+/// (`"Infinity"`, `"-Infinity"`, `"NaN"`).
+fn arg_to_json(value: &Value) -> Value {
+    match value {
+        Value::Float(f) if !f.is_finite() => {
+            let text = if f.is_nan() {
+                "NaN"
+            } else if f.is_sign_negative() {
+                "-Infinity"
+            } else {
+                "Infinity"
+            };
+            Value::String(text.into())
+        }
+        Value::Enum(s) => Value::String(s.clone()),
+        Value::List(items) => Value::List(items.iter().map(arg_to_json).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), arg_to_json(v)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn path_to_value(path: &[PathSegment]) -> Value {
+    Value::List(
+        path.iter()
+            .map(|segment| match segment {
+                PathSegment::Field(name) => Value::String(name.clone()),
+                PathSegment::Index(index) => Value::Int(i64::try_from(*index).unwrap_or(i64::MAX)),
+            })
+            .collect(),
+    )
+}
+
+/// What a `coerce` resolver returns by field type: `"ok"` for a leaf, `{}` for
+/// an object, and `[{}, {}]` for a list of objects.
+fn coerce_value_for(ty: &TypeRef, schema: &artemis_core::Schema) -> Value {
+    match ty.nullable_type() {
+        TypeRef::List(inner) => {
+            let item = coerce_value_for(inner, schema);
+            if matches!(item, Value::Object(_)) {
+                Value::List(vec![item.clone(), item])
+            } else {
+                Value::List(vec![item])
+            }
+        }
+        TypeRef::Named(name) => {
+            if matches!(schema.type_def(name), Some(TypeDef::Object(_))) {
+                Value::object::<&str>([])
+            } else {
+                Value::String("ok".into())
+            }
+        }
+        TypeRef::NonNull(_) => unreachable!(),
+    }
+}
+
+/// Servers for the `coerce` area, cached by SDL.
+#[derive(Default)]
+struct CoerceServers(HashMap<String, Result<Server, String>>);
+
+impl CoerceServers {
+    fn get(&mut self, sdl: &str) -> &Result<Server, String> {
+        if !self.0.contains_key(sdl) {
+            let built = build_coerce_server(sdl);
+            self.0.insert(sdl.to_owned(), built);
+        }
+        &self.0[sdl]
+    }
+}
+
+fn build_coerce_server(sdl: &str) -> Result<Server, String> {
+    let schema = artemis_core::Schema::from_sdl(sdl).map_err(|e| e.to_string())?;
+    let subscription = schema.subscription_type_name().map(str::to_owned);
+    let mut builder = Server::builder()
+        .sdl(sdl)
+        .requirements(Requirements::none());
+    for (name, def) in schema.types() {
+        if name.starts_with("__") {
+            continue;
+        }
+        let TypeDef::Object(object) = def else {
+            continue;
+        };
+        if Some(name) == subscription.as_ref() {
+            for (field_name, field_def) in &object.fields {
+                let return_val = coerce_value_for(&field_def.ty, &schema);
+                let fname = field_name.clone();
+                builder = builder
+                    .subscription(field_name.clone(), move |ctx| {
+                        let run = ctx.data_arc::<CoerceRun>()?;
+                        let args = Value::Object(
+                            ctx.args()
+                                .iter()
+                                .map(|(k, v)| (k.clone(), arg_to_json(v)))
+                                .collect(),
+                        );
+                        run.source_calls.lock().unwrap().push(Value::object([
+                            ("field", Value::String(fname.clone())),
+                            ("arguments", args),
+                        ]));
+                        if run.subscribe_raise {
+                            return Err(Error::new("the source stream can't be established"));
+                        }
+                        Ok(futures_util::stream::once(std::future::ready(
+                            Ok::<_, Error>(Value::object::<&str>([])),
+                        )))
+                    })
+                    .subscription_event(field_name.clone(), move |ctx| {
+                        let run = ctx.data_arc::<CoerceRun>()?;
+                        let args = Value::Object(
+                            ctx.args()
+                                .iter()
+                                .map(|(k, v)| (k.clone(), arg_to_json(v)))
+                                .collect(),
+                        );
+                        run.calls.lock().unwrap().push(Value::object([
+                            ("path", path_to_value(ctx.path())),
+                            ("arguments", args),
+                        ]));
+                        Ok(return_val.clone())
+                    });
+            }
+        } else {
+            for (field_name, field_def) in &object.fields {
+                let return_val = coerce_value_for(&field_def.ty, &schema);
+                builder = builder.resolver(name.clone(), field_name.clone(), move |ctx| {
+                    let run = ctx.data_arc::<CoerceRun>()?;
+                    let args = Value::Object(
+                        ctx.args()
+                            .iter()
+                            .map(|(k, v)| (k.clone(), arg_to_json(v)))
+                            .collect(),
+                    );
+                    run.calls.lock().unwrap().push(Value::object([
+                        ("path", path_to_value(ctx.path())),
+                        ("arguments", args),
+                    ]));
+                    Ok(return_val.clone())
+                });
+            }
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 fn messages(errors: impl IntoIterator<Item = String>) -> Value {
     Value::List(
         errors
@@ -423,7 +623,11 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 
 /// The fields of the `result` for a vector, or `None` if `message` isn't a
 /// vector area's request.
-fn answer(plain: &mut Plain, message: &Value) -> Option<Vec<(&'static str, Value)>> {
+fn answer(
+    plain: &mut Plain,
+    coerce: &mut CoerceServers,
+    message: &Value,
+) -> Option<Vec<(&'static str, Value)>> {
     Some(match text(message, "type") {
         "parse" => vec![(
             "ok",
@@ -467,15 +671,125 @@ fn answer(plain: &mut Plain, message: &Value) -> Option<Vec<(&'static str, Value
             };
             vec![("response", response)]
         }
+        "coerce" => answer_coerce(coerce, message),
         _ => return None,
     })
 }
 
+enum JsonMapError {
+    LoneSurrogate(String),
+    RequestError(String),
+}
+
+fn parse_json_object(
+    raw: &str,
+    label: &str,
+) -> Result<artemis_core::OrderedMap<String, Value>, JsonMapError> {
+    match json::parse(raw) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(JsonMapError::RequestError(format!(
+            "{label} must be a JSON object"
+        ))),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("surrogate") {
+                Err(JsonMapError::LoneSurrogate(msg))
+            } else {
+                Err(JsonMapError::RequestError(format!(
+                    "invalid {label} JSON: {msg}"
+                )))
+            }
+        }
+    }
+}
+
+fn coerce_error_result(err: JsonMapError) -> Vec<(&'static str, Value)> {
+    match err {
+        JsonMapError::LoneSurrogate(msg) => {
+            vec![(
+                "unsupported",
+                Value::String(format!("lone surrogate: {msg}")),
+            )]
+        }
+        JsonMapError::RequestError(msg) => vec![
+            ("response", Value::object([("errors", messages([msg]))])),
+            ("calls", Value::List(Vec::new())),
+        ],
+    }
+}
+
+fn answer_coerce(coerce: &mut CoerceServers, message: &Value) -> Vec<(&'static str, Value)> {
+    let server = match coerce.get(text(message, "schema")) {
+        Ok(server) => server.clone(),
+        Err(e) => panic!("the schema did not build: {e}"),
+    };
+    let subscribe = member(message, "subscribe").and_then(Value::as_str);
+    let variables = match parse_json_object(text(message, "variables"), "variables") {
+        Ok(map) => map,
+        Err(err) => return coerce_error_result(err),
+    };
+    let extensions = match member(message, "extensions").and_then(Value::as_str) {
+        Some(ext_str) => match parse_json_object(ext_str, "extensions") {
+            Ok(map) => Some(map),
+            Err(err) => return coerce_error_result(err),
+        },
+        None => None,
+    };
+
+    let run = Arc::new(CoerceRun {
+        subscribe_raise: subscribe == Some("raise"),
+        calls: Mutex::new(Vec::new()),
+        source_calls: Mutex::new(Vec::new()),
+    });
+    let mut request = Request::new(text(message, "document"))
+        .variables(variables)
+        .data_arc(Arc::clone(&run));
+    if let Some(op_name) = member(message, "operationName").and_then(Value::as_str) {
+        request = request.operation_name(op_name);
+    }
+    if let Some(ext) = extensions {
+        request = request.extensions(ext);
+    }
+
+    let response = if subscribe.is_some() {
+        block_on(async {
+            match server.subscribe(request).await {
+                Ok(mut stream) => {
+                    let first = stream
+                        .next()
+                        .await
+                        .expect("response stream ended without a result");
+                    stream.close();
+                    first
+                }
+                Err(resp) => resp,
+            }
+        })
+    } else {
+        block_on(server.execute(request))
+    };
+
+    let response = json::parse(&response.to_json_string()).unwrap_or(Value::Null);
+    let calls = std::mem::take(&mut *run.calls.lock().unwrap());
+    let mut out = vec![("response", response), ("calls", Value::List(calls))];
+    if subscribe.is_some() {
+        let source_calls = std::mem::take(&mut *run.source_calls.lock().unwrap());
+        out.push(("sourceCalls", Value::List(source_calls)));
+    }
+    out
+}
+
 /// Answer a vector: its `result`, or `error` if Artemis panicked on it,
 /// which the kit records as a crash.
-fn answer_vector(plain: &mut Plain, id: &Value, message: &Value) -> bool {
-    let answered =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(plain, message)));
+fn answer_vector(
+    plain: &mut Plain,
+    coerce: &mut CoerceServers,
+    id: &Value,
+    message: &Value,
+) -> bool {
+    let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        answer(plain, coerce, message)
+    }));
     match answered {
         Ok(None) => return false,
         Ok(Some(fields)) => {
@@ -624,7 +938,7 @@ async fn run(server: Server, request: Request, exec: Arc<Execution>, subscriptio
     }
 }
 
-const CAPABILITIES: [&str; 16] = [
+const CAPABILITIES: [&str; 22] = [
     "idle",
     "invalid-results",
     "uncoercible-results",
@@ -633,6 +947,7 @@ const CAPABILITIES: [&str; 16] = [
     "mutation",
     "subscription",
     "subscription-stream",
+    "parent-values",
     "parse",
     "parse-sdl",
     "validate",
@@ -641,6 +956,11 @@ const CAPABILITIES: [&str; 16] = [
     "schema",
     "schema-extensions",
     "introspect",
+    "coerce",
+    "absent-vs-null",
+    "nested-fields",
+    "subscription-source",
+    "request-extensions",
 ];
 
 type Tasks = BTreeMap<String, Task>;
@@ -658,6 +978,9 @@ fn start(
     let server = servers[sdl].clone();
     let subscription = text(message, "operationType") == "subscription";
     let streamed = subscription && member(message, "stream") == Some(&Value::Boolean(true));
+    let initial_value = member(message, "initialValue").cloned();
+    let parent_values = initial_value.is_some();
+    let event_token = member(message, "event").cloned();
     let (source_tx, source) = mpsc::unbounded();
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let exec = Arc::new(Execution {
@@ -666,6 +989,8 @@ fn start(
         applied: AtomicI64::new(0),
         pending: Mutex::new(HashMap::new()),
         ended: AtomicBool::new(false),
+        parent_values,
+        event_token,
         streamed,
         source: Mutex::new(streamed.then_some(source)),
         source_tx: Mutex::new(streamed.then_some(source_tx)),
@@ -673,6 +998,9 @@ fn start(
         cancel_rx: Mutex::new(streamed.then_some(cancel_rx)),
     });
     let mut request = Request::new(text(message, "document")).data_arc(Arc::clone(&exec));
+    if let Some(token) = initial_value {
+        request = request.root_value(token_object(Some(&token)));
+    }
     if let Some(variables) = member(message, "variables").and_then(Value::as_object) {
         request = request.variables(variables.clone());
     }
@@ -706,7 +1034,7 @@ fn settle(tasks: &Tasks, key: &str, id: &Value, message: &Value) {
 /// Pass the kit's next step to the source stream it drives.
 fn drive_source(tasks: &Tasks, key: &str, id: &Value, message: &Value) {
     let action = match text(message, "action") {
-        "emit" => Some(Action::Emit),
+        "emit" => Some(Action::Emit(member(message, "token").cloned())),
         "complete" => Some(Action::Complete),
         "fail" => Some(Action::Fail(text(message, "message").to_owned())),
         _ => None,
@@ -782,6 +1110,7 @@ fn main() {
 
     let mut servers: HashMap<String, Server> = HashMap::new();
     let mut plain = Plain::default();
+    let mut coerce = CoerceServers::default();
     let mut tasks = Tasks::new();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -805,7 +1134,7 @@ fn main() {
             }
         };
         let id = member(&message, "id").cloned().unwrap_or(Value::Null);
-        if answer_vector(&mut plain, &id, &message) {
+        if answer_vector(&mut plain, &mut coerce, &id, &message) {
             continue;
         }
         let idle = handle(&mut servers, &mut tasks, &id, &message);

@@ -7,13 +7,13 @@ set -euo pipefail
 # Usage:
 #   ./conformance/graphql-tla/run.sh [--no-build] [--report-dir DIR] [AREA ...]
 #
-# With no areas given, runs all five passing areas in strict mode:
-#   execution validate parse schema introspect
+# With no areas given, runs all six passing areas in strict mode:
+#   execution validate parse schema introspect coerce
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd)"
 
-DEFAULT_AREAS=(execution validate parse schema introspect)
+DEFAULT_AREAS=(execution validate parse schema introspect coerce)
 
 NO_BUILD=0
 REPORT_DIR=""
@@ -28,7 +28,7 @@ Options:
   --report-dir DIR   Write `<DIR>/<area>.json` reports via the kit's `--report` flag
   -h, --help         Show this help text
 
-Default areas: execution validate parse schema introspect
+Default areas: execution validate parse schema introspect coerce
 EOF
 }
 

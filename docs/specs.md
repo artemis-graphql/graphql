@@ -49,7 +49,8 @@ larger bounds were not run to completion. See
 Separately from the internal state-machine models above, Artemis is checked in
 CI against the external `@0no-co/graphql-tla` conformance kit (TLA+ references
 for §2–§7 of the GraphQL specification, September 2026 profile) through the
-unpublished adapter in `conformance/graphql-tla/`. All five covered areas
-(`execution`, `validate`, `parse`, `schema`, `introspect`) run in strict mode
-via `./conformance/graphql-tla/run.sh`; see `conformance/graphql-tla/README.md`
-for the current counts and what is not covered.
+unpublished adapter in `conformance/graphql-tla/`. All six covered areas
+(`execution`, `validate`, `parse`, `schema`, `introspect`, `coerce`) run in
+strict mode via `./conformance/graphql-tla/run.sh`; see
+`conformance/graphql-tla/README.md` for the current counts and what is not
+covered.

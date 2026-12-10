@@ -21,6 +21,7 @@ use crate::context::{
 use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
 use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
+use crate::value::IntoValue;
 
 /// The response to a [`Request`]: `artemis-core`'s spec-shaped execution
 /// response (`data`, `errors`, `extensions`), serialisable with
@@ -46,6 +47,10 @@ pub struct Request {
     /// The request's `extensions` map, readable from resolvers with
     /// [`crate::Ctx::request_extensions`].
     pub extensions: OrderedMap<String, Value>,
+    /// Root value passed as the parent of root-level resolvers (query,
+    /// mutation, and subscription source-stream setup); defaults to
+    /// [`Value::Null`].
+    pub root_value: Value,
     /// Request-scoped injected values (see [`crate::Ctx::data`]).
     pub data: RequestData,
     /// Optional initial subtree-scoped local context available at the root of
@@ -83,6 +88,7 @@ impl std::fmt::Debug for Request {
             .field("operation_name", &self.operation_name)
             .field("variables", &self.variables)
             .field("extensions", &self.extensions)
+            .field("root_value", &self.root_value)
             .field("data", &self.data)
             .field("local_context", &self.local_context)
             .field("allowed_operations", &self.allowed_operations)
@@ -102,6 +108,7 @@ impl Request {
             operation_name: None,
             variables: OrderedMap::new(),
             extensions: OrderedMap::new(),
+            root_value: Value::Null,
             data: RequestData::new(),
             local_context: LocalContext::new(),
             allowed_operations: OperationTypes::ALL,
@@ -139,6 +146,20 @@ impl Request {
     /// Set the `extensions` map.
     pub fn extensions(mut self, extensions: OrderedMap<String, Value>) -> Self {
         self.extensions = extensions;
+        self
+    }
+
+    /// Set the root value passed as the parent of root-level resolvers (query,
+    /// mutation, and subscription source-stream setup).
+    ///
+    /// Accepts any [`IntoValue`] value — a raw [`Value`], an
+    /// [`OrderedMap<String, Value>`], or a typed
+    /// [`TypedObject`](crate::TypedObject) (such as a `#[derive(SimpleObject)]`
+    /// struct or `Arc<T>`). Root resolvers read it with
+    /// [`crate::Ctx::parent_value`], [`crate::Ctx::parent_field`],
+    /// [`crate::Ctx::parent`], or [`crate::Ctx::parent_arc`].
+    pub fn root_value(mut self, value: impl IntoValue) -> Self {
+        self.root_value = value.into_value();
         self
     }
 
@@ -567,6 +588,7 @@ impl Server {
             operation_name,
             variables,
             extensions,
+            root_value,
             mut data,
             local_context,
             allowed_operations,
@@ -580,6 +602,7 @@ impl Server {
         exec.document_id = document_id;
         exec.operation_name = operation_name;
         exec.variables = variables;
+        exec.root_value = root_value;
         exec.local_context = local_context;
         if !extensions.is_empty() {
             if needs_exec_extensions {
