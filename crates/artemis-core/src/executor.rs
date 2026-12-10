@@ -4912,6 +4912,17 @@ fn execute_compiled_fields_step<'a>(
                 path,
                 local,
             );
+        } else if let ValueInput::Borrowed(Value::Typed(parent_arc)) = parent_value {
+            return execute_compiled_fields_typed_dispatch(
+                ctx,
+                object_type,
+                Arc::clone(parent_arc),
+                collected,
+                mode,
+                all_leaves,
+                path,
+                local,
+            );
         } else if let ValueInput::Owned(Value::Object(parent_map)) = parent_value {
             match mode {
                 OwnedParentMode::AllDefault => {
@@ -4969,6 +4980,19 @@ fn execute_compiled_fields_step<'a>(
                     );
                 }
             }
+        } else if let ValueInput::Borrowed(parent_val @ Value::Object(parent_map)) = parent_value {
+            return execute_compiled_fields_borrowed_object_dispatch(
+                ctx,
+                object_type,
+                parent_val,
+                parent_map,
+                collected,
+                mode,
+                all_leaves,
+                hints,
+                path,
+                local,
+            );
         }
     }
 
@@ -5177,6 +5201,9 @@ fn execute_compiled_fields_borrowed_parallel_raw<'a>(
     let mut detached_holder: Option<PendingDetachedField<'a>> = None;
 
     for cf in collected {
+        if ctx.is_cancelled() {
+            return HybridStep::Ready(Err(NullBubble));
+        }
         let mut step_detached: Option<PendingDetachedField<'a>> = None;
         let step = path.with_field(cf.response_name, |field_path| {
             let slot = if detached_holder.is_none() {
@@ -5621,8 +5648,8 @@ enum SharedLeafPlan {
 /// Validate a shared read-only slice in a tight loop without touching `Arc`
 /// refcounts. Returns a plan that mutates `parent_map` in place when all fields
 /// are unaliased, present, and valid leaves.
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation, clippy::inline_always)]
+#[inline(always)]
 fn plan_all_leaf_shared(
     active: &[(String, Value)],
     start: usize,
@@ -5733,6 +5760,20 @@ fn execute_all_leaf_shared_slow<'a>(
     bubbled
 }
 
+#[inline]
+fn take_spare_key(spare_slice: &mut [(String, Value)], response_name: &str) -> String {
+    let need = response_name.len();
+    for (k, _) in spare_slice {
+        if k.capacity() >= need && !k.is_empty() {
+            let mut reused = std::mem::take(k);
+            reused.clear();
+            reused.push_str(response_name);
+            return reused;
+        }
+    }
+    response_name.to_owned()
+}
+
 #[cold]
 #[inline(never)]
 fn finish_unique_shared_missing_slow<'a>(
@@ -5761,7 +5802,7 @@ fn finish_unique_shared_missing_slow<'a>(
         bubbled = true;
     }
     if !bubbled {
-        out.push((cf_missing.response_name.to_owned(), Value::Null));
+        out.push((String::new(), Value::Null));
     }
 
     let mut rem_start = missing_idx;
@@ -5794,12 +5835,83 @@ fn finish_unique_shared_missing_slow<'a>(
                 bubbled = true;
             }
             if !bubbled {
-                out.push((cf.response_name.to_owned(), Value::Null));
+                out.push((String::new(), Value::Null));
             }
         }
     }
 
-    (!bubbled).then(|| OrderedMap::from_unique_entries(out))
+    if bubbled {
+        return None;
+    }
+    for (entry, cf) in out[missing_idx..].iter_mut().zip(&collected[missing_idx..]) {
+        if entry.0.is_empty() {
+            entry.0 = take_spare_key(&mut active[rem_start..], cf.response_name);
+        }
+    }
+    Some(OrderedMap::from_unique_entries(out))
+}
+
+#[cold]
+#[inline(never)]
+fn execute_all_leaf_unique_shared_grow<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    active: &mut [(String, Value)],
+    collected: &[CollectedField<'a>],
+    path: &mut ExecPath<'_, '_, 'a>,
+) -> Option<OrderedMap<String, Value>> {
+    let n = collected.len();
+    let mut out = Vec::with_capacity(n);
+    let mut bubbled = false;
+    let mut any_missing = false;
+    let mut rem_start = 0usize;
+
+    for cf in collected {
+        if let Some(rel) = active[rem_start..]
+            .iter()
+            .position(|(k, _)| fast_str_eq(k, cf.field_name))
+        {
+            let pos = rem_start + rel;
+            let (mut k, mut v) = std::mem::replace(&mut active[pos], (String::new(), Value::Null));
+            if pos != rem_start {
+                active.swap(rem_start, pos);
+            }
+            rem_start += 1;
+            if !is_valid_leaf_fast(cf.leaf_kind, &v)
+                && finish_leaf_slow(ctx, object_type, cf, path, &mut v)
+            {
+                bubbled = true;
+            }
+            if !bubbled {
+                if cf.is_aliased {
+                    k.clear();
+                    k.push_str(cf.response_name);
+                }
+                out.push((k, v));
+            }
+        } else {
+            if cf.non_null {
+                push_non_null_error_for_field(ctx, object_type, cf, path);
+                bubbled = true;
+            }
+            if !bubbled {
+                any_missing = true;
+                out.push((String::new(), Value::Null));
+            }
+        }
+    }
+
+    if bubbled {
+        return None;
+    }
+    if any_missing {
+        for (entry, cf) in out.iter_mut().zip(collected) {
+            if entry.0.is_empty() {
+                entry.0 = take_spare_key(&mut active[rem_start..], cf.response_name);
+            }
+        }
+    }
+    Some(OrderedMap::from_unique_entries(out))
 }
 
 /// Complete all-leaf default fields directly on `parent_map`, using in-place
@@ -5910,9 +6022,13 @@ fn execute_all_leaf_map_in_place<'a>(
                 }
                 return bubbled;
             }
-            parent_map.mutate_entries_unique(|raw| {
-                execute_all_leaf_entries_in_place(ctx, object_type, raw, collected, hints, path)
-            })
+            match execute_all_leaf_unique_shared_grow(ctx, object_type, active, collected, path) {
+                Some(map) => {
+                    *parent_map = map;
+                    false
+                }
+                None => true,
+            }
         }
         crate::map::LeafMapAccess::Other => parent_map.mutate_entries_unique(|raw| {
             execute_all_leaf_entries_in_place(ctx, object_type, raw, collected, hints, path)
@@ -5941,6 +6057,187 @@ fn execute_all_leaf_fields_owned<'a>(
         return Err(NullBubble);
     }
     Ok(Value::Object(parent_map))
+}
+
+/// Complete all-leaf default fields from a borrowed [`OrderedMap`], returning a
+/// zero-copy `SharedSlice` or `Projected` view (single `Arc::clone`, zero heap
+/// allocations) whenever `parent_map` is a `SharedSlice` and all selected fields
+/// are unaliased valid leaves.
+#[inline]
+fn execute_all_leaf_fields_borrowed<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    any_alias: bool,
+) -> Result<Value, NullBubble> {
+    if let Some((data, start, end)) = parent_map.as_shared_slice() {
+        match plan_all_leaf_shared(&data[start..end], start, end, collected, hints, any_alias) {
+            SharedLeafPlan::Narrow {
+                start: new_start,
+                end: new_end,
+            } => {
+                return Ok(Value::Object(OrderedMap::from_shared_slice(
+                    Arc::clone(data),
+                    new_start,
+                    new_end,
+                )));
+            }
+            SharedLeafPlan::Project { indices, len } => {
+                return Ok(Value::Object(OrderedMap::from_projected(
+                    Arc::clone(data),
+                    indices,
+                    len,
+                )));
+            }
+            SharedLeafPlan::Empty => return Ok(Value::empty_object()),
+            SharedLeafPlan::Fallback => {}
+        }
+    }
+    execute_all_leaf_borrowed_slow(ctx, object_type, parent_map, collected, hints, path)
+}
+
+#[inline(never)]
+fn execute_all_leaf_borrowed_slow<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+) -> Result<Value, NullBubble> {
+    let active = parent_map
+        .try_as_slice()
+        .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
+    let mut out = Vec::with_capacity(collected.len());
+    let mut bubbled = false;
+    for (idx, cf) in collected.iter().enumerate() {
+        let entry_val = if let Some(slice) = active {
+            find_entry_with_hint_ro(slice, idx, cf.field_name, hints).map(|pos| &slice[pos].1)
+        } else {
+            parent_map.get_str(cf.field_name)
+        };
+        if let Some(raw_val) = entry_val {
+            if is_valid_leaf_fast(cf.leaf_kind, raw_val) {
+                if !bubbled {
+                    out.push((cf.response_name.to_owned(), raw_val.clone()));
+                }
+            } else {
+                let mut val = raw_val.clone();
+                if finish_leaf_slow(ctx, object_type, cf, path, &mut val) {
+                    bubbled = true;
+                }
+                if !bubbled {
+                    out.push((cf.response_name.to_owned(), val));
+                }
+            }
+        } else {
+            if cf.non_null {
+                push_non_null_error_for_field(ctx, object_type, cf, path);
+                bubbled = true;
+            }
+            if !bubbled {
+                out.push((cf.response_name.to_owned(), Value::Null));
+            }
+        }
+    }
+    if bubbled {
+        Err(NullBubble)
+    } else {
+        Ok(Value::Object(OrderedMap::from_unique_entries(out)))
+    }
+}
+
+/// Convert a borrowed field value from a shared/borrowed parent into a
+/// [`ValueInput`], cloning `SharedSlice`/`Projected`/`Typed` handles in O(1)
+/// (zero heap allocation) so nested all-leaf objects can narrow/project
+/// zero-copy and nested objects keep owned fast paths.
+#[inline]
+fn shared_child_input(entry_val: &Value) -> ValueInput<'_> {
+    match entry_val {
+        Value::Object(map) if map.is_shared_or_projected() => {
+            ValueInput::Owned(Value::Object(map.clone()))
+        }
+        Value::Typed(arc) => ValueInput::Owned(Value::Typed(Arc::clone(arc))),
+        other => ValueInput::Borrowed(other),
+    }
+}
+
+/// Out-of-line dispatch for borrowed `Value::Object` parents so
+/// [`execute_compiled_fields_step`] stays compact on owned hot paths.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn execute_compiled_fields_borrowed_object_dispatch<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_val: &Value,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    mode: OwnedParentMode,
+    all_leaves: bool,
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    match mode {
+        OwnedParentMode::AllDefault => {
+            if all_leaves && !ctx.has_field_callbacks {
+                let any_alias = collected.iter().any(|cf| cf.is_aliased);
+                return StepResult::Ready(execute_all_leaf_fields_borrowed(
+                    ctx,
+                    object_type,
+                    parent_map,
+                    collected,
+                    hints,
+                    path,
+                    any_alias,
+                ));
+            }
+            execute_compiled_fields_shared::<false>(
+                ctx,
+                object_type,
+                parent_map,
+                collected,
+                hints,
+                path,
+                local,
+            )
+        }
+        OwnedParentMode::AllDefaultWithTypename => execute_compiled_fields_shared::<true>(
+            ctx,
+            object_type,
+            parent_map,
+            collected,
+            hints,
+            path,
+            local,
+        ),
+        OwnedParentMode::HybridCustomAndDefault if !ctx.has_field_hooks => {
+            execute_compiled_fields_hybrid_borrowed(
+                ctx,
+                object_type,
+                parent_val,
+                parent_map,
+                collected,
+                hints,
+                path,
+                local,
+            )
+        }
+        OwnedParentMode::BorrowedOnly | OwnedParentMode::HybridCustomAndDefault => {
+            execute_compiled_fields_borrowed(
+                ctx,
+                object_type,
+                parent_val,
+                collected,
+                path,
+                local,
+                false,
+            )
+        }
+    }
 }
 
 /// Out-of-line dispatch for owned [`Value::Typed`] parents so the recursive
@@ -6024,6 +6321,19 @@ impl TypedAccess<'_> {
             Self::Shared(obj) => obj
                 .field(field_name)
                 .map_or(Value::Null, ObjectField::into_value),
+        }
+    }
+
+    /// Read a nested (non-leaf) field as a [`ValueInput`]: moves it out when
+    /// uniquely owned, otherwise borrows it from the shared object instead of
+    /// deep-cloning the whole subtree.
+    #[inline]
+    fn read_input(&mut self, field_name: &str) -> ValueInput<'_> {
+        match self {
+            Self::Unique(obj) => {
+                ValueInput::Owned(obj.take_field(field_name).unwrap_or(Value::Null))
+            }
+            Self::Shared(obj) => typed_default_field(*obj, field_name),
         }
     }
 }
@@ -6135,9 +6445,8 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
             continue;
         }
 
-        let mut raw_val = typed_access.read(cf.field_name);
-
         if !has_inst && !matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+            let mut raw_val = typed_access.read(cf.field_name);
             if !is_valid_leaf_fast(cf.leaf_kind, &raw_val)
                 && finish_leaf_slow(ctx, object_type, cf, path, &mut raw_val)
             {
@@ -6153,6 +6462,7 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
         }
 
         let field_def = cf.field_def.expect("AllDefault guarantees field_def");
+        let child_input = typed_access.read_input(cf.field_name);
         let step = path.with_field(cf.response_name, |field_path| {
             let inst_states = if has_inst {
                 let p = field_path.as_cow();
@@ -6189,7 +6499,7 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
                 field_path,
                 local,
                 inst_states,
-                Ok((ValueInput::Owned(raw_val), local_tree)),
+                Ok((child_input, local_tree)),
             )
         });
         let key = if bubbled {
@@ -6226,6 +6536,240 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
     finalize_pending_futures(result_map, bubbled, pending)
 }
 
+/// Fast execution path for shared/borrowed `Value::Object` parents when all
+/// collected fields are unique, argument-free, default-resolved fields (with
+/// nested objects, lists, `__typename`, or field instrumentation).
+///
+/// Clones only the selected leaf entries using `hints` and `is_valid_leaf_fast`
+/// and passes O(1)-cloned shared child objects / borrowed child lists downstream.
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn execute_compiled_fields_shared<'a, const HAS_TYPENAME: bool>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let has_inst = ctx.has_field_callbacks;
+    let active = parent_map
+        .try_as_slice()
+        .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
+    let mut out: Vec<(String, Value)> = Vec::with_capacity(collected.len());
+    let mut bubbled = false;
+    let mut pending = PendingFutures::None;
+
+    for (idx, cf) in collected.iter().enumerate() {
+        if HAS_TYPENAME && cf.is_introspection {
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            let val = if bubbled {
+                Value::Null
+            } else {
+                Value::String(object_type.name.clone())
+            };
+            out.push((key, val));
+            continue;
+        }
+
+        let entry_val = if let Some(slice) = active {
+            find_entry_with_hint_ro(slice, idx, cf.field_name, hints).map(|pos| &slice[pos].1)
+        } else {
+            parent_map.get_str(cf.field_name)
+        };
+
+        if !has_inst && !matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+            if let Some(raw_val) = entry_val {
+                if is_valid_leaf_fast(cf.leaf_kind, raw_val) {
+                    if bubbled {
+                        out.push((String::new(), Value::Null));
+                    } else {
+                        out.push((cf.response_name.to_owned(), raw_val.clone()));
+                    }
+                } else {
+                    let mut val = raw_val.clone();
+                    if finish_leaf_slow(ctx, object_type, cf, path, &mut val) {
+                        bubbled = true;
+                    }
+                    if bubbled {
+                        out.push((String::new(), Value::Null));
+                    } else {
+                        out.push((cf.response_name.to_owned(), val));
+                    }
+                }
+            } else {
+                if cf.non_null {
+                    push_non_null_error_for_field(ctx, object_type, cf, path);
+                    bubbled = true;
+                }
+                let key = if bubbled {
+                    String::new()
+                } else {
+                    cf.response_name.to_owned()
+                };
+                out.push((key, Value::Null));
+            }
+            continue;
+        }
+
+        let field_def = cf.field_def.expect("AllDefault guarantees field_def");
+        let child_input = match entry_val {
+            Some(v) => shared_child_input(v),
+            None => ValueInput::Borrowed(&NULL_VALUE),
+        };
+        let step = path.with_field(cf.response_name, |field_path| {
+            let inst_states = if has_inst {
+                let p = field_path.as_cow();
+                let mut inst_ctx = FieldInstrumentationContext {
+                    execution_id: ctx.execution_id,
+                    parent_type: object_type,
+                    field_def,
+                    response_name: cf.response_name,
+                    path: p.as_ref(),
+                    has_custom_resolver: false,
+                    data: ctx.data,
+                    local_context: local,
+                    extensions: ctx.extensions,
+                    request_state: None,
+                };
+                InstStates::start(
+                    ctx.instrumentations,
+                    ctx.field_cb_mask,
+                    ctx.request_states,
+                    &mut inst_ctx,
+                )
+            } else {
+                InstStates::None
+            };
+            let local_tree =
+                RootFieldLocal::for_default_field(ctx.root_field_local, cf.field_name, || {
+                    field_path.field_depth()
+                });
+            finish_resolved_value_step(
+                ctx,
+                object_type,
+                field_def,
+                cf,
+                field_path,
+                local,
+                inst_states,
+                Ok((child_input, local_tree)),
+            )
+        });
+        match step {
+            StepResult::Ready(FieldOutcome::Value(val)) => {
+                let key = if bubbled {
+                    String::new()
+                } else {
+                    cf.response_name.to_owned()
+                };
+                out.push((key, val));
+            }
+            StepResult::Ready(FieldOutcome::Omit) => {
+                let key = if bubbled {
+                    String::new()
+                } else {
+                    cf.response_name.to_owned()
+                };
+                out.push((key, Value::Null));
+            }
+            StepResult::Ready(FieldOutcome::NullBubble) => {
+                bubbled = true;
+                out.push((String::new(), Value::Null));
+            }
+            StepResult::Pending(fut) => {
+                let key = if bubbled {
+                    String::new()
+                } else {
+                    cf.response_name.to_owned()
+                };
+                out.push((key, Value::Null));
+                pending.push(idx, fut);
+            }
+        }
+    }
+
+    if matches!(pending, PendingFutures::None) {
+        return StepResult::Ready(if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Object(OrderedMap::from_unique_entries(out)))
+        });
+    }
+    let result_map = OrderedMap::from_unique_entries(out);
+    finalize_pending_futures(result_map, bubbled, pending)
+}
+
+#[inline]
+fn owned_peak_capacity<const HAS_TYPENAME: bool>(
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'_>],
+) -> usize {
+    let len = parent_map.len();
+    let mut extra = 0usize;
+    if let Some(slice) = parent_map
+        .try_as_slice()
+        .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD)
+    {
+        for cf in collected {
+            let key = if HAS_TYPENAME && cf.is_introspection {
+                "__typename"
+            } else {
+                cf.field_name
+            };
+            if !slice.iter().any(|(k, _)| fast_str_eq(k, key)) {
+                extra += 1;
+            }
+        }
+    } else {
+        for cf in collected {
+            let key = if HAS_TYPENAME && cf.is_introspection {
+                "__typename"
+            } else {
+                cf.field_name
+            };
+            if parent_map.get_str(key).is_none() {
+                extra += 1;
+            }
+        }
+    }
+    (len + extra).max(collected.len())
+}
+
+#[inline]
+fn hybrid_owned_peak_capacity(
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'_>],
+    last_default_idx: Option<usize>,
+) -> usize {
+    let mut peak = parent_map.len();
+    let small_slice = parent_map
+        .try_as_slice()
+        .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
+    for (idx, cf) in collected.iter().enumerate() {
+        if cf.resolver.is_some() || cf.is_introspection {
+            if !(last_default_idx.is_none_or(|last| idx > last) && idx < peak) {
+                peak += 1;
+            }
+        } else {
+            let present = if let Some(slice) = small_slice {
+                slice.iter().any(|(k, _)| fast_str_eq(k, cf.field_name))
+            } else {
+                parent_map.get_str(cf.field_name).is_some()
+            };
+            if !present {
+                peak += 1;
+            }
+        }
+    }
+    peak.max(collected.len())
+}
+
 /// Zero-clone execution path when `parent_map` is owned and all collected fields
 /// are unique, argument-free, default-resolved fields.
 ///
@@ -6246,17 +6790,16 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     let has_inst = ctx.has_field_callbacks;
     if parent_map
         .as_shared_slice()
-        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1)
+        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0)
     {
-        let parent_val = Value::Object(parent_map);
-        return execute_compiled_fields_borrowed(
+        return execute_compiled_fields_shared::<HAS_TYPENAME>(
             ctx,
             object_type,
-            &parent_val,
+            &parent_map,
             collected,
+            hints,
             path,
             local,
-            false,
         );
     }
 
@@ -6366,7 +6909,8 @@ fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     }
 
     let n = collected.len();
-    let mut raw = parent_map.into_entries_moving(n, || Value::Null);
+    let peak_cap = owned_peak_capacity::<HAS_TYPENAME>(&parent_map, collected);
+    let mut raw = parent_map.into_entries_moving(peak_cap, || Value::Null);
     let mut bubbled = false;
     let mut pending = PendingFutures::None;
 
@@ -6688,6 +7232,468 @@ fn execute_compiled_fields_hybrid_owned<'a>(
     }
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn execute_compiled_fields_hybrid_borrowed<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_val: &Value,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    match execute_compiled_fields_hybrid_borrowed_raw(
+        ctx,
+        object_type,
+        parent_val,
+        parent_map,
+        collected,
+        hints,
+        path,
+        local,
+    ) {
+        HybridStep::Ready(r) => StepResult::Ready(r),
+        HybridStep::Pending(fut) => StepResult::Pending(fut),
+        HybridStep::OneDetached {
+            result_map,
+            bubbled,
+            slot_idx,
+            pending,
+        } => finalize_pending_object_results(
+            ctx,
+            result_map,
+            bubbled,
+            PendingObjectFields::OneDetached(slot_idx),
+            Some(pending),
+        ),
+    }
+}
+
+struct Phase1ErrorsInner {
+    cursor: usize,
+    entries: Vec<(usize, Vec<GraphQLError>)>,
+}
+
+/// Errors emitted synchronously by custom resolvers during hybrid Phase 1,
+/// buffered out-of-line so Phase 2 can re-emit them in document order alongside
+/// default-field errors. Zero allocations and zero mutex locks when no errors
+/// occur.
+#[derive(Default)]
+struct Phase1Errors(Option<Box<Phase1ErrorsInner>>);
+
+impl Phase1Errors {
+    #[inline]
+    fn record_if_any(&mut self, ctx: &ExecCtx<'_>, field_idx: usize, err_mark: usize) {
+        if ctx.errors.count_fast() > err_mark {
+            self.record_cold(ctx, field_idx, err_mark);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_cold(&mut self, ctx: &ExecCtx<'_>, field_idx: usize, err_mark: usize) {
+        let drained = ctx.errors.truncate_and_drain(err_mark);
+        if drained.is_empty() {
+            return;
+        }
+        let inner = self.0.get_or_insert_with(|| {
+            Box::new(Phase1ErrorsInner {
+                cursor: 0,
+                entries: Vec::new(),
+            })
+        });
+        inner.entries.push((field_idx, drained));
+    }
+
+    #[inline]
+    fn flush_field(&mut self, ctx: &ExecCtx<'_>, field_idx: usize) {
+        if self.0.is_some() {
+            self.flush_field_cold(ctx, field_idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_field_cold(&mut self, ctx: &ExecCtx<'_>, field_idx: usize) {
+        let Some(inner) = self.0.as_mut() else {
+            return;
+        };
+        if let Some((idx, errs)) = inner.entries.get_mut(inner.cursor)
+            && *idx == field_idx
+        {
+            ctx.errors.extend(std::mem::take(errs));
+            inner.cursor += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_remaining(&mut self, ctx: &ExecCtx<'_>) {
+        let Some(mut inner) = self.0.take() else {
+            return;
+        };
+        for (_, errs) in inner.entries.drain(inner.cursor..) {
+            ctx.errors.extend(errs);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn is_drained(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|inner| inner.cursor == inner.entries.len())
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[inline]
+fn resolve_hybrid_custom_field<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_val: &Value,
+    cf: &CollectedField<'a>,
+    resolver: &'a Arc<dyn FieldResolver>,
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    single_detached: &mut Option<PendingDetachedField<'a>>,
+    bubbled: &mut bool,
+) -> HybridSlot<'a> {
+    let field_def = cf
+        .field_def
+        .expect("HybridCustomAndDefault guarantees field_def");
+    let field_node = cf.nodes.first();
+    path.with_field(cf.response_name, |field_path| {
+        let arguments = if field_def.arguments.is_empty() {
+            OrderedMap::new()
+        } else {
+            match coerce_argument_values(
+                ctx.schema,
+                &field_def.arguments,
+                &field_node.arguments,
+                ctx.variables,
+                ctx.source,
+            ) {
+                Ok(args) => args,
+                Err(mut err) => {
+                    err.path = field_path.to_vec();
+                    if err.locations.is_empty()
+                        && let Some(loc) = ctx.location(field_node.span)
+                    {
+                        err.locations.push(loc);
+                    }
+                    ctx.push_error(*err);
+                    return HybridSlot::Ready(if field_def.ty.is_non_null() {
+                        *bubbled = true;
+                        FieldOutcome::NullBubble
+                    } else {
+                        FieldOutcome::Value(Value::Null)
+                    });
+                }
+            }
+        };
+
+        let p_cow = field_path.as_cow();
+        let rctx = ResolveContext {
+            schema: ctx.schema,
+            parent: parent_val,
+            parent_type: object_type,
+            field_def,
+            field_node,
+            field_nodes: cf.nodes.as_slice(),
+            arguments: &arguments,
+            variables: ctx.variables,
+            path: p_cow.as_ref(),
+            data: ctx.data,
+            local_context: local,
+            operation: ctx.operation,
+            fragments: ctx.fragments,
+            errors: &ctx.errors,
+        };
+
+        match resolver.resolve_detached_borrowed(rctx) {
+            Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+                ctx,
+                object_type,
+                field_def,
+                cf,
+                field_path,
+                local,
+                InstStates::None,
+                res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
+            ) {
+                StepResult::Ready(o) => {
+                    if matches!(o, FieldOutcome::NullBubble) {
+                        *bubbled = true;
+                    }
+                    HybridSlot::Ready(o)
+                }
+                StepResult::Pending(f) => HybridSlot::PendingFuture(f),
+            },
+            Some(ResolveFuture::Pending(fut)) => {
+                let pd = PendingDetachedField {
+                    fut,
+                    parent_type: object_type,
+                    field_def,
+                    response_name: cf.response_name,
+                    field_nodes: cf.nodes.clone_ref(),
+                    named_return_type: cf.named_return_type,
+                    child_selection: cf.child_selection.clone(),
+                    path: field_path.to_saved(),
+                    local_context: local.clone(),
+                    inst_states: InstStates::None,
+                };
+                if single_detached.is_none() {
+                    *single_detached = Some(pd);
+                    HybridSlot::PendingDetached
+                } else {
+                    HybridSlot::PendingFuture(pd.into_boxed(ctx))
+                }
+            }
+            None => {
+                drop(p_cow);
+                resolve_hybrid_owned_or_borrowed_async(
+                    ctx,
+                    parent_val,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    resolver,
+                    arguments,
+                    single_detached,
+                    bubbled,
+                )
+            }
+        }
+    })
+}
+
+/// Single-pass document-order hybrid execution for borrowed or shared
+/// `Value::Object` parents: runs custom resolvers and default property lookups
+/// in selection-set order without mutating `parent_map`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_val: &Value,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> HybridStep<'a> {
+    let active = parent_map
+        .try_as_slice()
+        .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
+    let mut out: Vec<(String, Value)> = Vec::with_capacity(collected.len());
+    let mut bubbled = false;
+    let mut pending = PendingObjectFields::None;
+    let mut pending_detached: Option<PendingDetachedField<'a>> = None;
+
+    for (idx, cf) in collected.iter().enumerate() {
+        if ctx.is_cancelled() {
+            return HybridStep::Ready(Err(NullBubble));
+        }
+        if let Some(resolver) = cf.resolver {
+            let mut step_detached: Option<PendingDetachedField<'a>> = None;
+            let slot = resolve_hybrid_custom_field(
+                ctx,
+                object_type,
+                parent_val,
+                cf,
+                resolver,
+                path,
+                local,
+                &mut step_detached,
+                &mut bubbled,
+            );
+            let val = match slot {
+                HybridSlot::Ready(FieldOutcome::Value(v)) => v,
+                HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
+                HybridSlot::Ready(FieldOutcome::NullBubble) => {
+                    bubbled = true;
+                    Value::Null
+                }
+                HybridSlot::PendingDetached => {
+                    let pd = step_detached
+                        .take()
+                        .expect("PendingDetached always populates step_detached");
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_detached(ctx, slot_idx, pd, &mut pending_detached);
+                    Value::Null
+                }
+                HybridSlot::PendingFuture(fut) => {
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                    Value::Null
+                }
+            };
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            out.push((key, val));
+        } else if cf.is_introspection {
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            let val = if bubbled {
+                Value::Null
+            } else {
+                Value::String(object_type.name.clone())
+            };
+            out.push((key, val));
+        } else {
+            let entry_val = if let Some(slice) = active {
+                find_entry_with_hint_ro(slice, idx, cf.field_name, hints).map(|pos| &slice[pos].1)
+            } else {
+                parent_map.get_str(cf.field_name)
+            };
+            if let Some(entry_val) = entry_val {
+                if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                    let field_def = cf
+                        .field_def
+                        .expect("HybridCustomAndDefault guarantees field_def");
+                    let child_input = shared_child_input(entry_val);
+                    let step = path.with_field(cf.response_name, |field_path| {
+                        let local_tree = RootFieldLocal::for_default_field(
+                            ctx.root_field_local,
+                            cf.field_name,
+                            || field_path.field_depth(),
+                        );
+                        finish_resolved_value_step(
+                            ctx,
+                            object_type,
+                            field_def,
+                            cf,
+                            field_path,
+                            local,
+                            InstStates::None,
+                            Ok((child_input, local_tree)),
+                        )
+                    });
+                    let val = match step {
+                        StepResult::Ready(FieldOutcome::Value(val)) => val,
+                        StepResult::Ready(FieldOutcome::Omit) => Value::Null,
+                        StepResult::Ready(FieldOutcome::NullBubble) => {
+                            bubbled = true;
+                            Value::Null
+                        }
+                        StepResult::Pending(fut) => {
+                            let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                            pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                            Value::Null
+                        }
+                    };
+                    let key = if bubbled {
+                        String::new()
+                    } else {
+                        cf.response_name.to_owned()
+                    };
+                    out.push((key, val));
+                } else if is_valid_leaf_fast(cf.leaf_kind, entry_val) {
+                    if bubbled {
+                        out.push((String::new(), Value::Null));
+                    } else {
+                        out.push((cf.response_name.to_owned(), entry_val.clone()));
+                    }
+                } else {
+                    let mut val = entry_val.clone();
+                    if finish_leaf_slow(ctx, object_type, cf, path, &mut val) {
+                        bubbled = true;
+                    }
+                    let key = if bubbled {
+                        String::new()
+                    } else {
+                        cf.response_name.to_owned()
+                    };
+                    out.push((key, val));
+                }
+            } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                let field_def = cf
+                    .field_def
+                    .expect("HybridCustomAndDefault guarantees field_def");
+                let step = path.with_field(cf.response_name, |field_path| {
+                    let local_tree = RootFieldLocal::for_default_field(
+                        ctx.root_field_local,
+                        cf.field_name,
+                        || field_path.field_depth(),
+                    );
+                    finish_resolved_value_step(
+                        ctx,
+                        object_type,
+                        field_def,
+                        cf,
+                        field_path,
+                        local,
+                        InstStates::None,
+                        Ok((ValueInput::Borrowed(&NULL_VALUE), local_tree)),
+                    )
+                });
+                let val = match step {
+                    StepResult::Ready(FieldOutcome::Value(val)) => val,
+                    StepResult::Ready(FieldOutcome::Omit) => Value::Null,
+                    StepResult::Ready(FieldOutcome::NullBubble) => {
+                        bubbled = true;
+                        Value::Null
+                    }
+                    StepResult::Pending(fut) => {
+                        let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                        pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                        Value::Null
+                    }
+                };
+                let key = if bubbled {
+                    String::new()
+                } else {
+                    cf.response_name.to_owned()
+                };
+                out.push((key, val));
+            } else {
+                if cf.non_null {
+                    push_non_null_error_for_field(ctx, object_type, cf, path);
+                    bubbled = true;
+                }
+                let key = if bubbled {
+                    String::new()
+                } else {
+                    cf.response_name.to_owned()
+                };
+                out.push((key, Value::Null));
+            }
+        }
+    }
+
+    if matches!(pending, PendingObjectFields::None) {
+        return HybridStep::Ready(if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::Object(OrderedMap::from_unique_entries(out)))
+        });
+    }
+    let result_map = OrderedMap::from_unique_entries(out);
+    if let PendingObjectFields::OneDetached(slot_idx) = pending {
+        let pending = pending_detached.expect("OneDetached always populates pending_detached");
+        return HybridStep::OneDetached {
+            result_map,
+            bubbled,
+            slot_idx,
+            pending,
+        };
+    }
+    match finalize_pending_object_results(ctx, result_map, bubbled, pending, pending_detached) {
+        StepResult::Ready(r) => HybridStep::Ready(r),
+        StepResult::Pending(fut) => HybridStep::Pending(fut),
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn execute_compiled_fields_hybrid_shared_phase2<'a>(
@@ -6701,10 +7707,11 @@ fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     mut custom_results: HybridResults<'a>,
     mut single_detached: Option<PendingDetachedField<'a>>,
     phase1_bubbled: bool,
+    mut phase1_errors: Phase1Errors,
 ) -> HybridStep<'a> {
     let active = parent_map
         .try_as_slice()
-        .expect("shared hybrid phase2 only called on SharedSlice");
+        .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
     let mut out: Vec<(String, Value)> = Vec::with_capacity(collected.len());
     let mut bubbled = phase1_bubbled;
     let mut pending = PendingObjectFields::None;
@@ -6712,6 +7719,7 @@ fn execute_compiled_fields_hybrid_shared_phase2<'a>(
 
     for (idx, cf) in collected.iter().enumerate() {
         if cf.resolver.is_some() {
+            phase1_errors.flush_field(ctx, idx);
             let val = match custom_results.take(idx) {
                 HybridSlot::Ready(FieldOutcome::Value(v)) => v,
                 HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
@@ -6751,9 +7759,73 @@ fn execute_compiled_fields_hybrid_shared_phase2<'a>(
                 Value::String(object_type.name.clone())
             };
             out.push((key, val));
-        } else if let Some(rel_pos) = find_entry_with_hint_ro(active, idx, cf.field_name, hints) {
-            let (entry_key, entry_val) = &active[rel_pos];
-            if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+        } else {
+            let entry_val = if let Some(slice) = active {
+                find_entry_with_hint_ro(slice, idx, cf.field_name, hints).map(|pos| &slice[pos].1)
+            } else {
+                parent_map.get_str(cf.field_name)
+            };
+            if let Some(entry_val) = entry_val {
+                if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                    let field_def = cf
+                        .field_def
+                        .expect("HybridCustomAndDefault guarantees field_def");
+                    let child_input = shared_child_input(entry_val);
+                    let step = path.with_field(cf.response_name, |field_path| {
+                        let local_tree = RootFieldLocal::for_default_field(
+                            ctx.root_field_local,
+                            cf.field_name,
+                            || field_path.field_depth(),
+                        );
+                        finish_resolved_value_step(
+                            ctx,
+                            object_type,
+                            field_def,
+                            cf,
+                            field_path,
+                            local,
+                            InstStates::None,
+                            Ok((child_input, local_tree)),
+                        )
+                    });
+                    let val = match step {
+                        StepResult::Ready(FieldOutcome::Value(val)) => val,
+                        StepResult::Ready(FieldOutcome::Omit) => Value::Null,
+                        StepResult::Ready(FieldOutcome::NullBubble) => {
+                            bubbled = true;
+                            Value::Null
+                        }
+                        StepResult::Pending(fut) => {
+                            let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                            pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                            Value::Null
+                        }
+                    };
+                    let key = if bubbled {
+                        String::new()
+                    } else {
+                        cf.response_name.to_owned()
+                    };
+                    out.push((key, val));
+                } else if is_valid_leaf_fast(cf.leaf_kind, entry_val) {
+                    if bubbled {
+                        out.push((String::new(), Value::Null));
+                    } else {
+                        out.push((cf.response_name.to_owned(), entry_val.clone()));
+                    }
+                } else {
+                    let mut val = entry_val.clone();
+                    if finish_leaf_slow(ctx, object_type, cf, path, &mut val) {
+                        bubbled = true;
+                    }
+                    let key = if bubbled {
+                        String::new()
+                    } else {
+                        cf.response_name.to_owned()
+                    };
+                    out.push((key, val));
+                }
+            } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
                 let field_def = cf
                     .field_def
                     .expect("HybridCustomAndDefault guarantees field_def");
@@ -6771,7 +7843,7 @@ fn execute_compiled_fields_hybrid_shared_phase2<'a>(
                         field_path,
                         local,
                         InstStates::None,
-                        Ok((ValueInput::Borrowed(entry_val), local_tree)),
+                        Ok((ValueInput::Borrowed(&NULL_VALUE), local_tree)),
                     )
                 });
                 let val = match step {
@@ -6789,80 +7861,27 @@ fn execute_compiled_fields_hybrid_shared_phase2<'a>(
                 };
                 let key = if bubbled {
                     String::new()
-                } else if cf.is_aliased {
-                    cf.response_name.to_owned()
                 } else {
-                    entry_key.clone()
+                    cf.response_name.to_owned()
                 };
                 out.push((key, val));
             } else {
-                let mut val = entry_val.clone();
-                if !is_valid_leaf_fast(cf.leaf_kind, &val)
-                    && finish_leaf_slow(ctx, object_type, cf, path, &mut val)
-                {
+                if cf.non_null {
+                    push_non_null_error_for_field(ctx, object_type, cf, path);
                     bubbled = true;
                 }
                 let key = if bubbled {
                     String::new()
-                } else if cf.is_aliased {
-                    cf.response_name.to_owned()
                 } else {
-                    entry_key.clone()
+                    cf.response_name.to_owned()
                 };
-                out.push((key, val));
+                out.push((key, Value::Null));
             }
-        } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
-            let field_def = cf
-                .field_def
-                .expect("HybridCustomAndDefault guarantees field_def");
-            let step = path.with_field(cf.response_name, |field_path| {
-                let local_tree =
-                    RootFieldLocal::for_default_field(ctx.root_field_local, cf.field_name, || {
-                        field_path.field_depth()
-                    });
-                finish_resolved_value_step(
-                    ctx,
-                    object_type,
-                    field_def,
-                    cf,
-                    field_path,
-                    local,
-                    InstStates::None,
-                    Ok((ValueInput::Borrowed(&NULL_VALUE), local_tree)),
-                )
-            });
-            let val = match step {
-                StepResult::Ready(FieldOutcome::Value(val)) => val,
-                StepResult::Ready(FieldOutcome::Omit) => Value::Null,
-                StepResult::Ready(FieldOutcome::NullBubble) => {
-                    bubbled = true;
-                    Value::Null
-                }
-                StepResult::Pending(fut) => {
-                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
-                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
-                    Value::Null
-                }
-            };
-            let key = if bubbled {
-                String::new()
-            } else {
-                cf.response_name.to_owned()
-            };
-            out.push((key, val));
-        } else {
-            if cf.non_null {
-                push_non_null_error_for_field(ctx, object_type, cf, path);
-                bubbled = true;
-            }
-            let key = if bubbled {
-                String::new()
-            } else {
-                cf.response_name.to_owned()
-            };
-            out.push((key, Value::Null));
         }
     }
+
+    #[cfg(debug_assertions)]
+    debug_assert!(phase1_errors.is_drained());
 
     if matches!(pending, PendingObjectFields::None) {
         return HybridStep::Ready(if bubbled {
@@ -6887,6 +7906,63 @@ fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     }
 }
 
+#[allow(clippy::type_complexity)]
+fn execute_compiled_fields_hybrid_phase1<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_val: &Value,
+    collected: &[CollectedField<'a>],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> Result<
+    (
+        HybridResults<'a>,
+        Option<PendingDetachedField<'a>>,
+        bool,
+        Phase1Errors,
+    ),
+    NullBubble,
+> {
+    let mut custom_results = HybridResults::None;
+    let mut single_detached: Option<PendingDetachedField<'a>> = None;
+    let mut phase1_bubbled = false;
+    let mut phase1_errors = Phase1Errors::default();
+
+    // Phase 1: start custom resolvers while `parent_val` is intact. Any errors
+    // pushed synchronously are extracted into `phase1_errors` so Phase 2 emits
+    // them in document order alongside default-field errors.
+    for (idx, cf) in collected.iter().enumerate() {
+        let Some(resolver) = cf.resolver else {
+            continue;
+        };
+        if ctx.is_cancelled() {
+            phase1_errors.flush_remaining(ctx);
+            return Err(NullBubble);
+        }
+        let err_mark = ctx.errors.count_fast();
+        let slot = resolve_hybrid_custom_field(
+            ctx,
+            object_type,
+            parent_val,
+            cf,
+            resolver,
+            path,
+            local,
+            &mut single_detached,
+            &mut phase1_bubbled,
+        );
+        phase1_errors.record_if_any(ctx, idx, err_mark);
+        custom_results.push(idx, slot);
+    }
+
+    Ok((
+        custom_results,
+        single_detached,
+        phase1_bubbled,
+        phase1_errors,
+    ))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_lines)]
 fn execute_compiled_fields_hybrid_owned_raw<'a>(
@@ -6898,133 +7974,45 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> HybridStep<'a> {
-    let parent_val = Value::Object(parent_map);
-    let mut custom_results = HybridResults::None;
-    let mut single_detached: Option<PendingDetachedField<'a>> = None;
-    let mut phase1_bubbled = false;
-
-    // Phase 1: start custom resolvers while `parent_val` is intact.
-    for (idx, cf) in collected.iter().enumerate() {
-        let Some(resolver) = cf.resolver else {
-            continue;
+    // Already-shared `SharedSlice` parents cannot be compacted in place, so
+    // execute them in a single document-order pass without Phase 1/2 staging.
+    if parent_map
+        .as_shared_slice()
+        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0)
+    {
+        let parent_val = Value::Object(parent_map);
+        let Value::Object(ref parent_ref) = parent_val else {
+            unreachable!("parent_val was constructed from Value::Object");
         };
-        if ctx.is_cancelled() {
-            return HybridStep::Ready(Err(NullBubble));
-        }
-        let field_def = cf
-            .field_def
-            .expect("HybridCustomAndDefault guarantees field_def");
-        let field_node = cf.nodes.first();
-        let slot = path.with_field(cf.response_name, |field_path| {
-            let arguments = if field_def.arguments.is_empty() {
-                OrderedMap::new()
-            } else {
-                match coerce_argument_values(
-                    ctx.schema,
-                    &field_def.arguments,
-                    &field_node.arguments,
-                    ctx.variables,
-                    ctx.source,
-                ) {
-                    Ok(args) => args,
-                    Err(mut err) => {
-                        err.path = field_path.to_vec();
-                        if err.locations.is_empty()
-                            && let Some(loc) = ctx.location(field_node.span)
-                        {
-                            err.locations.push(loc);
-                        }
-                        ctx.push_error(*err);
-                        return HybridSlot::Ready(if field_def.ty.is_non_null() {
-                            phase1_bubbled = true;
-                            FieldOutcome::NullBubble
-                        } else {
-                            FieldOutcome::Value(Value::Null)
-                        });
-                    }
-                }
-            };
-
-            let p_cow = field_path.as_cow();
-            let rctx = ResolveContext {
-                schema: ctx.schema,
-                parent: &parent_val,
-                parent_type: object_type,
-                field_def,
-                field_node,
-                field_nodes: cf.nodes.as_slice(),
-                arguments: &arguments,
-                variables: ctx.variables,
-                path: p_cow.as_ref(),
-                data: ctx.data,
-                local_context: local,
-                operation: ctx.operation,
-                fragments: ctx.fragments,
-                errors: &ctx.errors,
-            };
-
-            match resolver.resolve_detached_borrowed(rctx) {
-                Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
-                    ctx,
-                    object_type,
-                    field_def,
-                    cf,
-                    field_path,
-                    local,
-                    InstStates::None,
-                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
-                ) {
-                    StepResult::Ready(o) => {
-                        if matches!(o, FieldOutcome::NullBubble) {
-                            phase1_bubbled = true;
-                        }
-                        HybridSlot::Ready(o)
-                    }
-                    StepResult::Pending(f) => HybridSlot::PendingFuture(f),
-                },
-                Some(ResolveFuture::Pending(fut)) => {
-                    let pd = PendingDetachedField {
-                        fut,
-                        parent_type: object_type,
-                        field_def,
-                        response_name: cf.response_name,
-                        field_nodes: cf.nodes.clone_ref(),
-                        named_return_type: cf.named_return_type,
-                        child_selection: cf.child_selection.clone(),
-                        path: field_path.to_saved(),
-                        local_context: local.clone(),
-                        inst_states: InstStates::None,
-                    };
-                    if single_detached.is_none() {
-                        single_detached = Some(pd);
-                        HybridSlot::PendingDetached
-                    } else {
-                        HybridSlot::PendingFuture(pd.into_boxed(ctx))
-                    }
-                }
-                None => {
-                    drop(p_cow);
-                    resolve_hybrid_owned_or_borrowed_async(
-                        ctx,
-                        &parent_val,
-                        object_type,
-                        field_def,
-                        cf,
-                        field_path,
-                        local,
-                        resolver,
-                        arguments,
-                        &mut single_detached,
-                        &mut phase1_bubbled,
-                    )
-                }
-            }
-        });
-        custom_results.push(idx, slot);
+        return execute_compiled_fields_hybrid_borrowed_raw(
+            ctx,
+            object_type,
+            &parent_val,
+            parent_ref,
+            collected,
+            hints,
+            path,
+            local,
+        );
     }
 
+    let parent_val = Value::Object(parent_map);
+    let Ok((mut custom_results, mut single_detached, phase1_bubbled, mut phase1_errors)) =
+        execute_compiled_fields_hybrid_phase1(
+            ctx,
+            object_type,
+            &parent_val,
+            collected,
+            path,
+            local,
+        )
+    else {
+        return HybridStep::Ready(Err(NullBubble));
+    };
+
     // Phase 2: nothing borrows `parent_val` anymore; compact `parent_map` in place
-    // (or clone only the selected default fields when `parent_map` is shared).
+    // (or clone only the selected default fields if an async resolver in Phase 1
+    // cloned `parent_val` and turned it shared).
     let Value::Object(mut parent_map) = parent_val else {
         unreachable!("parent_val was constructed from Value::Object");
     };
@@ -7035,7 +8023,7 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
 
     if parent_map
         .as_shared_slice()
-        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1)
+        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0)
     {
         return execute_compiled_fields_hybrid_shared_phase2(
             ctx,
@@ -7048,6 +8036,7 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
             custom_results,
             single_detached,
             phase1_bubbled,
+            phase1_errors,
         );
     }
 
@@ -7079,6 +8068,7 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
             if all_defaults_present {
                 for (idx, cf) in collected.iter().enumerate() {
                     if cf.resolver.is_some() {
+                        phase1_errors.flush_field(ctx, idx);
                         let val = match custom_results.take(idx) {
                             HybridSlot::Ready(FieldOutcome::Value(v)) => v,
                             HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
@@ -7165,6 +8155,8 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
                         }
                     }
                 }
+                #[cfg(debug_assertions)]
+                debug_assert!(phase1_errors.is_drained());
                 for entry in &mut active[n..] {
                     entry.0 = String::new();
                     entry.1 = Value::Null;
@@ -7204,7 +8196,8 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
         }
     }
 
-    let mut raw = parent_map.into_entries_moving(n, || Value::Null);
+    let peak_cap = hybrid_owned_peak_capacity(&parent_map, collected, last_default_idx);
+    let mut raw = parent_map.into_entries_moving(peak_cap, || Value::Null);
 
     let mut bubbled = phase1_bubbled;
     let mut pending = PendingObjectFields::None;
@@ -7212,6 +8205,7 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
 
     for (idx, cf) in collected.iter().enumerate() {
         if cf.resolver.is_some() {
+            phase1_errors.flush_field(ctx, idx);
             let val = match custom_results.take(idx) {
                 HybridSlot::Ready(FieldOutcome::Value(v)) => v,
                 HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
@@ -7342,6 +8336,9 @@ fn execute_compiled_fields_hybrid_owned_raw<'a>(
         }
     }
 
+    #[cfg(debug_assertions)]
+    debug_assert!(phase1_errors.is_drained());
+
     if matches!(pending, PendingObjectFields::None) {
         return HybridStep::Ready(if bubbled {
             Err(NullBubble)
@@ -7419,126 +8416,18 @@ fn execute_compiled_fields_hybrid_typed_raw<'a>(
     local: &LocalContext,
 ) -> HybridStep<'a> {
     let parent_val = Value::Typed(parent_arc);
-    let mut custom_results = HybridResults::None;
-    let mut single_detached: Option<PendingDetachedField<'a>> = None;
-    let mut phase1_bubbled = false;
-
-    // Phase 1: start custom resolvers while `parent_val` is intact.
-    for (idx, cf) in collected.iter().enumerate() {
-        let Some(resolver) = cf.resolver else {
-            continue;
-        };
-        let field_def = cf
-            .field_def
-            .expect("HybridCustomAndDefault guarantees field_def");
-        let field_node = cf.nodes.first();
-        let slot = path.with_field(cf.response_name, |field_path| {
-            let arguments = if field_def.arguments.is_empty() {
-                OrderedMap::new()
-            } else {
-                match coerce_argument_values(
-                    ctx.schema,
-                    &field_def.arguments,
-                    &field_node.arguments,
-                    ctx.variables,
-                    ctx.source,
-                ) {
-                    Ok(args) => args,
-                    Err(mut err) => {
-                        err.path = field_path.to_vec();
-                        if err.locations.is_empty()
-                            && let Some(loc) = ctx.location(field_node.span)
-                        {
-                            err.locations.push(loc);
-                        }
-                        ctx.push_error(*err);
-                        return HybridSlot::Ready(if field_def.ty.is_non_null() {
-                            phase1_bubbled = true;
-                            FieldOutcome::NullBubble
-                        } else {
-                            FieldOutcome::Value(Value::Null)
-                        });
-                    }
-                }
-            };
-
-            let p_cow = field_path.as_cow();
-            let rctx = ResolveContext {
-                schema: ctx.schema,
-                parent: &parent_val,
-                parent_type: object_type,
-                field_def,
-                field_node,
-                field_nodes: cf.nodes.as_slice(),
-                arguments: &arguments,
-                variables: ctx.variables,
-                path: p_cow.as_ref(),
-                data: ctx.data,
-                local_context: local,
-                operation: ctx.operation,
-                fragments: ctx.fragments,
-                errors: &ctx.errors,
-            };
-
-            match resolver.resolve_detached_borrowed(rctx) {
-                Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
-                    ctx,
-                    object_type,
-                    field_def,
-                    cf,
-                    field_path,
-                    local,
-                    InstStates::None,
-                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
-                ) {
-                    StepResult::Ready(o) => {
-                        if matches!(o, FieldOutcome::NullBubble) {
-                            phase1_bubbled = true;
-                        }
-                        HybridSlot::Ready(o)
-                    }
-                    StepResult::Pending(f) => HybridSlot::PendingFuture(f),
-                },
-                Some(ResolveFuture::Pending(fut)) => {
-                    let pd = PendingDetachedField {
-                        fut,
-                        parent_type: object_type,
-                        field_def,
-                        response_name: cf.response_name,
-                        field_nodes: cf.nodes.clone_ref(),
-                        named_return_type: cf.named_return_type,
-                        child_selection: cf.child_selection.clone(),
-                        path: field_path.to_saved(),
-                        local_context: local.clone(),
-                        inst_states: InstStates::None,
-                    };
-                    if single_detached.is_none() {
-                        single_detached = Some(pd);
-                        HybridSlot::PendingDetached
-                    } else {
-                        HybridSlot::PendingFuture(pd.into_boxed(ctx))
-                    }
-                }
-                None => {
-                    drop(p_cow);
-                    resolve_hybrid_owned_or_borrowed_async(
-                        ctx,
-                        &parent_val,
-                        object_type,
-                        field_def,
-                        cf,
-                        field_path,
-                        local,
-                        resolver,
-                        arguments,
-                        &mut single_detached,
-                        &mut phase1_bubbled,
-                    )
-                }
-            }
-        });
-        custom_results.push(idx, slot);
-    }
+    let Ok((mut custom_results, mut single_detached, phase1_bubbled, mut phase1_errors)) =
+        execute_compiled_fields_hybrid_phase1(
+            ctx,
+            object_type,
+            &parent_val,
+            collected,
+            path,
+            local,
+        )
+    else {
+        return HybridStep::Ready(Err(NullBubble));
+    };
 
     // Phase 2: all sync custom resolvers finished; move default fields when no
     // async resolver retained an `Arc` clone (`Arc::get_mut` succeeds).
@@ -7556,6 +8445,7 @@ fn execute_compiled_fields_hybrid_typed_raw<'a>(
 
     for (idx, cf) in collected.iter().enumerate() {
         if cf.resolver.is_some() {
+            phase1_errors.flush_field(ctx, idx);
             let val = match custom_results.take(idx) {
                 HybridSlot::Ready(FieldOutcome::Value(v)) => v,
                 HybridSlot::Ready(FieldOutcome::Omit) => Value::Null,
@@ -7595,66 +8485,67 @@ fn execute_compiled_fields_hybrid_typed_raw<'a>(
                 Value::String(object_type.name.clone())
             };
             raw.push((key, val));
+        } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+            let field_def = cf
+                .field_def
+                .expect("HybridCustomAndDefault guarantees field_def");
+            let child_input = typed_access.read_input(cf.field_name);
+            let step = path.with_field(cf.response_name, |field_path| {
+                let local_tree =
+                    RootFieldLocal::for_default_field(ctx.root_field_local, cf.field_name, || {
+                        field_path.field_depth()
+                    });
+                finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    InstStates::None,
+                    Ok((child_input, local_tree)),
+                )
+            });
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            match step {
+                StepResult::Ready(FieldOutcome::Value(val)) => {
+                    raw.push((key, val));
+                }
+                StepResult::Ready(FieldOutcome::Omit) => {
+                    raw.push((key, Value::Null));
+                }
+                StepResult::Ready(FieldOutcome::NullBubble) => {
+                    bubbled = true;
+                    raw.push((String::new(), Value::Null));
+                }
+                StepResult::Pending(fut) => {
+                    raw.push((key, Value::Null));
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                }
+            }
         } else {
             let mut raw_val = typed_access.read(cf.field_name);
-            if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
-                let field_def = cf
-                    .field_def
-                    .expect("HybridCustomAndDefault guarantees field_def");
-                let step = path.with_field(cf.response_name, |field_path| {
-                    let local_tree = RootFieldLocal::for_default_field(
-                        ctx.root_field_local,
-                        cf.field_name,
-                        || field_path.field_depth(),
-                    );
-                    finish_resolved_value_step(
-                        ctx,
-                        object_type,
-                        field_def,
-                        cf,
-                        field_path,
-                        local,
-                        InstStates::None,
-                        Ok((ValueInput::Owned(raw_val), local_tree)),
-                    )
-                });
-                let key = if bubbled {
-                    String::new()
-                } else {
-                    cf.response_name.to_owned()
-                };
-                match step {
-                    StepResult::Ready(FieldOutcome::Value(val)) => {
-                        raw.push((key, val));
-                    }
-                    StepResult::Ready(FieldOutcome::Omit) => {
-                        raw.push((key, Value::Null));
-                    }
-                    StepResult::Ready(FieldOutcome::NullBubble) => {
-                        bubbled = true;
-                        raw.push((String::new(), Value::Null));
-                    }
-                    StepResult::Pending(fut) => {
-                        raw.push((key, Value::Null));
-                        let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
-                        pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
-                    }
-                }
-            } else {
-                if !is_valid_leaf_fast(cf.leaf_kind, &raw_val)
-                    && finish_leaf_slow(ctx, object_type, cf, path, &mut raw_val)
-                {
-                    bubbled = true;
-                }
-                let key = if bubbled {
-                    String::new()
-                } else {
-                    cf.response_name.to_owned()
-                };
-                raw.push((key, raw_val));
+            if !is_valid_leaf_fast(cf.leaf_kind, &raw_val)
+                && finish_leaf_slow(ctx, object_type, cf, path, &mut raw_val)
+            {
+                bubbled = true;
             }
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            raw.push((key, raw_val));
         }
     }
+
+    #[cfg(debug_assertions)]
+    debug_assert!(phase1_errors.is_drained());
 
     if matches!(pending, PendingObjectFields::None) {
         return HybridStep::Ready(if bubbled {
@@ -8457,10 +9348,11 @@ fn execute_compiled_fields_wrapped<'a>(
     }
 
     StepResult::Pending(Box::pin(async move {
+        type CoercedFieldArgs = Option<Result<OrderedMap<String, Value>, GraphQLError>>;
         let mut bubbled = false;
-        let coerced_args: Option<Vec<Option<OrderedMap<String, Value>>>> = if any_args {
+        let coerced_args: Option<Vec<CoercedFieldArgs>> = if any_args {
             let mut v = Vec::with_capacity(n);
-            for (idx, entry) in entries.iter().enumerate() {
+            for entry in &entries {
                 let Some(field_def) = entry.field_def else {
                     v.push(None);
                     continue;
@@ -8477,20 +9369,8 @@ fn execute_compiled_fields_wrapped<'a>(
                     ctx.variables,
                     ctx.source,
                 ) {
-                    Ok(args) => v.push(Some(args)),
-                    Err(mut err) => {
-                        err.path = flat_paths[idx * stride..(idx + 1) * stride].to_vec();
-                        if err.locations.is_empty()
-                            && let Some(loc) = entry.location
-                        {
-                            err.locations.push(loc);
-                        }
-                        ctx.push_error(*err);
-                        if field_def.ty.is_non_null() {
-                            bubbled = true;
-                        }
-                        v.push(None);
-                    }
+                    Ok(args) => v.push(Some(Ok(args))),
+                    Err(err) => v.push(Some(Err(*err))),
                 }
             }
             Some(v)
@@ -8516,19 +9396,32 @@ fn execute_compiled_fields_wrapped<'a>(
                 let Some(field_def) = entry.field_def else {
                     continue;
                 };
+                let field_path_slice = &flat_paths[idx * stride..(idx + 1) * stride];
                 let arguments: &OrderedMap<String, Value> = if field_def.arguments.is_empty() {
                     &empty_args
-                } else if let Some(Some(args)) = coerced_args.as_ref().and_then(|v| v.get(idx)) {
-                    args
-                } else {
-                    // Argument coercion failed above: error already recorded.
-                    if !field_def.ty.is_non_null() && !bubbled {
-                        result_map.push_unique(entry.response_name.to_owned(), Value::Null);
+                } else if let Some(Some(res)) = coerced_args.as_ref().and_then(|v| v.get(idx)) {
+                    match res {
+                        Ok(args) => args,
+                        Err(err_template) => {
+                            let mut err = err_template.clone();
+                            err.path = field_path_slice.to_vec();
+                            if err.locations.is_empty()
+                                && let Some(loc) = entry.location
+                            {
+                                err.locations.push(loc);
+                            }
+                            ctx.push_error(err);
+                            if field_def.ty.is_non_null() {
+                                bubbled = true;
+                            } else if !bubbled {
+                                result_map.push_unique(entry.response_name.to_owned(), Value::Null);
+                            }
+                            continue;
+                        }
                     }
-                    continue;
+                } else {
+                    &empty_args
                 };
-
-                let field_path_slice = &flat_paths[idx * stride..(idx + 1) * stride];
                 let rctx = ResolveContext {
                     schema: ctx.schema,
                     parent: &parent_val,
@@ -10253,6 +11146,29 @@ fn complete_list_step<'a>(
                 });
             }
 
+            // Dedicated tight loop for borrowed lists of pure-leaf objects
+            // (e.g. a list inside a shared `Value::object` parent): projects
+            // `SharedSlice` items with zero per-item heap allocations.
+            if matches!(mode, OwnedParentMode::AllDefault)
+                && all_leaves
+                && !list_has_field_work
+                && let ValueInput::Borrowed(Value::List(items_slice)) = result
+            {
+                return StepResult::Ready(complete_borrowed_all_leaf_list(
+                    ctx,
+                    item_obj,
+                    item_non_null,
+                    parent_type_name,
+                    field_name,
+                    field_nodes[0].span,
+                    collected,
+                    hints,
+                    &mut loop_path,
+                    local,
+                    items_slice,
+                ));
+            }
+
             // Flat list-level async detached field resolution for owned lists of
             // `HybridCustomAndDefault` objects (e.g. DataLoader / async field on
             // every item): avoids allocating one `Box::pin` continuation per item
@@ -10305,12 +11221,9 @@ fn complete_list_step<'a>(
                             }
                             return HybridStep::Ready(Ok(Value::Null));
                         }
-                        match execute_compiled_fields_borrowed(
-                            ctx, item_obj, &item, collected, item_path, item_local, false,
-                        ) {
-                            StepResult::Ready(r) => HybridStep::Ready(r),
-                            StepResult::Pending(fut) => HybridStep::Pending(fut),
-                        }
+                        execute_compiled_fields_borrowed_parallel_raw(
+                            ctx, item_obj, &item, collected, item_path, item_local,
+                        )
                     });
                     match hybrid {
                         HybridStep::Ready(Ok(val)) => *slot = val,
@@ -10436,129 +11349,26 @@ fn complete_list_step<'a>(
                     );
                 }
                 ValueInput::Borrowed(Value::List(items_slice)) => {
-                    let mut out = Vec::with_capacity(len);
                     let use_flat_detached = !ctx.has_field_hooks
                         && !list_has_field_work
-                        && collected.len() > 1
-                        && has_custom;
-                    let mut detached_futs: Vec<
-                        BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
-                    > = Vec::new();
-                    let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
-                    for (idx, item) in items_slice.iter().enumerate() {
-                        if ctx.is_cancelled() {
-                            return StepResult::Ready(Err(NullBubble));
-                        }
-                        let item_local_owned = item_locals
-                            .as_mut()
-                            .and_then(|arr| arr.get_mut(idx))
-                            .and_then(Option::take)
-                            .map(|tree| tree.split_for_value(local).0);
-                        let item_local = item_local_owned.as_ref().unwrap_or(local);
-                        if use_flat_detached && !item.is_null() {
-                            let hybrid = loop_path.with_index(idx, |item_path| {
-                                execute_compiled_fields_borrowed_parallel_raw(
-                                    ctx, item_obj, item, collected, item_path, item_local,
-                                )
-                            });
-                            match hybrid {
-                                HybridStep::Ready(Ok(val)) => out.push(val),
-                                HybridStep::Ready(Err(NullBubble)) => {
-                                    if item_non_null {
-                                        bubbled = true;
-                                    }
-                                    out.push(Value::Null);
-                                }
-                                HybridStep::OneDetached {
-                                    result_map,
-                                    bubbled: item_bubbled,
-                                    slot_idx,
-                                    pending,
-                                } => {
-                                    if detached_futs.is_empty() && len > 1 {
-                                        detached_futs.reserve(len - idx);
-                                        detached_meta.reserve(len - idx);
-                                    }
-                                    let (fut, meta) = PendingListDetached::from_parts(
-                                        out.len(),
-                                        result_map,
-                                        item_bubbled,
-                                        slot_idx,
-                                        pending,
-                                    );
-                                    out.push(Value::Null);
-                                    detached_futs.push(fut);
-                                    detached_meta.push(meta);
-                                }
-                                HybridStep::Pending(fut) => {
-                                    pending_slots.push(out.len());
-                                    out.push(Value::Null);
-                                    pending_futs.push(fut);
-                                }
-                            }
-                            continue;
-                        }
-                        let item_step = loop_path.with_index(idx, |item_path| {
-                            if item.is_null() {
-                                if item_non_null {
-                                    push_non_null_error(
-                                        ctx,
-                                        parent_type_name,
-                                        field_name,
-                                        field_nodes[0].span,
-                                        item_path.to_vec(),
-                                    );
-                                    return StepResult::Ready(Err(NullBubble));
-                                }
-                                return StepResult::Ready(Ok(Value::Null));
-                            }
-                            execute_compiled_fields_step(
-                                ctx,
-                                item_obj,
-                                ValueInput::Borrowed(item),
-                                collected,
-                                mode,
-                                all_leaves,
-                                hints,
-                                item_path,
-                                item_local,
-                                false,
-                            )
-                        });
-
-                        match item_step {
-                            StepResult::Ready(Ok(val)) => out.push(val),
-                            StepResult::Ready(Err(NullBubble)) => {
-                                if item_non_null {
-                                    bubbled = true;
-                                }
-                                out.push(Value::Null);
-                            }
-                            StepResult::Pending(fut) => {
-                                pending_slots.push(out.len());
-                                out.push(Value::Null);
-                                pending_futs.push(fut);
-                            }
-                        }
-                    }
-                    if !detached_futs.is_empty() {
-                        return finalize_list_detached(
-                            ctx,
-                            out,
-                            bubbled,
-                            item_non_null,
-                            detached_futs,
-                            detached_meta,
-                            pending_slots,
-                            pending_futs,
-                        );
-                    }
-                    return finalize_list_results(
-                        out,
-                        bubbled,
+                        && (matches!(mode, OwnedParentMode::HybridCustomAndDefault)
+                            || (collected.len() > 1 && has_custom));
+                    return complete_borrowed_object_list(
+                        ctx,
+                        item_obj,
                         item_non_null,
-                        pending_slots,
-                        pending_futs,
+                        parent_type_name,
+                        field_name,
+                        field_nodes[0].span,
+                        collected,
+                        mode,
+                        all_leaves,
+                        use_flat_detached,
+                        hints,
+                        &mut loop_path,
+                        local,
+                        item_locals,
+                        items_slice,
                     );
                 }
                 _ => unreachable!(),
@@ -11050,6 +11860,322 @@ fn complete_abstract_list_step<'a>(
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn complete_borrowed_all_leaf_list<'a>(
+    ctx: &'a ExecCtx<'a>,
+    item_obj: &'a ObjectType,
+    item_non_null: bool,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    field_span: ast::Span,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    loop_path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    items_slice: &[Value],
+) -> Result<Value, NullBubble> {
+    let mut out = Vec::with_capacity(items_slice.len());
+    let mut bubbled = false;
+    let any_alias = collected.iter().any(|cf| cf.is_aliased);
+    let has_cancel = ctx.cancellation.is_some();
+    for (idx, item) in items_slice.iter().enumerate() {
+        if has_cancel && idx.trailing_zeros() >= 6 && ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
+        if let Value::Object(parent_map) = item {
+            let res = loop_path.with_index(idx, |item_path| {
+                execute_all_leaf_fields_borrowed(
+                    ctx, item_obj, parent_map, collected, hints, item_path, any_alias,
+                )
+            });
+            if let Ok(val) = res {
+                out.push(val);
+            } else {
+                out.push(Value::Null);
+                if item_non_null {
+                    bubbled = true;
+                }
+            }
+            continue;
+        }
+        if let Value::Typed(parent_arc) = item {
+            let mut arc_clone = Arc::clone(parent_arc);
+            let res = loop_path.with_index(idx, |item_path| {
+                execute_all_leaf_fields_typed(ctx, item_obj, &mut arc_clone, collected, item_path)
+            });
+            if let Ok(val) = res {
+                out.push(val);
+            } else {
+                out.push(Value::Null);
+                if item_non_null {
+                    bubbled = true;
+                }
+            }
+            continue;
+        }
+        if item.is_null() {
+            if item_non_null {
+                loop_path.with_index(idx, |item_path| {
+                    push_non_null_error(
+                        ctx,
+                        parent_type_name,
+                        field_name,
+                        field_span,
+                        item_path.to_vec(),
+                    );
+                });
+                bubbled = true;
+            }
+            out.push(Value::Null);
+            continue;
+        }
+        let res = loop_path.with_index(idx, |item_path| {
+            match execute_compiled_fields_borrowed(
+                ctx, item_obj, item, collected, item_path, local, false,
+            ) {
+                StepResult::Ready(r) => r,
+                StepResult::Pending(_) => {
+                    unreachable!("AllDefault all-leaf objects never suspend")
+                }
+            }
+        });
+        if let Ok(val) = res {
+            out.push(val);
+        } else {
+            out.push(Value::Null);
+            if item_non_null {
+                bubbled = true;
+            }
+        }
+    }
+    if bubbled {
+        Err(NullBubble)
+    } else {
+        Ok(Value::List(out))
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn complete_borrowed_object_list<'a>(
+    ctx: &'a ExecCtx<'a>,
+    item_obj: &'a ObjectType,
+    item_non_null: bool,
+    parent_type_name: &'a str,
+    field_name: &'a str,
+    field_span: ast::Span,
+    collected: &[CollectedField<'a>],
+    mode: OwnedParentMode,
+    all_leaves: bool,
+    use_flat_detached: bool,
+    hints: &mut [usize],
+    loop_path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    mut item_locals: Option<Box<[Option<LocalContextTree>]>>,
+    items_slice: &[Value],
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let len = items_slice.len();
+    let mut out = Vec::with_capacity(len);
+    let mut bubbled = false;
+    let mut pending_slots: Vec<usize> = Vec::new();
+    let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
+    let mut detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>> =
+        Vec::new();
+    let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
+
+    for (idx, item) in items_slice.iter().enumerate() {
+        if ctx.is_cancelled() {
+            return StepResult::Ready(Err(NullBubble));
+        }
+        let item_local_owned = item_locals
+            .as_mut()
+            .and_then(|arr| arr.get_mut(idx))
+            .and_then(Option::take)
+            .map(|tree| tree.split_for_value(local).0);
+        let item_local = item_local_owned.as_ref().unwrap_or(local);
+        if use_flat_detached && !item.is_null() {
+            let hybrid = loop_path.with_index(idx, |item_path| {
+                if matches!(mode, OwnedParentMode::HybridCustomAndDefault) {
+                    if let Value::Object(parent_map) = item {
+                        return execute_compiled_fields_hybrid_borrowed_raw(
+                            ctx, item_obj, item, parent_map, collected, hints, item_path,
+                            item_local,
+                        );
+                    }
+                    if let Value::Typed(parent_arc) = item {
+                        return execute_compiled_fields_hybrid_typed_raw(
+                            ctx,
+                            item_obj,
+                            Arc::clone(parent_arc),
+                            collected,
+                            item_path,
+                            item_local,
+                        );
+                    }
+                }
+                execute_compiled_fields_borrowed_parallel_raw(
+                    ctx, item_obj, item, collected, item_path, item_local,
+                )
+            });
+            match hybrid {
+                HybridStep::Ready(Ok(val)) => out.push(val),
+                HybridStep::Ready(Err(NullBubble)) => {
+                    if item_non_null {
+                        bubbled = true;
+                    }
+                    out.push(Value::Null);
+                }
+                HybridStep::OneDetached {
+                    result_map,
+                    bubbled: item_bubbled,
+                    slot_idx,
+                    pending,
+                } => {
+                    if detached_futs.is_empty() && len > 1 {
+                        detached_futs.reserve(len - idx);
+                        detached_meta.reserve(len - idx);
+                    }
+                    let (fut, meta) = PendingListDetached::from_parts(
+                        out.len(),
+                        result_map,
+                        item_bubbled,
+                        slot_idx,
+                        pending,
+                    );
+                    out.push(Value::Null);
+                    detached_futs.push(fut);
+                    detached_meta.push(meta);
+                }
+                HybridStep::Pending(fut) => {
+                    pending_slots.push(out.len());
+                    out.push(Value::Null);
+                    pending_futs.push(fut);
+                }
+            }
+            continue;
+        }
+        let item_step = loop_path.with_index(idx, |item_path| {
+            if item.is_null() {
+                if item_non_null {
+                    push_non_null_error(
+                        ctx,
+                        parent_type_name,
+                        field_name,
+                        field_span,
+                        item_path.to_vec(),
+                    );
+                    return StepResult::Ready(Err(NullBubble));
+                }
+                return StepResult::Ready(Ok(Value::Null));
+            }
+            execute_compiled_fields_step(
+                ctx,
+                item_obj,
+                ValueInput::Borrowed(item),
+                collected,
+                mode,
+                all_leaves,
+                hints,
+                item_path,
+                item_local,
+                false,
+            )
+        });
+
+        match item_step {
+            StepResult::Ready(Ok(val)) => out.push(val),
+            StepResult::Ready(Err(NullBubble)) => {
+                if item_non_null {
+                    bubbled = true;
+                }
+                out.push(Value::Null);
+            }
+            StepResult::Pending(fut) => {
+                pending_slots.push(out.len());
+                out.push(Value::Null);
+                pending_futs.push(fut);
+            }
+        }
+    }
+    if !detached_futs.is_empty() {
+        return finalize_list_detached(
+            ctx,
+            out,
+            bubbled,
+            item_non_null,
+            detached_futs,
+            detached_meta,
+            pending_slots,
+            pending_futs,
+        );
+    }
+    finalize_list_results(out, bubbled, item_non_null, pending_slots, pending_futs)
+}
+
+/// Cold fallback for lists that mix 1-detached items with multi-pending items:
+/// merges both into a single list-index-ordered [`JoinAll`] so error order
+/// matches [`finalize_list_results`] regardless of parent representation.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finalize_list_mixed_detached<'a>(
+    ctx: &'a ExecCtx<'a>,
+    items: Vec<Value>,
+    bubbled: bool,
+    item_non_null: bool,
+    detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>>,
+    detached_meta: Vec<PendingListDetached<'a>>,
+    pending_slots: Vec<usize>,
+    pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let total = detached_futs.len() + pending_futs.len();
+    let mut merged_slots = Vec::with_capacity(total);
+    let mut merged_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::with_capacity(total);
+
+    let mut det_iter = detached_meta.into_iter().zip(detached_futs).peekable();
+    let mut pen_iter = pending_slots.into_iter().zip(pending_futs).peekable();
+
+    while det_iter.peek().is_some() || pen_iter.peek().is_some() {
+        let take_det = match (det_iter.peek(), pen_iter.peek()) {
+            (Some((meta, _)), Some((slot, _))) => meta.list_idx < *slot,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if take_det {
+            let (mut meta, fut) = det_iter.next().expect("peeked Some");
+            merged_slots.push(meta.list_idx);
+            merged_futs.push(Box::pin(async move {
+                let res = fut.await;
+                let mut path_buf: Option<ActivePathBuf<'a>> = None;
+                let step = complete_detached_field_step(ctx, &meta, res, &mut path_buf);
+                drop(path_buf);
+                let outcome = match step {
+                    StepResult::Ready(r) => r,
+                    StepResult::Pending(child_fut) => child_fut.await,
+                };
+                match outcome {
+                    Ok(val) => {
+                        if meta.bubbled {
+                            Err(NullBubble)
+                        } else {
+                            meta.result_map.set_value_at(meta.slot_idx, val);
+                            Ok(Value::Object(meta.result_map))
+                        }
+                    }
+                    Err(NullBubble) => Err(NullBubble),
+                }
+            }));
+        } else {
+            let (slot, fut) = pen_iter.next().expect("peeked Some");
+            merged_slots.push(slot);
+            merged_futs.push(fut);
+        }
+    }
+
+    finalize_list_results(items, bubbled, item_non_null, merged_slots, merged_futs)
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[inline(never)]
 fn finalize_list_detached<'a>(
@@ -11062,47 +12188,23 @@ fn finalize_list_detached<'a>(
     pending_slots: Vec<usize>,
     pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
+    if !pending_futs.is_empty() {
+        return finalize_list_mixed_detached(
+            ctx,
+            items,
+            bubbled,
+            item_non_null,
+            detached_futs,
+            detached_meta,
+            pending_slots,
+            pending_futs,
+        );
+    }
     StepResult::Pending(Box::pin(async move {
-        let resolved = if pending_futs.is_empty() {
-            if detached_futs.len() == 1 {
-                vec![detached_futs.pop().expect("len == 1").await]
-            } else {
-                JoinAll::new(detached_futs).await
-            }
+        let resolved = if detached_futs.len() == 1 {
+            vec![detached_futs.pop().expect("len == 1").await]
         } else {
-            let mut det_join = JoinAll::new(detached_futs);
-            let mut pen_join = JoinAll::new(pending_futs);
-            let mut det_out = None;
-            let mut pen_out = None;
-            std::future::poll_fn(|cx| {
-                if det_out.is_none()
-                    && let std::task::Poll::Ready(v) = std::pin::Pin::new(&mut det_join).poll(cx)
-                {
-                    det_out = Some(v);
-                }
-                if pen_out.is_none()
-                    && let std::task::Poll::Ready(v) = std::pin::Pin::new(&mut pen_join).poll(cx)
-                {
-                    pen_out = Some(v);
-                }
-                if det_out.is_some() && pen_out.is_some() {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-            for (slot, res) in pending_slots.into_iter().zip(pen_out.unwrap()) {
-                match res {
-                    Ok(val) => items[slot] = val,
-                    Err(NullBubble) => {
-                        if item_non_null {
-                            bubbled = true;
-                        }
-                    }
-                }
-            }
-            det_out.unwrap()
+            JoinAll::new(detached_futs).await
         };
 
         let total_detached = detached_meta.len();

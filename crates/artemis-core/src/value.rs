@@ -1506,4 +1506,182 @@ mod tests {
         assert_eq!(Value::Float(f64::INFINITY).to_json_string(), "null");
         assert_eq!(Value::Float(f64::NEG_INFINITY).to_json_string(), "null");
     }
+
+    #[test]
+    fn json_encode_covers_ascii_escape_positions_and_stage_boundaries() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: usize) -> usize {
+                usize::try_from(self.next() % (n as u64)).unwrap()
+            }
+        }
+
+        fn rand_string(rng: &mut Rng, len: usize) -> String {
+            let mut s = String::new();
+            while s.len() < len {
+                let c = match rng.below(12) {
+                    0 => char::from(u8::try_from(rng.below(0x20)).unwrap()),
+                    1 => '"',
+                    2 => '\\',
+                    3 => '\u{7f}',
+                    4 => 'é',
+                    5 => '€',
+                    6 => '😀',
+                    7 => '/',
+                    8 => '\u{2028}',
+                    _ => char::from(b' ' + u8::try_from(rng.below(95)).unwrap()),
+                };
+                if s.len() + c.len_utf8() <= len {
+                    s.push(c);
+                } else {
+                    s.push('a');
+                }
+            }
+            s
+        }
+
+        // Every ASCII byte 0..0x80 at every position in strings of length 1..=20
+        // (exercises SWAR 8-byte fast path, tail bytes, and every escape branch).
+        for len in 1..=20usize {
+            for pos in 0..len {
+                for b in 0u8..0x80 {
+                    let mut bytes = vec![b'x'; len];
+                    bytes[pos] = b;
+                    let s = String::from_utf8(bytes).unwrap();
+                    let v = Value::String(s.clone());
+                    let encoded = v.to_json_string();
+                    assert_eq!(
+                        Value::from_json(&encoded).unwrap(),
+                        v,
+                        "len={len} pos={pos} b={b}"
+                    );
+
+                    let o = Value::object([
+                        (s.clone(), Value::Int(1)),
+                        (format!("{s}2"), Value::from(s.clone())),
+                    ]);
+                    let encoded_obj = o.to_json_string();
+                    assert_eq!(Value::from_json(&encoded_obj).unwrap(), o);
+                }
+            }
+        }
+
+        // Random strings straddling the 2 KiB thread-local staging buffer boundary.
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        for round in 0..1_000 {
+            let len = if round % 50 == 0 {
+                1500 + rng.below(3000)
+            } else {
+                rng.below(71)
+            };
+            let s = rand_string(&mut rng, len);
+            let pad = "p".repeat(JSON_STAGE_CAP.saturating_sub(rng.below(80) + len / 2) % 2100);
+            let v = Value::List(vec![
+                Value::from(pad),
+                Value::from(s.clone()),
+                Value::object([(s.clone(), Value::from(s))]),
+            ]);
+            let mut bytes = Vec::new();
+            v.write_json_bytes(|c| {
+                assert!(std::str::from_utf8(c).is_ok(), "chunk is not valid UTF-8");
+                bytes.extend_from_slice(c);
+            });
+            let encoded = v.to_json_string();
+            assert_eq!(encoded.as_bytes(), bytes.as_slice());
+            assert_eq!(Value::from_json(&encoded).unwrap(), v);
+        }
+    }
+
+    #[test]
+    fn json_encode_handles_reentrancy_panic_drop_and_threads() {
+        struct OnDrop(Value, String);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                assert_eq!(self.0.to_json_string(), self.1);
+            }
+        }
+
+        let inner = Value::object([("inner", Value::from("i\n\"x\"")), ("n", Value::Int(7))]);
+        let outer = Value::List(
+            (0..600)
+                .map(|i| Value::object([("k", Value::Int(i)), ("s", Value::from("outer-value"))]))
+                .collect(),
+        );
+        let plain = outer.to_json_string();
+        let inner_plain = inner.to_json_string();
+
+        // Re-entrant encoding inside the `write_json_bytes` chunk callback.
+        let mut got = Vec::new();
+        let mut inner_runs = Vec::new();
+        outer.write_json_bytes(|c| {
+            inner_runs.push(inner.to_json_string());
+            let mut nested = Vec::new();
+            inner.write_json_bytes(|c2| nested.extend_from_slice(c2));
+            assert_eq!(nested, inner_plain.as_bytes());
+            got.extend_from_slice(c);
+        });
+        assert_eq!(String::from_utf8(got).unwrap(), plain);
+        assert!(inner_runs.len() > 3, "expected several chunks");
+        assert!(inner_runs.iter().all(|s| *s == inner_plain));
+
+        // Panic while the thread-local staging buffer is borrowed, then encode again.
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut n = 0;
+            outer.write_json_bytes(|_| {
+                n += 1;
+                assert!(n != 2, "intentional panic mid-encode");
+            });
+        }));
+        assert!(r.is_err());
+        assert_eq!(outer.to_json_string(), plain);
+        assert_eq!(inner.to_json_string(), inner_plain);
+        let resp = crate::ExecutionResponse {
+            data: Some(inner.clone()),
+            errors: Vec::new(),
+            extensions: crate::OrderedMap::new(),
+            incremental: None,
+        };
+        assert_eq!(resp.to_json_string(), format!("{{\"data\":{inner_plain}}}"));
+
+        // Encode from a `Drop` that runs while the staging buffer is borrowed.
+        let mut guard = Some(OnDrop(inner, inner_plain));
+        let mut got = Vec::new();
+        outer.write_json_bytes(|c| {
+            guard.take();
+            got.extend_from_slice(c);
+        });
+        assert_eq!(String::from_utf8(got).unwrap(), plain);
+
+        // Concurrent threads sharing the thread-local encoder path.
+        let handles: Vec<_> = (0..8_i64)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    for i in 0..500_i64 {
+                        let repeat_len = usize::try_from((i * 7) % 300).unwrap();
+                        let s_val = "x".repeat(repeat_len);
+                        let v = Value::object([
+                            ("t", Value::Int(t)),
+                            ("i", Value::Int(i)),
+                            ("s", Value::from(s_val.clone())),
+                        ]);
+                        assert_eq!(
+                            v.to_json_string(),
+                            format!("{{\"t\":{t},\"i\":{i},\"s\":\"{s_val}\"}}")
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
 }
