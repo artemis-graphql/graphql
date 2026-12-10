@@ -49,7 +49,8 @@ pub use error::{ErrorKind, ParseError};
 pub use lexer::{Lexer, Token, TokenKind, dedent_block_string_lines};
 pub use parser::{
     ParseOptions, ParseOutput, parse, parse_const_value, parse_executable, parse_schema_coordinate,
-    parse_type, parse_type_system, parse_value, parse_value_with_options, parse_with_options,
+    parse_type, parse_type_system, parse_type_with_options, parse_value, parse_value_with_options,
+    parse_with_options,
 };
 pub use printer::{
     PrintOptions, is_printable_as_block_string, print_document, print_document_compact,

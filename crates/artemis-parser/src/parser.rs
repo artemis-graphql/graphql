@@ -299,16 +299,19 @@ fn expect_coord_byte(source: &str, pos: &mut usize, expected: u8) -> Result<usiz
 
 /// Parse a single GraphQL type reference (e.g. `[User!]!`).
 pub fn parse_type(source: &str) -> Result<Type, Vec<ParseError>> {
-    if source.len() > u32::MAX as usize {
-        return Err(vec![ParseError::new(
-            ErrorKind::DocumentTooLarge,
-            "document exceeds maximum supported size of 4 GiB",
-            Span::empty(0),
-            source,
-        )]);
+    parse_type_with_options(source, ParseOptions::default())
+}
+
+/// Parse a single GraphQL type reference (e.g. `[User!]!`) with explicit [`ParseOptions`].
+pub fn parse_type_with_options(
+    source: &str,
+    options: ParseOptions,
+) -> Result<Type, Vec<ParseError>> {
+    if let Err(err) = check_source_length(source, options) {
+        return Err(vec![err]);
     }
 
-    let mut parser = Parser::new(source, ParseOptions::default());
+    let mut parser = Parser::new(source, options);
     let ty = parser.parse_type();
     if !parser.at(TokenKind::Eof) {
         let tok = parser.current;
