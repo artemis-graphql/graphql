@@ -869,8 +869,8 @@ impl BatchEntity<'_> {
         let (item_val, local_tree) = match item {
             Ok(ResolvedValue {
                 value,
-                local_context,
-            }) => (Ok(value), local_context),
+                local_updates,
+            }) => (Ok(value), local_updates),
             Err(err) => (Err(err), None),
         };
         let event = self.classify(schema, &item_val);
@@ -940,7 +940,7 @@ impl<'c, 'a> AppendSlots<'c, 'a> {
         let settled = entity.settle_value(self.ctx.schema, item);
         self.list.push_parts(settled.value, settled.local_context);
         if let Some(err) = settled.error {
-            self.ctx.add_error_at(&[PathSegment::Index(idx)], err);
+            self.ctx.report_error_at(&[PathSegment::Index(idx)], err);
         }
     }
 
@@ -998,7 +998,8 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
         item: Result<ResolvedValue, FieldError>,
     ) {
         let settled = entity.settle_value(self.ctx.schema, item);
-        self.list.set(idx, settled.value, settled.local_context);
+        self.list
+            .set_parts(idx, settled.value, settled.local_context);
         if let Some(err) = settled.error {
             self.fail(idx, err);
         }
@@ -1009,7 +1010,7 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
     }
 
     fn fail(&self, idx: usize, error: FieldError) {
-        self.ctx.add_error_at(&[PathSegment::Index(idx)], error);
+        self.ctx.report_error_at(&[PathSegment::Index(idx)], error);
     }
 
     fn settle_batch(
@@ -1079,7 +1080,7 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
 
 impl FieldResolver for EntitiesResolver {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        let Some(Value::List(reps)) = ctx.arg("representations") else {
+        let Some(Value::List(reps)) = ctx.arg_value("representations") else {
             return ResolveFuture::Ready(Err(FieldError::new(
                 "_entities requires a list of representations",
             )));
@@ -1108,7 +1109,7 @@ impl EntitiesResolver {
         let mut last_pos = 0usize;
         for (i, rep) in reps.iter().enumerate() {
             let Value::Object(fields) = rep else {
-                ctx.add_error_at(
+                ctx.report_error_at(
                     &[PathSegment::Index(i)],
                     FieldError::new("_Any must be an object with a string \"__typename\""),
                 );
@@ -1117,14 +1118,14 @@ impl EntitiesResolver {
             let typename = match get_typename(fields) {
                 Some(Value::String(s)) => s.as_str(),
                 Some(_) => {
-                    ctx.add_error_at(
+                    ctx.report_error_at(
                         &[PathSegment::Index(i)],
                         FieldError::new("_Any \"__typename\" must be a string"),
                     );
                     continue;
                 }
                 None => {
-                    ctx.add_error_at(
+                    ctx.report_error_at(
                         &[PathSegment::Index(i)],
                         FieldError::new("_Any representation is missing \"__typename\""),
                     );
@@ -1160,7 +1161,7 @@ impl EntitiesResolver {
                     batches.push_new(entity, resolver, i, n, &mut last_pos);
                 }
                 // Routing failure: the slot is Failed before any batch starts.
-                Err(err) => ctx.add_error_at(&[PathSegment::Index(i)], err),
+                Err(err) => ctx.report_error_at(&[PathSegment::Index(i)], err),
             }
         }
         batches
@@ -2052,7 +2053,7 @@ mod tests {
             slots.settle_item(
                 1,
                 entity,
-                Ok(ResolvedValue::with_tree(
+                Ok(ResolvedValue::with_local_updates(
                     Value::object([("id", Value::from("1"))]),
                     Some(Box::new(noop_tree())),
                 )),
@@ -2089,7 +2090,7 @@ mod tests {
             assert!(!slots.list.has_locals());
             let resolved = slots.into_resolved();
             assert!(
-                resolved.local_context.is_none(),
+                resolved.local_updates.is_none(),
                 "overwriting the only scoped slot with a plain value must clear its local context"
             );
 
@@ -2104,7 +2105,7 @@ mod tests {
             assert!(!slots.list.has_locals());
             let resolved = slots.into_resolved();
             assert_eq!(resolved.value, Value::List(vec![Value::Null, Value::Null]));
-            assert!(resolved.local_context.is_none());
+            assert!(resolved.local_updates.is_none());
         });
     }
 
@@ -2136,7 +2137,7 @@ mod tests {
                 Ok(ResolvedValue::new(Value::Null).with_local(11u32)),
             );
             let resolved = slots.into_resolved();
-            let tree = resolved.local_context.expect("slot 2 has local context");
+            let tree = resolved.local_updates.expect("slot 2 has local context");
             let (_, items) = tree.split_for_value(&LocalContext::new());
             let items = items.expect("list items");
             assert_eq!(items.len(), 3);
@@ -2295,7 +2296,7 @@ mod tests {
                     Value::object([("id", Value::from("2")), ("__typename", Value::from("A"))]),
                 ])
             );
-            let tree = resolved.local_context.expect("slot 0 preserved local");
+            let tree = resolved.local_updates.expect("slot 0 preserved local");
             let (_, items) = tree.split_for_value(&LocalContext::new());
             let items = items.expect("list items");
             assert_eq!(items.len(), 3);

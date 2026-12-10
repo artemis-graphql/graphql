@@ -80,7 +80,7 @@ pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
                     .map_or_else(
                         || {
                             schema
-                                .get_type(frag.type_condition.as_str())
+                                .type_def(frag.type_condition.as_str())
                                 .filter(|t| t.is_composite_type())
                         },
                         |entry| entry.composite_type,
@@ -94,7 +94,7 @@ pub(crate) fn check_incremental_directives(ctx: &mut ValidationContext<'_>) {
         let mut err = crate::error::GraphQLError::new(message);
         if let Some(source) = ctx.source {
             for span in spans {
-                err = err.with_location(crate::error::ErrorLocation::from_span(source, span));
+                err = err.with_location(crate::error::SourceLocation::from_span(source, span));
             }
         }
         ctx.errors.push(err);
@@ -123,7 +123,7 @@ fn collect_used_fragments<'a>(
                     stack.push(&inline.selection_set);
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    let name = spread.fragment_name.as_str();
+                    let name = spread.name.as_str();
                     if out.insert(name)
                         && let Some(entry) = fragments.get(name)
                     {
@@ -213,7 +213,7 @@ impl<'a> Walker<'a> {
                     if let Some(sub) = &field.selection_set {
                         let child = resolve_field_def().and_then(|fd| {
                             self.ctx_schema
-                                .get_type(fd.ty.named_type())
+                                .type_def(fd.ty.type_name())
                                 .filter(|t| t.is_composite_type())
                         });
                         self.walk(child, sub, in_sub);
@@ -228,7 +228,7 @@ impl<'a> Walker<'a> {
                     let next = match &inline.type_condition {
                         Some(tc) => self
                             .ctx_schema
-                            .get_type(tc.as_str())
+                            .type_def(tc.as_str())
                             .filter(|t| t.is_composite_type()),
                         None => parent,
                     };

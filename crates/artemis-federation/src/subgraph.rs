@@ -138,7 +138,7 @@ impl SubgraphBuilder {
         field_name: impl Into<String>,
         resolver: impl FieldResolver + 'static,
     ) -> Self {
-        self.map_schema_builder(|b| b.field_resolver(type_name, field_name, resolver))
+        self.map_schema_builder(|b| b.resolver_impl(type_name, field_name, resolver))
     }
 
     /// Register a synchronous field resolver closure.
@@ -174,7 +174,7 @@ impl SubgraphBuilder {
         abstract_type: impl Into<String>,
         resolver: impl TypeResolver + 'static,
     ) -> Self {
-        self.map_schema_builder(|b| b.type_resolver(abstract_type, resolver))
+        self.map_schema_builder(|b| b.type_resolver_impl(abstract_type, resolver))
     }
 
     /// Register a custom scalar coercer.
@@ -235,18 +235,23 @@ impl SubgraphBuilder {
 
     /// Transform the SDL, build the executable schema, and validate it.
     pub fn build(self) -> Result<Subgraph, FederationError> {
-        if !self.diagnostics.is_empty() {
-            return Err(FederationError::new(self.diagnostics));
-        }
         let transformed = match self.transformed {
-            None => transform(self.docs)?,
-            Some(transformed) if self.docs.is_empty() => transformed,
+            None => {
+                if !self.diagnostics.is_empty() {
+                    return Err(FederationError::new(self.diagnostics));
+                }
+                transform(self.docs)?
+            }
+            Some(transformed) if self.docs.is_empty() && self.diagnostics.is_empty() => transformed,
             Some(_) => {
-                return Err(FederationError::single(
-                    ErrorCode::InvalidGraphQL,
-                    "SDL was added to a SubgraphBuilder that builds from an already \
-                     transformed subgraph (add_transformed); add all SDL before transforming",
+                let mut diagnostics = Vec::with_capacity(self.diagnostics.len() + 1);
+                diagnostics.push(Diagnostic::new(
+                    ErrorCode::ConflictingSchemaSource,
+                    "cannot combine add_sdl/add_ast with add_transformed on the same \
+                     SubgraphBuilder; add all SDL before calling transform",
                 ));
+                diagnostics.extend(self.diagnostics);
+                return Err(FederationError::new(diagnostics));
             }
         };
         let metadata = Arc::new(transformed.metadata);
@@ -287,7 +292,7 @@ impl SubgraphBuilder {
         let service_sdl = Arc::clone(&sdl);
         let mut builder = self
             .schema_builder
-            .add_ast_owned(transformed.document)
+            .add_ast(transformed.document)
             .scalar_coercer("_Any", AnyCoercer)
             .sync_resolver(query.clone(), "_service", move |_| {
                 Ok(Value::object([(
@@ -296,7 +301,7 @@ impl SubgraphBuilder {
                 )]))
             });
         if metadata.has_entities() {
-            builder = builder.field_resolver(
+            builder = builder.resolver_impl(
                 query,
                 "_entities",
                 EntitiesResolver {

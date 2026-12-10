@@ -341,7 +341,7 @@ fn exec(schema: &Schema, case: &Case, instrumented: bool) -> Outcome {
     let world = World::default();
     let mut request = case.request(&world);
     if instrumented {
-        request = request.with_instrumentation(Arc::new(NoopInstrumentation));
+        request = request.instrumentation(Arc::new(NoopInstrumentation));
     }
     let response = block_on(execute(schema, request), &world);
     Outcome {
@@ -652,7 +652,7 @@ fn subscription_events() {
             let world = World::default();
             let mut request = case.request(&world);
             if instrumented {
-                request = request.with_instrumentation(Arc::new(NoopInstrumentation));
+                request = request.instrumentation(Arc::new(NoopInstrumentation));
             }
             let stream = block_on(subscribe(&schema, request), &world).expect("subscribed");
             let events = drain(stream, &world);
@@ -688,7 +688,7 @@ fn incremental(schema: &Schema, case: &Case, instrumented: bool) -> (Vec<String>
     let world = World::default();
     let mut request = case.request(&world);
     if instrumented {
-        request = request.with_instrumentation(Arc::new(NoopInstrumentation));
+        request = request.instrumentation(Arc::new(NoopInstrumentation));
     }
     let payloads = match block_on(execute_incremental(schema, request), &world) {
         Ok(stream) => drain(stream, &world),

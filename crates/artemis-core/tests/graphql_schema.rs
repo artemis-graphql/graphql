@@ -83,11 +83,11 @@ fn builds_schema_with_extensions() {
         .build()
         .expect("valid extended schema");
 
-    let user = schema.get_type("User").unwrap().as_object().unwrap();
+    let user = schema.type_def("User").unwrap().as_object().unwrap();
     assert!(user.fields.contains_key("email"));
-    let role = schema.get_type("Role").unwrap().as_enum().unwrap();
+    let role = schema.type_def("Role").unwrap().as_enum().unwrap();
     assert!(role.values.contains_key("MEMBER"));
-    let dt = schema.get_type("DateTime").unwrap().as_scalar().unwrap();
+    let dt = schema.type_def("DateTime").unwrap().as_scalar().unwrap();
     assert_eq!(
         dt.specified_by_url.as_deref(),
         Some("https://scalars.graphql.org/andimarek/date-time")

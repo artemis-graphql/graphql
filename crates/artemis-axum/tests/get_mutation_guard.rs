@@ -11,13 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse};
-use artemis_core::{
-    Instrumentation, InstrumentationPhases, OPERATION_NOT_ALLOWED_CODE, RequestAction,
-    RequestContext,
-};
+use artemis_core::{Instrumentation, InstrumentationPhases, RequestAction, RequestContext};
 use artemis_server::{
-    ApqConfig, OperationTypes, PERSISTED_QUERY_NOT_FOUND_CODE, Request as GqlRequest, Server,
-    Value, sha256_hex, stream,
+    ApqConfig, OperationTypes, Request as GqlRequest, Server, Value, codes, sha256_hex, stream,
 };
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -248,7 +244,7 @@ async fn via_parts(
             .extensions
             .get("code")
             .and_then(Value::as_str),
-        Some(OPERATION_NOT_ALLOWED_CODE)
+        Some(codes::OPERATION_NOT_ALLOWED)
     );
     let response = GraphQLResponse::new(response, format);
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -459,7 +455,7 @@ async fn registering_posts_race_polling_gets() {
                     let body = artemis_core::json::parse_slice(&sent.body).unwrap();
                     assert!(
                         body.to_json_string()
-                            .contains(PERSISTED_QUERY_NOT_FOUND_CODE),
+                            .contains(codes::PERSISTED_QUERY_NOT_FOUND),
                         "{}",
                         body.to_json_string()
                     );

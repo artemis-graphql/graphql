@@ -89,7 +89,7 @@ pub(crate) fn overlapping_fields_can_be_merged(ctx: &mut ValidationContext<'_>) 
                     .map_or_else(
                         || {
                             ctx.schema
-                                .get_type(frag.type_condition.as_str())
+                                .type_def(frag.type_condition.as_str())
                                 .filter(|t| t.is_composite_type())
                         },
                         |entry| entry.composite_type,
@@ -163,7 +163,7 @@ impl<'a> MergeValidator<'a> {
             if let Some((fname, sub)) = *item {
                 let next_parent = parent_type
                     .and_then(|p| self.schema.get_type_field_def(p, fname))
-                    .and_then(|fd| self.schema.get_type(fd.ty.named_type()))
+                    .and_then(|fd| self.schema.type_def(fd.ty.type_name()))
                     .filter(|t| t.is_composite_type());
                 self.check_selection_set_recursive(next_parent, sub);
             }
@@ -238,7 +238,7 @@ impl<'a> MergeValidator<'a> {
                     if let Some(sub) = &f.selection_set {
                         let next_parent = parent_type
                             .and_then(|p| self.schema.get_type_field_def(p, f.name.as_str()))
-                            .and_then(|fd| self.schema.get_type(fd.ty.named_type()))
+                            .and_then(|fd| self.schema.type_def(fd.ty.type_name()))
                             .filter(|t| t.is_composite_type());
                         self.check_selection_set_recursive(next_parent, sub);
                     }
@@ -247,7 +247,7 @@ impl<'a> MergeValidator<'a> {
                     let next_parent = match &inline.type_condition {
                         Some(tc) => self
                             .schema
-                            .get_type(tc.as_str())
+                            .type_def(tc.as_str())
                             .filter(|t| t.is_composite_type()),
                         None => parent_type,
                     };
@@ -314,14 +314,14 @@ impl<'a> MergeValidator<'a> {
                     let next_parent = match &inline.type_condition {
                         Some(tc) => self
                             .schema
-                            .get_type(tc.as_str())
+                            .type_def(tc.as_str())
                             .filter(|t| t.is_composite_type()),
                         None => parent_type,
                     };
                     self.collect_fields_rec(next_parent, &inline.selection_set, fields, frag_names);
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    let fname = spread.fragment_name.as_str();
+                    let fname = spread.name.as_str();
                     if !frag_names.contains(&fname) {
                         frag_names.push(fname);
                     }
@@ -341,7 +341,7 @@ impl<'a> MergeValidator<'a> {
                     Self::collect_direct_fragment_names(&inline.selection_set, out);
                 }
                 ast::Selection::FragmentSpread(spread) => {
-                    out.push(spread.fragment_name.as_str());
+                    out.push(spread.name.as_str());
                 }
             }
         }
@@ -613,12 +613,12 @@ impl<'a> MergeValidator<'a> {
                         let sub_parent_a = a
                             .field_def
                             .as_ref()
-                            .and_then(|d| self.schema.get_type(d.ty.named_type()))
+                            .and_then(|d| self.schema.type_def(d.ty.type_name()))
                             .filter(|t| t.is_composite_type());
                         let sub_parent_b = b
                             .field_def
                             .as_ref()
-                            .and_then(|d| self.schema.get_type(d.ty.named_type()))
+                            .and_then(|d| self.schema.type_def(d.ty.type_name()))
                             .filter(|t| t.is_composite_type());
 
                         let (sub_map_a, sub_frags_a) =
@@ -719,8 +719,8 @@ fn do_types_conflict(schema: &Schema, type_a: &TypeRef, type_b: &TypeRef) -> boo
             if na == nb {
                 return false;
             }
-            let a_leaf = schema.get_type(na).is_some_and(TypeDef::is_leaf_type);
-            let b_leaf = schema.get_type(nb).is_some_and(TypeDef::is_leaf_type);
+            let a_leaf = schema.type_def(na).is_some_and(TypeDef::is_leaf_type);
+            let b_leaf = schema.type_def(nb).is_some_and(TypeDef::is_leaf_type);
             a_leaf || b_leaf
         }
     }

@@ -53,14 +53,14 @@ pub(crate) fn mutation_over_get() -> GraphQLRejection {
 }
 
 /// The `artemis_server::Response` representation of [`mutation_over_get`],
-/// carrying [`artemis_core::OPERATION_NOT_ALLOWED_CODE`] so
+/// carrying [`artemis_core::codes::OPERATION_NOT_ALLOWED`] so
 /// [`GraphQLResponse`] classifies decode-time and execution-time refusals
 /// identically from `(&response, format)` alone.
 pub(crate) fn mutation_over_get_response() -> artemis_server::Response {
     artemis_server::Response::from_errors(vec![
         artemis_core::GraphQLError::new(mutation_over_get().message()).with_extension(
             "code",
-            artemis_core::Value::from(artemis_core::OPERATION_NOT_ALLOWED_CODE),
+            artemis_core::Value::from(artemis_core::codes::OPERATION_NOT_ALLOWED),
         ),
     ])
 }
@@ -311,7 +311,7 @@ impl GraphQLRequest {
     /// excludes them, so the server refuses one whatever resolves its
     /// document (a persisted operation, which the extractor has no server
     /// to look up, or an instrumentation), with a request error coded
-    /// [`OPERATION_NOT_ALLOWED`](artemis_server::OPERATION_NOT_ALLOWED_CODE).
+    /// [`OPERATION_NOT_ALLOWED`](artemis_server::codes::OPERATION_NOT_ALLOWED).
     /// Pair the response with the format in a
     /// [`GraphQLResponse::new`](crate::GraphQLResponse::new) to answer that
     /// refusal as [`GraphQLRequest::execute`] does (`405`, `Allow: POST`).

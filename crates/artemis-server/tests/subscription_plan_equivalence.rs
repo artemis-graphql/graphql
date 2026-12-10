@@ -33,7 +33,7 @@ impl BatchLoader for Names {
     type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
@@ -296,7 +296,7 @@ impl BatchLoader for Recorded {
     type Key = i64;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, FieldError>> + Send {

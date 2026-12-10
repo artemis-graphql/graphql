@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
-use artemis_core::{FieldError, SUBSCRIPTION_NEEDS_STREAM};
+use artemis_core::FieldError;
+use artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE;
 use artemis_dataloader::{BatchLoader, DataLoader, LoadFuture};
 use artemis_server::stream::{self, Stream};
 use artemis_server::{Request, Response, ResponseStream, Server, Value};
@@ -27,7 +28,7 @@ impl BatchLoader for Names {
     type Key = i64;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, FieldError>> + Send {
@@ -164,7 +165,7 @@ impl BatchLoader for Stalls {
     type Key = i64;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         _: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, FieldError>> + Send {
@@ -294,7 +295,7 @@ fn expected(subscribe: bool, op: &str, valid: bool, selection: &str) -> Outcome 
         _ => {}
     }
     match (subscribe, op) {
-        (false, "subscription") => Outcome::RequestError(SUBSCRIPTION_NEEDS_STREAM),
+        (false, "subscription") => Outcome::RequestError(SUBSCRIPTION_NEEDS_STREAM_MESSAGE),
         (true, "subscription") => Outcome::Streamed,
         _ => Outcome::Executed,
     }
@@ -474,7 +475,7 @@ fn expected_delivery(entry: &str, op: &str, directive: &str, enabled: bool) -> D
     }
     let active = matches!(directive, "defer" | "stream" | "defer if: $v = true");
     match (entry, op) {
-        ("execute", "subscription") => Delivery::RequestError(SUBSCRIPTION_NEEDS_STREAM),
+        ("execute", "subscription") => Delivery::RequestError(SUBSCRIPTION_NEEDS_STREAM_MESSAGE),
         ("execute_incremental", "subscription") => {
             Delivery::RequestError("execute it with `subscribe`")
         }

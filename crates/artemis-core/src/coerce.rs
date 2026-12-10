@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use artemis_parser as ast;
 
-use crate::error::{ErrorLocation, FieldError, GraphQLError};
+use crate::error::{FieldError, GraphQLError, SourceLocation};
 use crate::map::OrderedMap;
 use crate::types::{InputValueDef, ScalarType, Schema, TypeDef, TypeRef, is_builtin_scalar};
 use crate::value::Value;
@@ -23,7 +23,7 @@ pub fn coerce_variable_values(
     let mut errors = Vec::new();
 
     for var_def in &operation.variable_definitions {
-        let var_name = var_def.variable.as_str();
+        let var_name = var_def.name.as_str();
         let var_type = TypeRef::from_ast(&var_def.ty);
 
         if !schema.is_input_type(&var_type) {
@@ -82,7 +82,7 @@ pub fn coerce_variable_values(
             CoercePath::Var(var_name),
             &mut |tname, fname| {
                 Ok(schema
-                    .get_type(tname)
+                    .type_def(tname)
                     .and_then(TypeDef::as_input_object)
                     .and_then(|io| io.fields.get(fname))
                     .and_then(|f| f.default_value.clone()))
@@ -128,7 +128,7 @@ pub fn coerce_argument_values(
 
     for (arg_name, arg_def) in arg_defs {
         let arg_node = arg_nodes.iter().find(|a| a.name.as_str() == arg_name);
-        let location = |span: ast::Span| source.map(|s| ErrorLocation::from_span(s, span));
+        let location = |span: ast::Span| source.map(|s| SourceLocation::from_span(s, span));
 
         match arg_node {
             None => {
@@ -212,7 +212,7 @@ pub fn coerce_input_value(
 ) -> Result<Value, Vec<String>> {
     coerce_input_value_with_default_resolver(schema, value, ty, path, &mut |tname, fname| {
         Ok(schema
-            .get_type(tname)
+            .type_def(tname)
             .and_then(TypeDef::as_input_object)
             .and_then(|io| io.fields.get(fname))
             .and_then(|f| f.default_value.clone()))
@@ -285,7 +285,7 @@ where
                     // resolve the scalar type definition once before the loop instead of per item.
                     let item_non_null = inner.is_non_null();
                     if let TypeRef::Named(scalar_name) = inner.nullable_type()
-                        && let Some(TypeDef::Scalar(scalar)) = schema.get_type(scalar_name)
+                        && let Some(TypeDef::Scalar(scalar)) = schema.type_def(scalar_name)
                     {
                         let mut out = Vec::with_capacity(items.len());
                         let mut errors = Vec::new();
@@ -348,7 +348,7 @@ where
             if value.is_null() {
                 return Ok(Value::Null);
             }
-            let Some(type_def) = schema.get_type(name) else {
+            let Some(type_def) = schema.type_def(name) else {
                 return Err(vec![format!("Unknown input type \"{name}\" at {path}.")]);
             };
             match type_def {
@@ -509,7 +509,7 @@ pub fn coerce_ast_value(
 ) -> Result<Value, String> {
     coerce_ast_value_with_default_resolver(schema, node, ty, variables, &mut |tname, fname| {
         Ok(schema
-            .get_type(tname)
+            .type_def(tname)
             .and_then(TypeDef::as_input_object)
             .and_then(|io| io.fields.get(fname))
             .and_then(|f| f.default_value.clone()))
@@ -604,7 +604,7 @@ where
             if matches!(node.kind, ast::ValueKind::Null) {
                 return Ok(Value::Null);
             }
-            let Some(type_def) = schema.get_type(name) else {
+            let Some(type_def) = schema.type_def(name) else {
                 return Err(format!("Unknown input type \"{name}\"."));
             };
             match type_def {

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-pub(crate) type BoxedDispatchFuture<'a> = Pin<Box<dyn Future<Output = usize> + Send + 'a>>;
+use crate::loader::DispatchFuture;
 
 /// Inline capacity for [`JoinAllSum`] before spilling to a heap `Vec`.
 pub(crate) const INLINE_JOIN_CAP: usize = 4;
@@ -16,22 +16,22 @@ pub(crate) const INLINE_JOIN_CAP: usize = 4;
 /// `Vec` allocation for the common 2–4 concurrent loader wave).
 pub(crate) enum JoinAllSum<'a> {
     Inline {
-        pending: [Option<BoxedDispatchFuture<'a>>; INLINE_JOIN_CAP],
+        pending: [Option<DispatchFuture<'a>>; INLINE_JOIN_CAP],
         total: usize,
     },
     Spilled {
-        pending: Vec<BoxedDispatchFuture<'a>>,
+        pending: Vec<DispatchFuture<'a>>,
         total: usize,
     },
     Completed,
 }
 
 impl<'a> JoinAllSum<'a> {
-    pub(crate) fn inline(pending: [Option<BoxedDispatchFuture<'a>>; INLINE_JOIN_CAP]) -> Self {
+    pub(crate) fn inline(pending: [Option<DispatchFuture<'a>>; INLINE_JOIN_CAP]) -> Self {
         Self::Inline { pending, total: 0 }
     }
 
-    pub(crate) fn spilled(pending: Vec<BoxedDispatchFuture<'a>>) -> Self {
+    pub(crate) fn spilled(pending: Vec<DispatchFuture<'a>>) -> Self {
         Self::Spilled { pending, total: 0 }
     }
 }

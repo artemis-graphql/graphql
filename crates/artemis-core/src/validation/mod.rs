@@ -23,7 +23,7 @@ pub fn validate(schema: &Schema, document: &ast::Document) -> Vec<GraphQLError> 
 }
 
 /// Validate an executable GraphQL [`ast::Document`] against a [`Schema`],
-/// attaching 1-based line/column [`crate::ErrorLocation`]s computed from `source`.
+/// attaching 1-based line/column [`crate::SourceLocation`]s computed from `source`.
 pub fn validate_with_source(
     schema: &Schema,
     document: &ast::Document,
@@ -232,7 +232,7 @@ impl<'a> ValidationContext<'a> {
                             .with_span(source, frag.name.span),
                         );
                     } else {
-                        let type_def = schema.get_type(frag.type_condition.as_str());
+                        let type_def = schema.type_def(frag.type_condition.as_str());
                         let composite_type = type_def.filter(|t| t.is_composite_type());
                         fragments.push_unique(
                             fname,
@@ -306,7 +306,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
             {
                 (Some(idx), entry.type_def, entry.composite_type)
             } else {
-                let td = ctx.schema.get_type(tc_str);
+                let td = ctx.schema.type_def(tc_str);
                 (None, td, td.filter(|t| t.is_composite_type()))
             };
 
@@ -494,8 +494,8 @@ fn walk_selection_set_fused<'a>(
                 let fdef = if let Some(parent_def) = field_parent {
                     let fdef = schema.get_type_field_def(parent_def, fname);
                     if let Some(fd) = fdef {
-                        let named = fd.ty.named_type();
-                        if let Some(target_ty) = schema.get_type(named) {
+                        let named = fd.ty.type_name();
+                        if let Some(target_ty) = schema.type_def(named) {
                             if target_ty.is_leaf_type() {
                                 if let Some(sub) = &field.selection_set {
                                     errors.push((
@@ -574,7 +574,7 @@ fn walk_selection_set_fused<'a>(
                 let (next_field_parent, next_spread_parent) = match &inline.type_condition {
                     Some(tc) => {
                         let tc_name = tc.as_str();
-                        match schema.get_type(tc_name) {
+                        match schema.type_def(tc_name) {
                             None => {
                                 errors.push((format!("Unknown type \"{tc_name}\"."), tc.span));
                                 (None, spread_parent)
@@ -629,7 +629,7 @@ fn walk_selection_set_fused<'a>(
                     );
                     *saw_incremental |= has_incremental_directive(&spread.directives);
                 }
-                let sname = spread.fragment_name.as_str();
+                let sname = spread.name.as_str();
                 if let Some((frag_idx, entry)) = fragments.get_full(sname) {
                     spreads.push((frag_idx, spread));
                     if let (Some(p), Some(frag_ty)) = (spread_parent, entry.composite_type)
@@ -645,10 +645,7 @@ fn walk_selection_set_fused<'a>(
                         ));
                     }
                 } else {
-                    errors.push((
-                        format!("Unknown fragment \"{sname}\"."),
-                        spread.fragment_name.span,
-                    ));
+                    errors.push((format!("Unknown fragment \"{sname}\"."), spread.name.span));
                 }
             }
         }

@@ -21,7 +21,7 @@
 //! let schema = SchemaBuilder::new()
 //!     .add_sdl("type Query { hello(name: String = \"world\"): String! }")
 //!     .sync_resolver("Query", "hello", |ctx| {
-//!         let name = ctx.arg("name").and_then(Value::as_str).unwrap_or("world");
+//!         let name = ctx.arg_value("name").and_then(Value::as_str).unwrap_or("world");
 //!         Ok(Value::String(format!("Hello, {name}!")))
 //!     })
 //!     .build()
@@ -60,21 +60,23 @@ pub mod types;
 pub mod validation;
 pub mod value;
 
+pub use artemis_parser::ParseOptions;
+pub use artemis_parser::SourceLocation;
 pub use cache::{
     DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DocumentCache, DocumentCacheConfig, DocumentCacheStats,
-    DocumentKey, parse_sha256_hex,
+    DocumentKey,
 };
 pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
-pub use error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError};
+pub use error::{ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError, codes};
 pub use executor::{
-    ExecutionRequest, ExecutionResponse, OPERATION_NOT_ALLOWED_CODE, OperationTypes,
-    SUBSCRIPTION_NEEDS_STREAM, collect_fields, execute, execute_document,
+    DEFAULT_MAX_COMMENTS, DEFAULT_MAX_SOURCE_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_PARSE_OPTIONS,
+    ExecutionRequest, ExecutionResponse, OperationTypes, collect_fields, execute, execute_document,
 };
 pub use incremental::execute_incremental;
 pub use instrumentation::{
-    ExecuteContext, ExecuteControl, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
+    ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
     FieldTiming, FieldTimingInstrumentation, FieldWrapContext, FieldWrapper, Instrumentation,
     InstrumentationPhases, MaxComplexityInstrumentation, MaxDepthInstrumentation, NextExecute,
     NextField, NextParse, NextSubscribe, NextValidate, ParseContext, ParseResult, RequestAction,
@@ -87,37 +89,30 @@ pub use local_context::{
 };
 pub use map::OrderedMap;
 pub use persisted::{
-    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
-    CANNOT_SEND_PQ_ID_AND_BODY_CODE, CANNOT_SEND_PQ_ID_AND_BODY_MESSAGE, ManifestError,
-    ManifestOperation, OperationManifest, OperationStore, PERSISTED_QUERY_HASH_MISMATCH_CODE,
-    PERSISTED_QUERY_HASH_MISMATCH_MESSAGE, PERSISTED_QUERY_NOT_FOUND_CODE,
-    PERSISTED_QUERY_NOT_FOUND_MESSAGE, PERSISTED_QUERY_NOT_IN_LIST_CODE,
-    PERSISTED_QUERY_NOT_SUPPORTED_CODE, PERSISTED_QUERY_NOT_SUPPORTED_MESSAGE,
-    PERSISTED_QUERY_ONLY_CODE, PERSISTED_QUERY_ONLY_MESSAGE,
-    PERSISTED_QUERY_UNSUPPORTED_VERSION_MESSAGE, PersistedOperations, StoredOperation,
+    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig, ManifestError,
+    ManifestOperation, OperationManifest, OperationStore, PersistedOperations, StoredOperation,
     TrustedOperationsConfig, persisted_query_not_found_response,
     persisted_query_not_supported_response,
 };
 pub use resolver::{
-    AsyncResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver,
+    AsyncFnResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver,
     OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
     SyncResolver, SyncScopedResolver, TypeResolver, default_field_resolver, default_type_resolver,
 };
-pub use schema_builder::{SchemaBuilder, build_schema_from_ast, build_schema_from_sdl};
-pub use sha256::{Sha256, encode_sha256_hex, sha256, sha256_hex};
+pub use schema_builder::SchemaBuilder;
+pub use sha256::{Sha256, sha256, sha256_hex};
 pub use subscription::{
-    AsyncSubscriber, EventContext, EventScope, EventStream, ResponseStream, Stream,
-    SubscribeFuture, SubscribeResult, SubscriptionResolver, SyncSubscriber, subscribe,
+    AsyncSubscriber, EventContext, EventScope, EventStream, ResponseStream, Stream, StreamResult,
+    SubscribeFuture, SubscriptionResolver, SyncSubscriber, subscribe,
 };
 pub use timeout::{
-    Cancellation, CancelledFuture, REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, TimedOut,
-    TimeoutBudget, TimeoutFuture, Timer, is_timeout_response, request_timeout_error,
-    request_timeout_response, resolve_timeout,
+    Cancellation, CancelledFuture, TimedOut, TimeoutBudget, TimeoutFuture, Timer,
+    is_timeout_response, request_timeout_error, request_timeout_response, resolve_timeout,
 };
 pub use types::{
     AppliedDirective, BUILTIN_SCALARS, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef,
-    FieldDefRef, InputObjectType, InputValueDef, InterfaceType, ObjectType, ScalarCoercer,
-    ScalarType, Schema, TypeDef, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
+    InputObjectType, InputValueDef, InterfaceType, ObjectType, ScalarCoercer, ScalarType, Schema,
+    TypeDef, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
 };
 pub use validation::{validate, validate_with_source};
-pub use value::{ObjectField, TypedObject, Value, print_const_value};
+pub use value::{ObjectField, TypedObject, Value};

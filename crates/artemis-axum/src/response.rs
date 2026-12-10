@@ -25,7 +25,7 @@ use crate::lifecycle::{Delivery, Event, Failure, Reply, Stage};
 /// `405` and `Allow: POST`: by [`crate::GraphQLRequest::execute`] when it
 /// looks a persisted operation up, and for a response that is the server's
 /// refusal by the request's operation types
-/// ([`artemis_server::OPERATION_NOT_ALLOWED_CODE`] without `data`, which
+/// ([`artemis_server::codes::OPERATION_NOT_ALLOWED`] without `data`, which
 /// `artemis-axum` asks for on GET and HEAD only): the same status, headers
 /// and body as the transport's own check.
 ///
@@ -254,10 +254,7 @@ pub(crate) fn json_response_bytes_with_headers(
 
 #[cfg(test)]
 mod tests {
-    use artemis_core::{
-        GraphQLError, OPERATION_NOT_ALLOWED_CODE, PERSISTED_QUERY_NOT_FOUND_CODE,
-        PERSISTED_QUERY_NOT_IN_LIST_CODE, Value,
-    };
+    use artemis_core::{GraphQLError, Value, codes};
     use http::StatusCode;
     use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 
@@ -290,7 +287,7 @@ mod tests {
             (
                 "apqRetry",
                 artemis_server::Response::from_errors(vec![with_code(
-                    PERSISTED_QUERY_NOT_FOUND_CODE,
+                    codes::PERSISTED_QUERY_NOT_FOUND,
                 )]),
                 StatusCode::OK,
                 true,
@@ -300,7 +297,7 @@ mod tests {
             (
                 "notInList",
                 artemis_server::Response::from_errors(vec![with_code(
-                    PERSISTED_QUERY_NOT_IN_LIST_CODE,
+                    codes::PERSISTED_QUERY_NOT_IN_LIST,
                 )]),
                 StatusCode::BAD_REQUEST,
                 false,
@@ -309,7 +306,9 @@ mod tests {
             ),
             (
                 "opNotAllowed",
-                artemis_server::Response::from_errors(vec![with_code(OPERATION_NOT_ALLOWED_CODE)]),
+                artemis_server::Response::from_errors(vec![with_code(
+                    codes::OPERATION_NOT_ALLOWED,
+                )]),
                 StatusCode::METHOD_NOT_ALLOWED,
                 false,
                 Some("POST"),

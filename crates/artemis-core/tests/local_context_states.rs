@@ -100,19 +100,19 @@ fn clear_local_on_list_clears_per_item_context() {
                 ))),
             ])
             .map(Box::new);
-            Ok(ResolvedValue::with_tree(vals, tree))
+            Ok(ResolvedValue::with_local_updates(vals, tree))
         })
         .sync_resolver("Item", "info", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0);
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0);
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0);
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0);
             Ok(Value::from(format!("{t}:{tag}")))
         })
         .build()
         .expect("schema");
 
     let req = ExecutionRequest::new("{ items { info } }")
-        .with_local(Tenant("req-tenant"))
-        .with_instrumentation(Arc::new(ClearListWrapper));
+        .local(Tenant("req-tenant"))
+        .instrumentation(Arc::new(ClearListWrapper));
     let resp = block_on(execute(&schema, req));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert_eq!(
@@ -172,20 +172,20 @@ fn replace_local_on_list_replaces_per_item_context() {
                 Some(LocalContextTree::scoped(LocalContextUpdate::clear())),
             ])
             .map(Box::new);
-            Ok(ResolvedValue::with_tree(vals, tree))
+            Ok(ResolvedValue::with_local_updates(vals, tree))
         })
         .sync_resolver("Item", "info", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0);
-            let l = ctx.local::<Locale>().map_or("-", |l| l.0);
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0);
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0);
+            let l = ctx.local_opt::<Locale>().map_or("-", |l| l.0);
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0);
             Ok(Value::from(format!("{t}:{l}:{tag}")))
         })
         .build()
         .expect("schema");
 
     let req = ExecutionRequest::new("{ items { info } }")
-        .with_local(Tenant("req-tenant"))
-        .with_instrumentation(Arc::new(ReplaceListWrapper));
+        .local(Tenant("req-tenant"))
+        .instrumentation(Arc::new(ReplaceListWrapper));
     let resp = block_on(execute(&schema, req));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert_eq!(
@@ -249,21 +249,21 @@ fn with_local_on_list_overrides_item_key_and_applies_on_top_of_item_clear() {
                 None,
             ])
             .map(Box::new);
-            Ok(ResolvedValue::with_tree(vals, tree))
+            Ok(ResolvedValue::with_local_updates(vals, tree))
         })
         .sync_resolver("Item", "info", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0);
-            let l = ctx.local::<Locale>().map_or("-", |l| l.0);
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0);
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0);
+            let l = ctx.local_opt::<Locale>().map_or("-", |l| l.0);
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0);
             Ok(Value::from(format!("{t}:{l}:{tag}")))
         })
         .build()
         .expect("schema");
 
     let req = ExecutionRequest::new("{ items { info } }")
-        .with_local(Tenant("req"))
-        .with_local(Locale("en"))
-        .with_instrumentation(Arc::new(OverrideTenantWrapper));
+        .local(Tenant("req"))
+        .local(Locale("en"))
+        .instrumentation(Arc::new(OverrideTenantWrapper));
     let resp = block_on(execute(&schema, req));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert_eq!(
@@ -364,7 +364,7 @@ fn canonical_update_and_tree_representation() {
 
     // ResolvedValue::with_update(empty ExtendMany) must stay None (no heap Box).
     let rv = ResolvedValue::new(Value::Null).with_update(empty.clone());
-    assert!(rv.local_context.is_none());
+    assert!(rv.local_updates.is_none());
 
     // LocalContextTree::list with only no-op Scoped(empty ExtendMany) must return None.
     let list_noop = LocalContextTree::list(vec![Some(LocalContextTree::scoped(empty)), None]);

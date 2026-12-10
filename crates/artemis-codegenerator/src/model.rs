@@ -649,7 +649,7 @@ impl Model {
 /// Resolve `pos` in `sources` to a diagnostic location.
 pub(crate) fn location(sources: &[Source<'_>], pos: Pos) -> Location {
     let src = &sources[pos.source];
-    let loc = ast::Location::from_offset(&src.text, pos.offset as usize);
+    let loc = ast::SourceLocation::from_offset(&src.text, pos.offset as usize);
     Location::Sdl {
         source: src.name.as_ref().to_owned(),
         line: loc.line,
@@ -690,7 +690,7 @@ impl Builder<'_> {
 
     fn add_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
-            let sym = self.model.arena.push(r.named_type.value.as_str());
+            let sym = self.model.arena.push(r.type_name.value.as_str());
             self.root_state = self
                 .root_state
                 .transition(RootEvent::Bind(r.operation_type, sym));
@@ -783,7 +783,7 @@ impl Builder<'_> {
                 o.description,
                 Body {
                     fields: o.fields,
-                    implements: o.implements,
+                    implements: o.interfaces,
                     ..Body::new(o.directives)
                 },
             ),
@@ -793,7 +793,7 @@ impl Builder<'_> {
                 i.description,
                 Body {
                     fields: i.fields,
-                    implements: i.implements,
+                    implements: i.interfaces,
                     ..Body::new(i.directives)
                 },
             ),
@@ -840,7 +840,7 @@ impl Builder<'_> {
                 Kind::Object,
                 Body {
                     fields: o.fields,
-                    implements: o.implements,
+                    implements: o.interfaces,
                     ..Body::new(o.directives)
                 },
             ),
@@ -849,7 +849,7 @@ impl Builder<'_> {
                 Kind::Interface,
                 Body {
                     fields: i.fields,
-                    implements: i.implements,
+                    implements: i.interfaces,
                     ..Body::new(i.directives)
                 },
             ),

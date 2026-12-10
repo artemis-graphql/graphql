@@ -182,10 +182,10 @@ impl Tester {
         let missing = |what: &str| -> ! {
             panic!("the executable schema has no {what} (at {location})");
         };
-        if !matches!(schema.get_type("_Any"), Some(TypeDef::Scalar(_))) {
+        if !matches!(schema.type_def("_Any"), Some(TypeDef::Scalar(_))) {
             missing("`scalar _Any`");
         }
-        if schema.get_type("_Service").is_none() {
+        if schema.type_def("_Service").is_none() {
             missing("`type _Service`");
         }
         let query = schema.query_type();
@@ -201,12 +201,12 @@ impl Tester {
             .collect();
         entities.sort_unstable();
         if entities.is_empty() {
-            if schema.get_type("_Entity").is_some() || query.fields.get("_entities").is_some() {
+            if schema.type_def("_Entity").is_some() || query.fields.get("_entities").is_some() {
                 panic!("`_Entity` / `_entities` exist without resolvable entities (at {location})");
             }
             return;
         }
-        let Some(TypeDef::Union(union)) = schema.get_type("_Entity") else {
+        let Some(TypeDef::Union(union)) = schema.type_def("_Entity") else {
             missing("`union _Entity`");
         };
         let mut members: Vec<&str> = union.possible_types.iter().map(String::as_str).collect();

@@ -398,7 +398,7 @@ impl SchemaIndex {
 
     fn roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
-            let name = Some(r.named_type.value);
+            let name = Some(r.type_name.value);
             match r.operation_type {
                 ast::OperationType::Query => self.query = name,
                 ast::OperationType::Mutation => self.mutation = name,

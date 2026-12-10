@@ -332,7 +332,7 @@ impl Value {
     /// Read a visible object field by name from either [`Value::Object`] or
     /// [`Value::Typed`].
     #[inline]
-    pub fn get_field(&self, name: &str) -> Option<ObjectField<'_>> {
+    pub fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match self {
             Self::Object(map) => map.get_str(name).map(ObjectField::Value),
             Self::Typed(obj) => obj.field(name),
@@ -1280,7 +1280,7 @@ pub(crate) fn write_json_string(s: &str, out: &mut String) {
 
 /// Format a runtime [`Value`] as a GraphQL literal string (used for introspection
 /// `defaultValue` and diagnostic messages).
-pub fn print_const_value(value: &Value) -> String {
+pub(crate) fn print_const_value(value: &Value) -> String {
     let mut out = String::new();
     write_const_value(value, &mut out);
     out

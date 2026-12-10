@@ -165,5 +165,5 @@ Tester::new(server)
 A wiring that returns `Err(message)` rejects the site, and the build fails
 with a `DIRECTIVE_WIRING_FAILED` diagnostic. Wirings cover the
 `FIELD_DEFINITION` and `OBJECT` locations only. Directives on other
-locations are kept in the schema (`Schema::get_type(..)` and the applied
+locations are kept in the schema (`Schema::type_def(..)` and the applied
 directives on each definition) but nothing is wired for them.

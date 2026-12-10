@@ -111,7 +111,7 @@ use crate::instrumentation::{
 };
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
-use crate::subscription::{ResponseStream, SubscribeResult};
+use crate::subscription::{ResponseStream, StreamResult};
 use crate::timeout::{
     CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
     resolve_timeout,
@@ -123,7 +123,7 @@ pub(crate) use publisher::StreamTimeout;
 use publisher::{Emitter, IncrementalStream, publish};
 
 /// The request error [`execute_incremental`] returns for a subscription.
-pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS: &str = "The operation is a subscription: execute \
+pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE: &str = "The operation is a subscription: execute \
      it with `subscribe`, which streams one response per event.";
 
 /// Parse, validate and execute a query or mutation with incremental
@@ -149,7 +149,7 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS: &str = "The operation is a subscrip
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> SubscribeResult<'s>
+pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -167,7 +167,7 @@ fn execute_incremental_timed<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
     budget: TimeoutBudget,
-) -> BoxFuture<'s, SubscribeResult<'s>>
+) -> BoxFuture<'s, StreamResult<'s>>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -226,7 +226,7 @@ async fn execute_incremental_inner<'s, S>(
     mut request: ExecutionRequest,
     stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
     cancel_slot: &mut Option<CancelGuard>,
-) -> SubscribeResult<'s>
+) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -254,7 +254,10 @@ where
         parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
     } else {
         (
-            ParsedDoc::Owned(parse_query_uninstrumented(&request.query)?),
+            ParsedDoc::Owned(parse_query_uninstrumented(
+                &request.query,
+                request.parse_options,
+            )?),
             None,
         )
     };
@@ -270,7 +273,7 @@ where
     )?;
     if prepared.operation.operation_type == ast::OperationType::Subscription {
         return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-            INCREMENTAL_NOT_FOR_SUBSCRIPTIONS,
+            INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
         )]));
     }
     if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
@@ -335,7 +338,7 @@ async fn execute_incremental_instrumented<'s, S>(
     masks: PhaseMasks,
     stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
     cancel_slot: &mut Option<CancelGuard>,
-) -> SubscribeResult<'s>
+) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -411,7 +414,7 @@ where
                     Ok(prepared) => {
                         if prepared.operation.operation_type == ast::OperationType::Subscription {
                             Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-                                INCREMENTAL_NOT_FOR_SUBSCRIPTIONS,
+                                INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
                             )]))
                         } else if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
                             Ok((Some((prepared.index, prepared.variables, analysis)), None))

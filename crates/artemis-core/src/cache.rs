@@ -193,7 +193,7 @@ impl DocumentKey {
     /// into a [`DocumentKey::Sha256`]. Returns `None` if `hex` is not 64 valid
     /// hex digits.
     pub fn from_sha256_hex(hex: &str) -> Option<Self> {
-        parse_sha256_hex(hex).map(Self::Sha256)
+        crate::sha256::decode_hex(hex).map(Self::Sha256)
     }
 
     /// Return the source string if this is [`DocumentKey::Source`].
@@ -208,33 +208,8 @@ impl DocumentKey {
     pub const fn as_sha256(&self) -> Option<&[u8; 32]> {
         match self {
             Self::Source(_) => None,
-            Self::Sha256(h) => Some(h),
+            Self::Sha256(digest) => Some(digest),
         }
-    }
-}
-
-/// Parse a 64-character ASCII hexadecimal SHA-256 digest into 32 bytes.
-pub fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = decode_hex_nibble(bytes[i * 2])?;
-        let lo = decode_hex_nibble(bytes[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-#[inline]
-const fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 
@@ -388,15 +363,15 @@ impl DocumentCache {
     ///
     /// Takes only a shared read lock on one shard and performs no heap
     /// allocations.
-    pub fn get_by_sha256(&self, hash: &[u8; 32]) -> Option<Arc<ast::Document>> {
+    pub fn get_by_sha256(&self, digest: &[u8; 32]) -> Option<Arc<ast::Document>> {
         if self.shards.is_empty() {
             self.record_miss();
             return None;
         }
-        let key_hash = self.hasher.hash_sha256(hash);
+        let key_hash = self.hasher.hash_sha256(digest);
         let shard = self.shard_for(key_hash);
         let guard = shard.read();
-        if let Some(entry) = guard.find_sha256(key_hash, hash) {
+        if let Some(entry) = guard.find_sha256(key_hash, digest) {
             entry.record_hit();
             let doc = Arc::clone(entry.doc());
             drop(guard);
@@ -429,14 +404,14 @@ impl DocumentCache {
 
     /// Check whether a SHA-256 digest is currently cached without recording a
     /// hit/miss or updating eviction frequency metadata.
-    pub fn peek_by_sha256(&self, hash: &[u8; 32]) -> Option<Arc<ast::Document>> {
+    pub fn peek_by_sha256(&self, digest: &[u8; 32]) -> Option<Arc<ast::Document>> {
         if self.shards.is_empty() {
             return None;
         }
-        let key_hash = self.hasher.hash_sha256(hash);
+        let key_hash = self.hasher.hash_sha256(digest);
         let guard = self.shard_for(key_hash).read();
         guard
-            .find_sha256(key_hash, hash)
+            .find_sha256(key_hash, digest)
             .map(|e| Arc::clone(e.doc()))
     }
 
@@ -498,11 +473,11 @@ impl DocumentCache {
     /// entries.
     pub fn insert_by_sha256(
         &self,
-        hash: [u8; 32],
+        digest: [u8; 32],
         source_bytes: usize,
         document: Arc<ast::Document>,
     ) -> bool {
-        self.insert_by_key(DocumentKey::Sha256(hash), source_bytes, document)
+        self.insert_by_key(DocumentKey::Sha256(digest), source_bytes, document)
     }
 
     /// Insert a validated document under an explicit [`DocumentKey`], charging
@@ -555,14 +530,14 @@ impl DocumentCache {
 
     /// Remove the entry keyed by a SHA-256 digest, returning its document if
     /// present.
-    pub fn remove_by_sha256(&self, hash: &[u8; 32]) -> Option<Arc<ast::Document>> {
+    pub fn remove_by_sha256(&self, digest: &[u8; 32]) -> Option<Arc<ast::Document>> {
         if self.shards.is_empty() {
             return None;
         }
-        let key_hash = self.hasher.hash_sha256(hash);
+        let key_hash = self.hasher.hash_sha256(digest);
         let shard = self.shard_for(key_hash);
         let mut guard = shard.write();
-        let slot_idx = guard.find_sha256_idx(key_hash, hash)?;
+        let slot_idx = guard.find_sha256_idx(key_hash, digest)?;
         guard.remove_at(slot_idx)
     }
 
@@ -1536,16 +1511,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_sha256_hex_accepts_valid_and_rejects_malformed() {
+    fn decode_hex_accepts_valid_and_rejects_malformed() {
         let valid_lower = "0123456789abcdef".repeat(4);
         let valid_upper = "0123456789ABCDEF".repeat(4);
-        let parsed = parse_sha256_hex(&valid_lower).expect("valid lower");
-        assert_eq!(parse_sha256_hex(&valid_upper), Some(parsed));
+        let parsed = crate::sha256::decode_hex(&valid_lower).expect("valid lower");
+        assert_eq!(crate::sha256::decode_hex(&valid_upper), Some(parsed));
         assert_eq!(parsed[0], 0x01);
         assert_eq!(parsed[7], 0xef);
-        assert!(parse_sha256_hex("short").is_none());
-        assert!(parse_sha256_hex(&"z".repeat(64)).is_none());
-        assert!(parse_sha256_hex(&"0".repeat(65)).is_none());
+        assert!(crate::sha256::decode_hex("short").is_none());
+        assert!(crate::sha256::decode_hex(&"z".repeat(64)).is_none());
+        assert!(crate::sha256::decode_hex(&"0".repeat(65)).is_none());
         assert_eq!(
             DocumentKey::from_sha256_hex(&valid_lower),
             Some(DocumentKey::Sha256(parsed))

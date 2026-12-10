@@ -3,6 +3,9 @@
 
 #![cfg(feature = "axum")]
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use artemis_axum::GraphQL;
 use artemis_server::{Error, Server, stream};
 use artemis_test::ExpectedError;
@@ -12,13 +15,23 @@ use axum::http::request::Parts;
 
 struct Viewer(String);
 
+struct Pending;
+
+impl stream::Stream for Pending {
+    type Item = i64;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<i64>> {
+        Poll::Pending
+    }
+}
+
 fn server() -> Server {
     Server::builder()
         .sdl(
             r"
             type Query { me: String fast: String! slow: String! items(n: Int!): [Int!]! }
             type Mutation { bump: Int! }
-            type Subscription { count(to: Int!): Int! }
+            type Subscription { count(to: Int!): Int! open: Int! }
             ",
         )
         .incremental_delivery(true)
@@ -36,6 +49,7 @@ fn server() -> Server {
             }
             Ok(stream::iter(1..=to))
         })
+        .subscription("open", |_| Ok(Pending))
         .build()
         .expect("valid server")
 }
@@ -238,5 +252,44 @@ mod ws {
             Some(WsMessage::Close(Some((4401, "Unauthorized".to_owned()))))
         );
         assert_eq!(client.recv().await, None);
+    }
+
+    #[tokio::test]
+    async fn complete_escapes_operation_id_with_quote_and_backslash() {
+        let mut client = WsClient::connect(&ws());
+        assert_eq!(
+            client.init(Some(r#"{"user":"ada"}"#)).await,
+            r#"{"type":"connection_ack"}"#
+        );
+        let id = r#"op"with\slash"#;
+        client.subscribe(id, "subscription { open }");
+        client.complete(id);
+        // Re-subscribing with the same id verifies the server parsed the
+        // `complete` JSON cleanly (no 4400 invalid JSON close) and cancelled
+        // the earlier operation (no 4409 duplicate subscriber close).
+        client.subscribe(id, "{ me }");
+        let responses = client.operation(id).await.expect("operation succeeded");
+        assert_eq!(responses.len(), 1);
+        responses[0].assert_data(r#"{"me":"ada"}"#);
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn operation_unsubscribed_panic_names_operation() {
+        let mut client = WsClient::connect(&ws());
+        assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
+        let err = tokio::spawn(async move {
+            let _ = client.operation("missing").await;
+        })
+        .await
+        .expect_err("expected panic for unsubscribed id")
+        .into_panic();
+        let message = err.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(
+            message.starts_with(
+                r#"operation("missing"): operation "missing" has no active subscription"#
+            ),
+            "{message}"
+        );
     }
 }

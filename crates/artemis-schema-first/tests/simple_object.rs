@@ -242,7 +242,7 @@ impl BatchLoader for ProductLoader {
     type Value = Product;
     type Error = Infallible;
 
-    async fn load(&self, keys: &[String]) -> Result<HashMap<String, Product>, Infallible> {
+    async fn load_batch(&self, keys: &[String]) -> Result<HashMap<String, Product>, Infallible> {
         Ok(keys
             .iter()
             .filter(|k| k.as_str() != "missing")
@@ -259,7 +259,7 @@ impl BatchLoader for WarehouseLoader {
     type Value = Warehouse;
     type Error = Infallible;
 
-    async fn load(&self, keys: &[String]) -> Result<HashMap<String, Warehouse>, Infallible> {
+    async fn load_batch(&self, keys: &[String]) -> Result<HashMap<String, Warehouse>, Infallible> {
         Ok(keys
             .iter()
             .map(|code| {
@@ -829,6 +829,6 @@ fn internal_and_skipped_fields_never_leak_through_typed_object_api() {
 
     let v = p.into_value();
     assert_eq!(v.downcast_ref::<Product>().unwrap().warehouse_code, "W-k1");
-    assert!(v.get_field("warehouseCode").is_none());
-    assert!(v.get_field("internalRank").is_none());
+    assert!(v.field("warehouseCode").is_none());
+    assert!(v.field("internalRank").is_none());
 }

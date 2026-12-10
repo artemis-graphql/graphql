@@ -529,7 +529,7 @@ async fn request_errors_are_err() {
         .unwrap_err();
     assert_eq!(
         err.errors[0].message,
-        artemis_core::incremental::INCREMENTAL_NOT_FOR_SUBSCRIPTIONS
+        artemis_core::incremental::INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE
     );
 }
 

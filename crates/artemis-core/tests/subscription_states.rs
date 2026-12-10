@@ -73,7 +73,7 @@ fn a_panicking_event_leaves_the_stream_finished() {
     let mut stream = rt
         .block_on(subscribe(
             &schema,
-            ExecutionRequest::new("subscription { boom }").with_instrumentation(hooks.clone()),
+            ExecutionRequest::new("subscription { boom }").instrumentation(hooks.clone()),
         ))
         .unwrap();
     tx.send(Value::Int(1));

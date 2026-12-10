@@ -35,7 +35,7 @@ impl BatchLoader for ProfileBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -58,7 +58,7 @@ impl BatchLoader for OrgBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -86,7 +86,11 @@ async fn executor_batches_nested_dataloader_waves_across_list_fanout() {
         batch_calls: Arc::clone(&org_batches),
     });
 
-    let registry = Arc::new(LoaderRegistry::new().with(profile_loader).with(org_loader));
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .loader(profile_loader)
+            .loader(org_loader),
+    );
 
     let schema = SchemaBuilder::new()
         .add_sdl(
@@ -171,8 +175,8 @@ async fn executor_batches_nested_dataloader_waves_across_list_fanout() {
     let resp = execute(
         &schema,
         ExecutionRequest::new("{ users { id profile { bio orgName } } }")
-            .with_data_arc(Arc::clone(&registry))
-            .with_dispatcher(dispatcher),
+            .data_arc(Arc::clone(&registry))
+            .dispatcher(dispatcher),
     )
     .await;
 
@@ -236,7 +240,7 @@ async fn instrumentation_enforces_depth_and_complexity_and_records_timings() {
     let deep_resp = execute(
         &schema,
         ExecutionRequest::new("{ user { friend { id } } }")
-            .with_instrumentation(Arc::new(MaxDepthInstrumentation::new(2))),
+            .instrumentation(Arc::new(MaxDepthInstrumentation::new(2))),
     )
     .await;
     assert!(deep_resp.data.is_none());
@@ -250,7 +254,7 @@ async fn instrumentation_enforces_depth_and_complexity_and_records_timings() {
     let complex_resp = execute(
         &schema,
         ExecutionRequest::new("{ users(first: 10) { id friend { id } } }")
-            .with_instrumentation(Arc::new(MaxComplexityInstrumentation::new(20))),
+            .instrumentation(Arc::new(MaxComplexityInstrumentation::new(20))),
     )
     .await;
     assert!(complex_resp.data.is_none());
@@ -261,7 +265,7 @@ async fn instrumentation_enforces_depth_and_complexity_and_records_timings() {
     let timed_resp = execute(
         &schema,
         ExecutionRequest::new("{ user { id friend { id } } }")
-            .with_instrumentation(Arc::clone(&timing) as Arc<dyn artemis_core::Instrumentation>),
+            .instrumentation(Arc::clone(&timing) as Arc<dyn artemis_core::Instrumentation>),
     )
     .await;
     assert!(timed_resp.is_ok());
@@ -277,7 +281,7 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
     let profile_batches = Arc::new(AtomicUsize::new(0));
     let profile_keys = Arc::new(AtomicUsize::new(0));
     let registry = Arc::new(
-        LoaderRegistry::new().with(DataLoader::new(ProfileBatchLoader {
+        LoaderRegistry::new().loader(DataLoader::new(ProfileBatchLoader {
             batch_calls: Arc::clone(&profile_batches),
             total_keys: Arc::clone(&profile_keys),
         })),
@@ -311,8 +315,8 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
     let request = ExecutionRequest::new(
         "{ users { id ... @defer { bio } } more: users @stream(initialCount: 2) { bio } }",
     )
-    .with_data_arc(Arc::clone(&registry))
-    .with_dispatcher(Arc::new(RegistryDispatcher(Arc::clone(&registry))));
+    .data_arc(Arc::clone(&registry))
+    .dispatcher(Arc::new(RegistryDispatcher(Arc::clone(&registry))));
     let mut stream = artemis_core::execute_incremental(&schema, request)
         .await
         .unwrap();
@@ -347,7 +351,7 @@ async fn incremental_delivery_dispatches_and_batches_deferred_loads() {
 #[tokio::test]
 async fn a_ready_stream_does_not_starve_a_deferred_load() {
     let registry = Arc::new(
-        LoaderRegistry::new().with(DataLoader::new(ProfileBatchLoader {
+        LoaderRegistry::new().loader(DataLoader::new(ProfileBatchLoader {
             batch_calls: Arc::new(AtomicUsize::new(0)),
             total_keys: Arc::new(AtomicUsize::new(0)),
         })),
@@ -375,8 +379,8 @@ async fn a_ready_stream_does_not_starve_a_deferred_load() {
     let request = ExecutionRequest::new(
         "{ user { id ... @defer { bio } } numbers @stream(initialCount: 0) }",
     )
-    .with_data_arc(Arc::clone(&registry))
-    .with_dispatcher(Arc::new(RegistryDispatcher(Arc::clone(&registry))));
+    .data_arc(Arc::clone(&registry))
+    .dispatcher(Arc::new(RegistryDispatcher(Arc::clone(&registry))));
     let mut stream = artemis_core::execute_incremental(&schema, request)
         .await
         .unwrap();

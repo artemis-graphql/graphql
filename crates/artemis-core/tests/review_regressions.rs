@@ -85,7 +85,7 @@ async fn empty_dispatch_wave_does_not_hang_execution() {
     let task = tokio::spawn(async move {
         execute(
             &schema,
-            ExecutionRequest::new("{ a }").with_dispatcher(dispatcher),
+            ExecutionRequest::new("{ a }").dispatcher(dispatcher),
         )
         .await
     });
@@ -182,7 +182,7 @@ async fn field_timing_does_not_leak_between_requests() {
         let resp = execute(
             &schema,
             ExecutionRequest::new(query)
-                .with_instrumentation(Arc::clone(&timing) as Arc<dyn Instrumentation>),
+                .instrumentation(Arc::clone(&timing) as Arc<dyn Instrumentation>),
         )
         .await;
         assert!(resp.is_ok(), "{:?}", resp.errors);
@@ -223,7 +223,7 @@ async fn custom_scalar_literal_may_contain_variables() {
     let schema = SchemaBuilder::new()
         .add_sdl("scalar JSON type Query { echo(j: JSON): JSON }")
         .sync_resolver("Query", "echo", |ctx| {
-            Ok(ctx.arg("j").cloned().unwrap_or(Value::Null))
+            Ok(ctx.arg_value("j").cloned().unwrap_or(Value::Null))
         })
         .build()
         .unwrap();
@@ -261,10 +261,10 @@ async fn schema_defaults_coerce_nested_input_field_defaults() {
             ",
         )
         .sync_resolver("Query", "a", |ctx| {
-            Ok(Value::String(format!("{:?}", ctx.arg("i"))))
+            Ok(Value::String(format!("{:?}", ctx.arg_value("i"))))
         })
         .sync_resolver("Query", "b", |ctx| {
-            Ok(Value::String(format!("{:?}", ctx.arg("o"))))
+            Ok(Value::String(format!("{:?}", ctx.arg_value("o"))))
         })
         .build()
         .unwrap();

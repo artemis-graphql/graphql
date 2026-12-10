@@ -63,7 +63,7 @@ impl BatchLoader for FastBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -128,12 +128,18 @@ fn schema(incremental: bool) -> Schema {
         .add_sdl(SDL)
         .incremental_delivery(incremental)
         .sync_list_stream("Query", "asyncItems", |ctx| {
-            let n = ctx.arg("n").and_then(Value::as_i64).unwrap_or_default();
+            let n = ctx
+                .arg_value("n")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             let n = usize::try_from(n).unwrap_or_default();
             Ok(item_stream(subscription::iter((0..n).map(|i| Ok(item(i))))))
         })
         .sync_list_stream("Query", "asyncDlItems", |ctx| {
-            let n = ctx.arg("n").and_then(Value::as_i64).unwrap_or_default();
+            let n = ctx
+                .arg_value("n")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
             let n = usize::try_from(n).unwrap_or_default();
             Ok(item_stream(subscription::iter(
                 (0..n).map(|i| Ok(dl_item(i))),
@@ -168,10 +174,10 @@ fn request(query: &str, root_value: &Value) -> ExecutionRequest {
 }
 
 fn dl_request(query: &str, root_value: &Value) -> ExecutionRequest {
-    let reg = Arc::new(LoaderRegistry::new().with(DataLoader::new(FastBatchLoader)));
+    let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
     let mut req = ExecutionRequest::new(query)
-        .with_data_arc(Arc::clone(&reg))
-        .with_dispatcher(Arc::new(RegistryDispatcher(reg)));
+        .data_arc(Arc::clone(&reg))
+        .dispatcher(Arc::new(RegistryDispatcher(reg)));
     req.root_value = root_value.clone();
     req
 }

@@ -59,7 +59,7 @@ let server = Server::builder()
     .query("node", |_| Ok(None::<String>))
     .resolver("Node", "items", |_| Ok(Vec::<String>::new()))
     .instrumentation(MaxDepthInstrumentation::new(3).ignore_introspection(true))
-    .instrumentation(MaxComplexityInstrumentation::new(50).with_list_multiplier(10))
+    .instrumentation(MaxComplexityInstrumentation::new(50).list_multiplier(10))
     .build()
     .unwrap();
 let tester = Tester::new(server);
@@ -95,7 +95,7 @@ around the limit by moving the page size into a variable.
 | `GraphQLWs::connection_init_timeout` | 3 s | close `4408` |
 
 Request bodies and variables are decoded by `artemis_core::json`, which
-limits nesting to `json::DEFAULT_MAX_DEPTH` (128). A context hook
+limits nesting to `json::DEFAULT_MAX_NESTING` (128). A context hook
 (`GraphQL::context`, `GraphQLWs::context`) can reject any request before it
 executes, for example a query that is too long.
 
@@ -133,7 +133,7 @@ assert!(is_timeout_response(&response));
 When a timeout expires:
 
 - **In-flight async work is dropped immediately:** pending field resolvers,
-  federation `_entities` batches, `DataLoader` `BatchLoader::load` calls,
+  federation `_entities` batches, `DataLoader` `BatchLoader::load_batch` calls,
   async context hooks, slow POST body reads, and `@defer`/`@stream` units
   (including async `stream::Stream` list resolvers) are dropped at once.
 - **Synchronous work stops at execution boundaries:** remaining sibling fields,
@@ -219,7 +219,7 @@ without a global map keyed by `ExecutionId`:
 | Parse | `wrap_parse(ctx, next) -> ParseResult` | Supply an `Arc<ast::Document>` via `ParseResult::parsed` (skip parsing) or `ParseResult::validated` (skip parsing and validation), or wrap `next.run(ctx)`. |
 | Validate | `wrap_validate(ctx, next) -> ValidateResult` | Wrap, replace, or skip validation; read `ctx.document_arc()` on a cache miss to store a validated `Arc<ast::Document>` after all inner validators (including depth/complexity limits) succeed. |
 | Subscribe | `wrap_subscribe(ctx, next)` | Wrap, replace, or short-circuit `CreateSourceEventStream` for subscription operations. Each event then runs through the execute and field hooks. |
-| Execute | `wrap_execute(ctx, next) -> ExecuteControl` | Return `ExecuteControl::Continue` (zero future allocation), `ExecuteControl::Respond` (short-circuit immediately), or `ExecuteControl::future` to run async code around `next.run(ctx).await` and transform the response. |
+| Execute | `wrap_execute(ctx, next) -> ExecuteAction` | Return `ExecuteAction::Continue` (zero future allocation), `ExecuteAction::Respond` (short-circuit immediately), or `ExecuteAction::future` to run async code around `next.run(ctx).await` and transform the response. |
 | Field | `field_wrapper() -> Option<&dyn FieldWrapper>` | Wrap, replace, or short-circuit individual field resolvers (custom, default, and introspection) synchronously or asynchronously via `ResolveFuture`. |
 
 ### Composition order and guarantees
@@ -231,7 +231,7 @@ without a global map keyed by `ExecutionId`:
   exiting (`on_*_end`, `on_*_cancelled`, code after `next`) runs
   inner-to-outer.
 - **Short-circuiting.** Returning `RequestAction::Respond`, skipping
-  `next` in `wrap_*`, or returning `ExecuteControl::Respond` skips all
+  `next` in `wrap_*`, or returning `ExecuteAction::Respond` skips all
   inner instrumentations and the core phase while still closing outer
   instrumentations that already entered.
 - **Pairing under cancellation.** For every instrumentation whose
@@ -247,7 +247,7 @@ without a global map keyed by `ExecutionId`:
   `MaxDepthInstrumentation`, and `MaxComplexityInstrumentation`, which narrow
   `Instrumentation::phases()`) keeps the zero-overhead execution, field, and
   compiled subscription fast paths. Observing-only instrumentations (returning
-  `None` from `field_wrapper()` and `ExecuteControl::Continue` from
+  `None` from `field_wrapper()` and `ExecuteAction::Continue` from
   `wrap_execute`) keep the executor on its allocation-free observing path
   without constructing `ResolveContext` for default fields or boxing execution
   futures.

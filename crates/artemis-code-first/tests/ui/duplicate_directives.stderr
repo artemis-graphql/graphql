@@ -1,0 +1,89 @@
+error: `fields` cannot be specified more than once
+ --> tests/ui/duplicate_directives.rs:8:30
+  |
+8 | #[graphql(key(fields = "id", fields = "sku"))]
+  |                              ^^^^^^
+
+error: `resolvable` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:14:49
+   |
+14 | #[graphql(key(fields = "id", resolvable = true, resolvable = false))]
+   |                                                 ^^^^^^^^^^
+
+error: `shareable` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:20:22
+   |
+20 | #[graphql(shareable, shareable)]
+   |                      ^^^^^^^^^
+
+error: `external` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:22:25
+   |
+22 |     #[graphql(external, external)]
+   |                         ^^^^^^^^
+
+error: `requires` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:24:31
+   |
+24 |     #[graphql(requires = "a", requires = "b")]
+   |                               ^^^^^^^^
+
+error: `provides` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:26:31
+   |
+26 |     #[graphql(provides = "x", provides = "y")]
+   |                               ^^^^^^^^
+
+error: `override_from` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:28:37
+   |
+28 |     #[graphql(override_from = "s1", override_from = "s2")]
+   |                                     ^^^^^^^^^^^^^
+
+error: `from` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:30:42
+   |
+30 |     #[graphql(override_from(from = "s1", from = "s2"))]
+   |                                          ^^^^
+
+error: `label` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:32:55
+   |
+32 |     #[graphql(override_from(from = "s1", label = "a", label = "b"))]
+   |                                                       ^^^^^
+
+error: `inaccessible` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:34:29
+   |
+34 |     #[graphql(inaccessible, inaccessible)]
+   |                             ^^^^^^^^^^^^
+
+error: `interface_object` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:39:29
+   |
+39 | #[graphql(interface_object, interface_object)]
+   |                             ^^^^^^^^^^^^^^^^
+
+error: `one_of` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:45:19
+   |
+45 | #[graphql(one_of, one_of)]
+   |                   ^^^^^^
+
+error: `specified_by` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:52:47
+   |
+52 | #[graphql(specified_by = "https://a.example", specified_by = "https://b.example")]
+   |                                               ^^^^^^^^^^^^
+
+error: `shareable` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:57:21
+   |
+57 | #[object(shareable, shareable)]
+   |                     ^^^^^^^^^
+
+error: `inaccessible` cannot be specified more than once
+  --> tests/ui/duplicate_directives.rs:59:29
+   |
+59 |     #[graphql(inaccessible, inaccessible)]
+   |                             ^^^^^^^^^^^^

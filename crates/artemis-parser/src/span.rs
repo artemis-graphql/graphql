@@ -79,7 +79,7 @@ impl Span {
 
     /// Convert this span into a `Range<usize>` suitable for slicing `&str`.
     #[inline]
-    pub const fn as_range(self) -> Range<usize> {
+    pub const fn to_range(self) -> Range<usize> {
         self.start as usize..self.end as usize
     }
 
@@ -87,14 +87,14 @@ impl Span {
     /// on UTF-8 boundaries.
     #[inline]
     pub fn slice(self, source: &str) -> Option<&str> {
-        source.get(self.as_range())
+        source.get(self.to_range())
     }
 }
 
 impl From<Span> for Range<usize> {
     #[inline]
     fn from(span: Span) -> Self {
-        span.as_range()
+        span.to_range()
     }
 }
 
@@ -104,21 +104,21 @@ impl From<Span> for Range<usize> {
 /// and `column` start at `1`, `\r\n` counts as a single line terminator, and
 /// `column` counts Unicode scalar values (`char`s) from the start of the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Location {
+pub struct SourceLocation {
     /// 1-based line number.
     pub line: usize,
     /// 1-based column number (in Unicode scalar values).
     pub column: usize,
 }
 
-impl Location {
+impl SourceLocation {
     /// Create a new 1-based source location.
     #[inline]
     pub const fn new(line: usize, column: usize) -> Self {
         Self { line, column }
     }
 
-    /// Compute the 1-based [`Location`] of `byte_offset` within `source`.
+    /// Compute the 1-based [`SourceLocation`] of `byte_offset` within `source`.
     ///
     /// If `byte_offset` is past the end of `source`, it is clamped to
     /// `source.len()`. If `byte_offset` lands inside a multi-byte UTF-8
@@ -127,7 +127,14 @@ impl Location {
         Self::from_offset_since(source, byte_offset, 1, 0).0
     }
 
-    /// Compute the 1-based [`Location`] of `byte_offset` starting from a known
+    /// Compute the 1-based [`SourceLocation`] for the start of `span` within
+    /// `source`.
+    #[inline]
+    pub fn from_span(source: &str, span: Span) -> Self {
+        Self::from_offset(source, span.start_usize())
+    }
+
+    /// Compute the 1-based [`SourceLocation`] of `byte_offset` starting from a known
     /// line boundary `(start_line, start_line_offset)` at or before `byte_offset`,
     /// returning `(location, line_start_offset)` so subsequent errors in source
     /// order can resume without rescanning from byte 0.
@@ -213,7 +220,7 @@ impl Location {
     }
 }
 
-impl fmt::Display for Location {
+impl fmt::Display for SourceLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.line, self.column)
     }

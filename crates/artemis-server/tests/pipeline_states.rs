@@ -7,9 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_server::{
-    ApqConfig, OperationManifest, OperationStore, OrderedMap, PERSISTED_QUERY_NOT_SUPPORTED_CODE,
-    PersistedOperations, Request, Server, ServerBuilder, StoredOperation, TrustedOperationsConfig,
-    Value, sha256_hex, stream,
+    ApqConfig, OperationManifest, OperationStore, OrderedMap, PersistedOperations, Request, Server,
+    ServerBuilder, StoredOperation, TrustedOperationsConfig, Value, codes, sha256_hex, stream,
 };
 
 fn builder() -> ServerBuilder {
@@ -68,7 +67,7 @@ async fn tracing_server_answers_hash_only_apq_with_not_supported() {
     };
     assert_eq!(
         response.errors[0].extensions.get("code"),
-        Some(&Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE)),
+        Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
         "{}",
         response.to_json_string()
     );
@@ -132,7 +131,7 @@ async fn an_observing_request_hook_does_not_handle_persisted_requests() {
             let response = through_transport(&server, request).await;
             assert_eq!(
                 response.errors[0].extensions.get("code"),
-                Some(&Value::from(PERSISTED_QUERY_NOT_SUPPORTED_CODE)),
+                Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
                 "{}",
                 response.to_json_string()
             );
@@ -342,7 +341,7 @@ impl artemis_dataloader::BatchLoader for Echo {
     type Key = i64;
     type Value = i64;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {

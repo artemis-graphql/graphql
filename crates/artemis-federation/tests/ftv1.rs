@@ -175,7 +175,7 @@ fn test_subgraph() -> artemis_federation::Subgraph {
                 })
         })
         .sync_resolver("Query", "user", |ctx| {
-            let id = ctx.arg("id").and_then(Value::as_str).unwrap_or("0");
+            let id = ctx.arg_value("id").and_then(Value::as_str).unwrap_or("0");
             Ok(Value::object([
                 ("id", Value::from(id)),
                 ("name", Value::from("Ada")),
@@ -183,7 +183,7 @@ fn test_subgraph() -> artemis_federation::Subgraph {
             ]))
         })
         .sync_resolver("Query", "items", |ctx| {
-            let count = ctx.arg("count").and_then(Value::as_i64).unwrap_or(2);
+            let count = ctx.arg_value("count").and_then(Value::as_i64).unwrap_or(2);
             Ok(Value::List(
                 (0..count)
                     .map(|i| {
@@ -245,8 +245,8 @@ async fn nested_query_and_aliases_produce_valid_proto_trace() {
     let resp = execute(
         subgraph.schema(),
         ExecutionRequest::new(r#"{ member: user(id: "1") { id fullName: name profile { bio } } }"#)
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await;
 
@@ -305,8 +305,8 @@ async fn lists_and_nested_lists_encode_zero_and_wide_index_nodes() {
     let resp = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ items(count: 25) { id label } matrix { id label } }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await;
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
@@ -375,8 +375,8 @@ async fn entities_request_traces_resolved_fields_and_per_item_errors() {
         subgraph.schema(),
         ExecutionRequest::new(query)
             .variable("reps", reps)
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await;
 
@@ -419,8 +419,8 @@ async fn field_errors_and_null_propagation_attach_errors_to_exact_nodes() {
     let resp = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ nullableFail boomHolder { ok requiredFail } }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer.clone()),
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone()),
     )
     .await;
 
@@ -453,8 +453,8 @@ async fn field_errors_and_null_propagation_attach_errors_to_exact_nodes() {
     let resp2 = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ boomHolder { ok requiredNull } }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await;
     assert_eq!(
@@ -479,8 +479,8 @@ async fn request_errors_before_execution_attach_errors_to_root() {
     let parse_err = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ ???")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer.clone()),
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone()),
     )
     .await;
     assert!(parse_err.data.is_none());
@@ -494,8 +494,8 @@ async fn request_errors_before_execution_attach_errors_to_root() {
     let val_err = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ doesNotExist }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer.clone()),
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone()),
     )
     .await;
     assert!(val_err.data.is_none());
@@ -510,8 +510,8 @@ async fn request_errors_before_execution_attach_errors_to_root() {
         subgraph.schema(),
         ExecutionRequest::new(r#"{ user(id: "1") { profile { bio } } }"#)
             .max_depth(Some(1))
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await;
     assert!(depth_err.data.is_none());
@@ -530,7 +530,7 @@ async fn absent_or_mismatched_header_emits_no_trace_and_marker_activates_trace()
     // Absent header -> no ftv1 extension.
     let no_hdr = execute(
         subgraph.schema(),
-        ExecutionRequest::new(r#"{ user(id: "1") { name } }"#).with_instrumentation(tracer.clone()),
+        ExecutionRequest::new(r#"{ user(id: "1") { name } }"#).instrumentation(tracer.clone()),
     )
     .await;
     assert!(no_hdr.is_ok());
@@ -553,8 +553,8 @@ async fn absent_or_mismatched_header_emits_no_trace_and_marker_activates_trace()
     let marked = execute(
         subgraph.schema(),
         ExecutionRequest::new(r#"{ user(id: "1") { name } }"#)
-            .with_data(FederatedTraceRequest::Ftv1)
-            .with_instrumentation(tracer),
+            .data(FederatedTraceRequest::Ftv1)
+            .instrumentation(tracer),
     )
     .await;
     let trace = decode_ftv1(&marked);
@@ -575,8 +575,8 @@ async fn error_masking_and_custom_transform_options() {
     let resp = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ nullableFail }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(masked),
+            .data(ftv1_headers())
+            .instrumentation(masked),
     )
     .await;
     // Client response still has the real error; trace has `<masked>`.
@@ -594,8 +594,8 @@ async fn error_masking_and_custom_transform_options() {
     let resp2 = execute(
         subgraph.schema(),
         ExecutionRequest::new("{ nullableFail }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(drop_errs),
+            .data(ftv1_headers())
+            .instrumentation(drop_errs),
     )
     .await;
     let trace2 = decode_ftv1(&resp2);
@@ -612,8 +612,8 @@ async fn subscriptions_and_incremental_delivery_behaviour() {
     let mut stream = subscribe(
         subgraph.schema(),
         ExecutionRequest::new("subscription { ticks }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer.clone()),
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone()),
     )
     .await
     .expect("subscribed");
@@ -635,8 +635,8 @@ async fn subscriptions_and_incremental_delivery_behaviour() {
     let err_resp = subscribe(
         subgraph.schema(),
         ExecutionRequest::new("subscription { missingSub }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer.clone()),
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone()),
     )
     .await
     .expect_err("expected validation error");
@@ -647,8 +647,8 @@ async fn subscriptions_and_incremental_delivery_behaviour() {
     let mut inc = execute_incremental(
         subgraph.schema(),
         ExecutionRequest::new(r#"{ user(id: "1") { id ... @defer { name } } }"#)
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer.clone()),
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone()),
     )
     .await
     .expect("incremental stream");
@@ -665,8 +665,8 @@ async fn subscriptions_and_incremental_delivery_behaviour() {
     let mut single_inc = execute_incremental(
         subgraph.schema(),
         ExecutionRequest::new(r#"{ user(id: "1") { id } }"#)
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await
     .expect("single stream");
@@ -701,14 +701,14 @@ async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
         execute(
             subgraph.schema(),
             ExecutionRequest::new("{ slow }")
-                .with_data(ftv1_headers())
-                .with_instrumentation(tracer.clone()),
+                .data(ftv1_headers())
+                .instrumentation(tracer.clone()),
         ),
         execute(
             subgraph.schema(),
             ExecutionRequest::new("{ fast }")
-                .with_data(ftv1_headers())
-                .with_instrumentation(tracer),
+                .data(ftv1_headers())
+                .instrumentation(tracer),
         ),
     );
 
@@ -767,9 +767,9 @@ async fn subscription_answered_by_an_outer_instrumentation_gets_no_trace() {
     let mut stream = subscribe(
         subgraph.schema(),
         ExecutionRequest::new("subscription { ticks }")
-            .with_data(ftv1_headers())
-            .with_instrumentation(Arc::new(ShortCircuitSubscribe))
-            .with_instrumentation(Arc::new(FederatedTracingInstrumentation::new())),
+            .data(ftv1_headers())
+            .instrumentation(Arc::new(ShortCircuitSubscribe))
+            .instrumentation(Arc::new(FederatedTracingInstrumentation::new())),
     )
     .await
     .expect("subscribed");
@@ -806,8 +806,8 @@ async fn transformed_error_is_placed_at_its_transformed_path() {
     let resp = execute(
         subgraph.schema(),
         ExecutionRequest::new(r#"{ nullableFail user(id: "1") { id } }"#)
-            .with_data(ftv1_headers())
-            .with_instrumentation(tracer),
+            .data(ftv1_headers())
+            .instrumentation(tracer),
     )
     .await;
     let trace = decode_ftv1(&resp);
@@ -875,8 +875,8 @@ async fn traces_deeper_than_the_inline_encoder_stack_round_trip() {
     for depth in [63, 64, 65, 98] {
         for child_first in [true, false] {
             let mut request = ExecutionRequest::new(chain(depth, child_first))
-                .with_data(ftv1_headers())
-                .with_instrumentation(Arc::new(FederatedTracingInstrumentation::new()));
+                .data(ftv1_headers())
+                .instrumentation(Arc::new(FederatedTracingInstrumentation::new()));
             request.max_depth = None;
             let resp = execute(subgraph.schema(), request).await;
             assert!(resp.errors.is_empty(), "{:?}", resp.errors);

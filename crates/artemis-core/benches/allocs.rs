@@ -45,7 +45,7 @@ impl BatchLoader for FastBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -127,7 +127,7 @@ fn build_tree_schema() -> Schema {
             ",
         )
         .sync_resolver("Query", "tree", |ctx| {
-            let depth = ctx.arg("depth").and_then(Value::as_i64).unwrap_or(5);
+            let depth = ctx.arg_value("depth").and_then(Value::as_i64).unwrap_or(5);
             let mut node = Value::object([("id", Value::Int(0)), ("label", Value::from("leaf"))]);
             for d in 1..=depth {
                 node = Value::object([
@@ -278,11 +278,11 @@ fn main() {
 
     // 1 root field + 100 * 2 item fields = 201 resolved fields
     let (_, r) = measure_allocs(|| {
-        let reg = Arc::new(LoaderRegistry::new().with(DataLoader::new(FastBatchLoader)));
+        let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
         let dl_req = ExecutionRequest::new("")
             .validate(false)
-            .with_data_arc(Arc::clone(&reg))
-            .with_dispatcher(Arc::new(RegistryDispatcher(reg)));
+            .data_arc(Arc::clone(&reg))
+            .dispatcher(Arc::new(RegistryDispatcher(reg)));
         rt.block_on(async { black_box(execute_document(&dl_schema, &dl_doc, &dl_req).await) })
     });
     rows.push(("execute list_100 dl_batched (201 fields)", 201, r));
@@ -294,7 +294,7 @@ fn main() {
 
     let inst_req = ExecutionRequest::new("")
         .validate(false)
-        .with_instrumentation(
+        .instrumentation(
             Arc::new(FieldTimingInstrumentation::new(false)) as Arc<dyn Instrumentation>
         );
     let (_, r) = measure_allocs(|| {
@@ -486,24 +486,23 @@ fn main() {
     let doc_cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
     let warm_small = rt.block_on(execute(
         &tree_schema,
-        ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&doc_cache)),
+        ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&doc_cache)),
     ));
     assert!(warm_small.is_ok(), "{:?}", warm_small.errors);
     let warm_deep = rt.block_on(execute(
         &tree_schema,
-        ExecutionRequest::new(deep_frag_src.as_str()).with_instrumentation(Arc::clone(&doc_cache)),
+        ExecutionRequest::new(deep_frag_src.as_str()).instrumentation(Arc::clone(&doc_cache)),
     ));
     assert!(warm_deep.is_ok(), "{:?}", warm_deep.errors);
     let (_, r) = measure_allocs(|| {
-        let creq =
-            ExecutionRequest::new(small_frag_src).with_instrumentation(Arc::clone(&doc_cache));
+        let creq = ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&doc_cache));
         rt.block_on(async { black_box(execute(&tree_schema, creq).await) })
     });
     rows.push(("execute cache_hit_fragments_3", 1, r));
 
     let (_, r) = measure_allocs(|| {
-        let creq = ExecutionRequest::new(deep_frag_src.as_str())
-            .with_instrumentation(Arc::clone(&doc_cache));
+        let creq =
+            ExecutionRequest::new(deep_frag_src.as_str()).instrumentation(Arc::clone(&doc_cache));
         rt.block_on(async { black_box(execute(&tree_schema, creq).await) })
     });
     rows.push(("execute cache_hit_deep_fragments_20", 1, r));

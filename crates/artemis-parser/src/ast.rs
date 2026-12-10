@@ -1,6 +1,7 @@
 //! GraphQL Abstract Syntax Tree (AST) with source spans on every node.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::compact_str::CompactStr;
 use crate::span::Span;
@@ -138,6 +139,31 @@ impl OperationType {
     }
 }
 
+/// Error returned when parsing an [`OperationType`] from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseOperationTypeError;
+
+impl fmt::Display for ParseOperationTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown GraphQL operation type")
+    }
+}
+
+impl std::error::Error for ParseOperationTypeError {}
+
+impl FromStr for OperationType {
+    type Err = ParseOperationTypeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "query" => Ok(Self::Query),
+            "mutation" => Ok(Self::Mutation),
+            "subscription" => Ok(Self::Subscription),
+            _ => Err(ParseOperationTypeError),
+        }
+    }
+}
+
 impl fmt::Display for OperationType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -171,7 +197,7 @@ pub struct VariableDefinition {
     /// Optional variable description (current spec draft).
     pub description: Option<StringValue>,
     /// Variable name (without the leading `$`).
-    pub variable: Name,
+    pub name: Name,
     /// Variable input type.
     pub ty: Type,
     /// Optional constant default value.
@@ -245,7 +271,7 @@ pub struct Argument {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FragmentSpread {
     /// Referenced fragment name.
-    pub fragment_name: Name,
+    pub name: Name,
     /// Directives applied to the spread.
     pub directives: Vec<Directive>,
     /// Source span from `...` through the end of directives.
@@ -298,7 +324,7 @@ impl Value {
     }
 
     /// If this value is an integer literal that fits in `i32`, return it.
-    pub fn as_i32(&self) -> Option<i32> {
+    pub fn to_i32(&self) -> Option<i32> {
         match &self.kind {
             ValueKind::Int(s) => s.parse().ok(),
             _ => None,
@@ -306,7 +332,7 @@ impl Value {
     }
 
     /// If this value is an integer literal that fits in `i64`, return it.
-    pub fn as_i64(&self) -> Option<i64> {
+    pub fn to_i64(&self) -> Option<i64> {
         match &self.kind {
             ValueKind::Int(s) => s.parse().ok(),
             _ => None,
@@ -314,7 +340,7 @@ impl Value {
     }
 
     /// If this value is a float or integer literal parseable as `f64`, return it.
-    pub fn as_f64(&self) -> Option<f64> {
+    pub fn to_f64(&self) -> Option<f64> {
         match &self.kind {
             ValueKind::Float(s) | ValueKind::Int(s) => s.parse().ok(),
             _ => None,
@@ -417,7 +443,7 @@ pub struct RootOperationTypeDefinition {
     /// Operation type (`query`, `mutation`, or `subscription`).
     pub operation_type: OperationType,
     /// Root object type name.
-    pub named_type: Name,
+    pub type_name: Name,
     /// Source span from operation type through type name.
     pub span: Span,
 }
@@ -486,7 +512,7 @@ pub struct ObjectTypeDefinition {
     /// Object type name.
     pub name: Name,
     /// Implemented interfaces (`implements A & B`).
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives applied to the object type.
     pub directives: Vec<Directive>,
     /// Field definitions.
@@ -537,7 +563,7 @@ pub struct InterfaceTypeDefinition {
     /// Interface name.
     pub name: Name,
     /// Implemented parent interfaces (`implements A & B`).
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives applied to the interface.
     pub directives: Vec<Directive>,
     /// Field definitions.
@@ -679,34 +705,49 @@ pub enum DirectiveLocationKind {
     DirectiveDefinition,
 }
 
-impl DirectiveLocationKind {
-    /// Parse a directive location keyword according to the GraphQL specification.
-    pub fn from_str_name(s: &str) -> Option<Self> {
+/// Error returned when parsing a [`DirectiveLocationKind`] from a string fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseDirectiveLocationKindError;
+
+impl fmt::Display for ParseDirectiveLocationKindError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("unknown GraphQL directive location")
+    }
+}
+
+impl std::error::Error for ParseDirectiveLocationKindError {}
+
+impl FromStr for DirectiveLocationKind {
+    type Err = ParseDirectiveLocationKindError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "QUERY" => Some(Self::Query),
-            "MUTATION" => Some(Self::Mutation),
-            "SUBSCRIPTION" => Some(Self::Subscription),
-            "FIELD" => Some(Self::Field),
-            "FRAGMENT_DEFINITION" => Some(Self::FragmentDefinition),
-            "FRAGMENT_SPREAD" => Some(Self::FragmentSpread),
-            "INLINE_FRAGMENT" => Some(Self::InlineFragment),
-            "VARIABLE_DEFINITION" => Some(Self::VariableDefinition),
-            "SCHEMA" => Some(Self::Schema),
-            "SCALAR" => Some(Self::Scalar),
-            "OBJECT" => Some(Self::Object),
-            "FIELD_DEFINITION" => Some(Self::FieldDefinition),
-            "ARGUMENT_DEFINITION" => Some(Self::ArgumentDefinition),
-            "INTERFACE" => Some(Self::Interface),
-            "UNION" => Some(Self::Union),
-            "ENUM" => Some(Self::Enum),
-            "ENUM_VALUE" => Some(Self::EnumValue),
-            "INPUT_OBJECT" => Some(Self::InputObject),
-            "INPUT_FIELD_DEFINITION" => Some(Self::InputFieldDefinition),
-            "DIRECTIVE_DEFINITION" => Some(Self::DirectiveDefinition),
-            _ => None,
+            "QUERY" => Ok(Self::Query),
+            "MUTATION" => Ok(Self::Mutation),
+            "SUBSCRIPTION" => Ok(Self::Subscription),
+            "FIELD" => Ok(Self::Field),
+            "FRAGMENT_DEFINITION" => Ok(Self::FragmentDefinition),
+            "FRAGMENT_SPREAD" => Ok(Self::FragmentSpread),
+            "INLINE_FRAGMENT" => Ok(Self::InlineFragment),
+            "VARIABLE_DEFINITION" => Ok(Self::VariableDefinition),
+            "SCHEMA" => Ok(Self::Schema),
+            "SCALAR" => Ok(Self::Scalar),
+            "OBJECT" => Ok(Self::Object),
+            "FIELD_DEFINITION" => Ok(Self::FieldDefinition),
+            "ARGUMENT_DEFINITION" => Ok(Self::ArgumentDefinition),
+            "INTERFACE" => Ok(Self::Interface),
+            "UNION" => Ok(Self::Union),
+            "ENUM" => Ok(Self::Enum),
+            "ENUM_VALUE" => Ok(Self::EnumValue),
+            "INPUT_OBJECT" => Ok(Self::InputObject),
+            "INPUT_FIELD_DEFINITION" => Ok(Self::InputFieldDefinition),
+            "DIRECTIVE_DEFINITION" => Ok(Self::DirectiveDefinition),
+            _ => Err(ParseDirectiveLocationKindError),
         }
     }
+}
 
+impl DirectiveLocationKind {
     /// Return the GraphQL specification name of this directive location.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -811,7 +852,7 @@ pub struct ObjectTypeExtension {
     /// Extended object type name.
     pub name: Name,
     /// Additional implemented interfaces.
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives added to the object type.
     pub directives: Vec<Directive>,
     /// Additional field definitions.
@@ -826,7 +867,7 @@ pub struct InterfaceTypeExtension {
     /// Extended interface name.
     pub name: Name,
     /// Additional implemented interfaces.
-    pub implements: Vec<Name>,
+    pub interfaces: Vec<Name>,
     /// Directives added to the interface.
     pub directives: Vec<Directive>,
     /// Additional field definitions.
@@ -892,14 +933,14 @@ pub enum SchemaCoordinate {
     /// `Name` (references a named type).
     Type {
         /// Type name.
-        name: Name,
+        type_name: Name,
         /// Source span.
         span: Span,
     },
     /// `Name.Name` (references a field, input field, or enum value on a type).
     Member {
         /// Type name.
-        name: Name,
+        type_name: Name,
         /// Member name.
         member_name: Name,
         /// Source span.
@@ -908,9 +949,9 @@ pub enum SchemaCoordinate {
     /// `Name.Name(Name:)` (references an argument on a field).
     Argument {
         /// Type name.
-        name: Name,
-        /// Field name.
-        field_name: Name,
+        type_name: Name,
+        /// Member (field) name.
+        member_name: Name,
         /// Argument name.
         argument_name: Name,
         /// Source span.
@@ -919,14 +960,14 @@ pub enum SchemaCoordinate {
     /// `@Name` (references a directive).
     Directive {
         /// Directive name (without `@`).
-        name: Name,
+        directive_name: Name,
         /// Source span.
         span: Span,
     },
     /// `@Name(Name:)` (references an argument on a directive).
     DirectiveArgument {
         /// Directive name (without `@`).
-        name: Name,
+        directive_name: Name,
         /// Argument name.
         argument_name: Name,
         /// Source span.

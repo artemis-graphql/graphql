@@ -10,16 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE;
 use artemis_core::{
     ApqConfig, ExecutionInfo, ExecutionRequest, ExecutionResponse, FieldTimingInstrumentation,
     Instrumentation, RequestAction, RequestContext, RequestEndContext, SchemaBuilder, Timer,
     execute_document, is_timeout_response,
 };
 use artemis_dataloader::BatchLoader;
-use artemis_server::{
-    REQUEST_TIMEOUT_CODE, REQUEST_TIMEOUT_MESSAGE, Request, Server, Value, codes, stream,
-    stream::Stream,
-};
+use artemis_server::{Request, Server, Value, codes, stream, stream::Stream};
 
 struct DropFlag(Arc<AtomicBool>);
 impl Drop for DropFlag {
@@ -213,7 +211,7 @@ impl BatchLoader for SlowBatchLoader {
     type Value = Value;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         _keys: &[Self::Key],
     ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send {
@@ -621,10 +619,11 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
     let second = s.next().await.expect("timeout payload");
     assert!(is_timeout_response(&second));
     assert!(second.is_last());
+    let code = codes::REQUEST_TIMEOUT;
     assert_eq!(
         second.to_json_string(),
         format!(
-            r#"{{"errors":[{{"message":"{REQUEST_TIMEOUT_MESSAGE}","extensions":{{"code":"{REQUEST_TIMEOUT_CODE}"}}}}],"hasNext":false}}"#
+            r#"{{"errors":[{{"message":"{REQUEST_TIMEOUT_MESSAGE}","extensions":{{"code":"{code}"}}}}],"hasNext":false}}"#
         )
     );
     assert!(s.next().await.is_none());

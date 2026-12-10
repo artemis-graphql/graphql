@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
-use crate::error::{ErrorLocation, GraphQLError, PathSegment};
+use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
@@ -676,7 +676,7 @@ impl<T: Clone> MutOrCow<'_, T> {
 
 /// Mutable view of a GraphQL request passed to [`Instrumentation::on_request_start`].
 ///
-/// Extensions can read request metadata (such as `extensions` for persisted
+/// Instrumentations can read request metadata (such as `extensions` for persisted
 /// operations or `data` for HTTP headers), mutate the request (for example
 /// substituting `query` before parsing), attach per-request state via
 /// [`RequestContext::set_state`], or short-circuit the request by returning
@@ -1334,6 +1334,7 @@ pub struct NextParse<'a> {
     states: &'a RequestStates,
     index: usize,
     parse_mask: u64,
+    parse_options: &'a ast::ParseOptions,
     validation: &'a Cell<ParseValidationState>,
 }
 
@@ -1348,15 +1349,16 @@ impl<'a> NextParse<'a> {
             InstrumentationPhases::PARSE,
         );
         if idx >= self.instrumentations.len() {
-            let result = match ast::parse(ctx.source).into_result() {
-                Ok(doc) => ParseResult::parsed(Arc::new(doc)),
-                Err(parse_errs) => ParseResult::errors(
-                    parse_errs
-                        .iter()
-                        .map(GraphQLError::from_parse_error)
-                        .collect(),
-                ),
-            };
+            let result =
+                match ast::parse_with_options(ctx.source, *self.parse_options).into_result() {
+                    Ok(doc) => ParseResult::parsed(Arc::new(doc)),
+                    Err(parse_errs) => ParseResult::errors(
+                        parse_errs
+                            .iter()
+                            .map(GraphQLError::from_parse_error)
+                            .collect(),
+                    ),
+                };
             let mut state = self.validation.take();
             state.on_default_parse(result.is_ok());
             self.validation.set(state);
@@ -1372,6 +1374,7 @@ impl<'a> NextParse<'a> {
                 states: self.states,
                 index: idx + 1,
                 parse_mask: self.parse_mask,
+                parse_options: self.parse_options,
                 validation: self.validation,
             },
         );
@@ -1706,11 +1709,11 @@ impl<'a> ExecuteContext<'a> {
 
 /// Control flow returned by [`Instrumentation::wrap_execute`].
 ///
-/// Returning [`ExecuteControl::Continue`] (the default) passes control to the
+/// Returning [`ExecuteAction::Continue`] (the default) passes control to the
 /// next layer without boxing a future, keeping observing-only instrumentations
 /// allocation-free on the execution boundary.
 #[allow(clippy::large_enum_variant)]
-pub enum ExecuteControl<'a> {
+pub enum ExecuteAction<'a> {
     /// Pass through to the next wrapper or executor with no future allocation.
     Continue(ExecuteContext<'a>, NextExecute<'a>),
     /// Short-circuit this execution immediately with a complete response.
@@ -1719,8 +1722,8 @@ pub enum ExecuteControl<'a> {
     Future(BoxFuture<'a, ExecutionResponse>),
 }
 
-impl<'a> ExecuteControl<'a> {
-    /// Wrap an async future as [`ExecuteControl::Future`].
+impl<'a> ExecuteAction<'a> {
+    /// Wrap an async future as [`ExecuteAction::Future`].
     #[inline]
     pub fn future<F>(fut: F) -> Self
     where
@@ -1809,15 +1812,15 @@ impl<'a> NextExecute<'a> {
                     base,
                 };
                 match instrumentations[i].wrap_execute(ctx, next) {
-                    ExecuteControl::Continue(returned_ctx, returned_next) => {
+                    ExecuteAction::Continue(returned_ctx, returned_next) => {
                         ctx = returned_ctx;
                         base = returned_next.base;
                     }
-                    ExecuteControl::Respond(mut resp) => {
+                    ExecuteAction::Respond(mut resp) => {
                         guard.finish(&mut resp);
                         return resp;
                     }
-                    ExecuteControl::Future(fut) => {
+                    ExecuteAction::Future(fut) => {
                         let mut resp = fut.await;
                         guard.finish(&mut resp);
                         return resp;
@@ -1896,7 +1899,7 @@ pub struct NextField<'a> {
     index: usize,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     base: &'a mut dyn DynFieldBase<'a>,
 }
 
@@ -1919,11 +1922,11 @@ impl<'a> NextField<'a> {
 /// Field-level resolver interceptor returned by [`Instrumentation::field_wrapper`].
 ///
 /// Implementing this trait and returning `Some(self)` from
-/// [`Instrumentation::field_wrapper`] lets an extension run code before a field
+/// [`Instrumentation::field_wrapper`] lets an instrumentation run code before a field
 /// resolves, short-circuit with a [`Value`] or [`FieldError`](crate::FieldError), replace the
 /// resolver, or transform its result synchronously or asynchronously.
 ///
-/// Extensions that only observe fields (`on_field_start` / `on_field_end`) do
+/// Instrumentations that only observe fields (`on_field_start` / `on_field_end`) do
 /// not implement `FieldWrapper` and keep the executor on its fast
 /// observing-only path.
 pub trait FieldWrapper: Send + Sync {
@@ -2493,6 +2496,7 @@ pub(crate) fn run_parse_chain<'a>(
         states,
         index: 0,
         parse_mask,
+        parse_options: &request.parse_options,
         validation: &validation,
     }
     .run(ctx);
@@ -2645,8 +2649,8 @@ impl Drop for ExecuteHooksRange<'_> {
 
 /// Run the execute hook chain (`on_execute_start` / `wrap_execute` /
 /// `on_execute_end` / `on_execute_cancelled`) with zero `BoxFuture` allocation
-/// when every instrumentation returns [`ExecuteControl::Continue`] or
-/// [`ExecuteControl::Respond`].
+/// when every instrumentation returns [`ExecuteAction::Continue`] or
+/// [`ExecuteAction::Respond`].
 pub(crate) async fn run_execute_chain<F, Fut>(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
@@ -2681,15 +2685,15 @@ where
                 base: base_ref,
             };
             match instrumentations[i].wrap_execute(inner_ctx, next) {
-                ExecuteControl::Continue(returned_ctx, returned_next) => {
+                ExecuteAction::Continue(returned_ctx, returned_next) => {
                     inner_ctx = returned_ctx;
                     base_ref = returned_next.base;
                 }
-                ExecuteControl::Respond(mut resp) => {
+                ExecuteAction::Respond(mut resp) => {
                     guard.finish(&mut resp);
                     return resp;
                 }
-                ExecuteControl::Future(fut) => {
+                ExecuteAction::Future(fut) => {
                     let mut resp = fut.await;
                     guard.finish(&mut resp);
                     return resp;
@@ -2741,7 +2745,7 @@ impl DeferredFieldEnds {
         instrumentations: &[Arc<dyn Instrumentation>],
         states: &'a RequestStates,
         field_cb_mask: u64,
-        location: Option<ErrorLocation>,
+        location: Option<SourceLocation>,
         execution_id: ExecutionId,
         parent_type: &'a ObjectType,
         field_def: &'a FieldDef,
@@ -2798,7 +2802,7 @@ fn run_field_layer_split<'a>(
     start_index: usize,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     mut ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
@@ -2928,7 +2932,7 @@ pub(crate) fn run_field_layer_root<'a>(
     states: &'a RequestStates,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
@@ -2953,7 +2957,7 @@ pub(crate) fn run_field_layer<'a>(
     index: usize,
     field_mask: u64,
     field_cb_mask: u64,
-    location: Option<ErrorLocation>,
+    location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
     base: &'a mut dyn DynFieldBase<'a>,
 ) -> ResolveFuture<'a> {
@@ -3075,7 +3079,7 @@ pub trait Instrumentation: Send + Sync {
     /// Called at the start of a request, before parsing, validation,
     /// subscription setup, or execution.
     ///
-    /// Extensions can inspect or mutate request fields (such as reading
+    /// Instrumentations can inspect or mutate request fields (such as reading
     /// `extensions` and substituting `query` for persisted operations), attach
     /// per-request state via [`RequestContext::set_state`], or return
     /// [`RequestAction::Respond`] to short-circuit the request immediately.
@@ -3088,7 +3092,7 @@ pub trait Instrumentation: Send + Sync {
     /// after an inner instrumentation short-circuited).
     ///
     /// For single-response requests and request-level errors, `response` is
-    /// `Some(&mut response)` so extensions can attach response `extensions`.
+    /// `Some(&mut response)` so instrumentations can attach response `extensions`.
     /// For completed streaming responses (subscriptions and incremental
     /// delivery), `response` is `None`.
     fn on_request_end(
@@ -3168,16 +3172,16 @@ pub trait Instrumentation: Send + Sync {
 
     /// Wrap, short-circuit, or transform one operation execution.
     ///
-    /// Return [`ExecuteControl::Continue`] to pass through with zero future
-    /// allocation, [`ExecuteControl::Respond`] to short-circuit immediately,
-    /// or [`ExecuteControl::future`] to run async code before and/or after
+    /// Return [`ExecuteAction::Continue`] to pass through with zero future
+    /// allocation, [`ExecuteAction::Respond`] to short-circuit immediately,
+    /// or [`ExecuteAction::future`] to run async code before and/or after
     /// `next.run(ctx).await`.
     fn wrap_execute<'a>(
         &'a self,
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
-    ) -> ExecuteControl<'a> {
-        ExecuteControl::Continue(ctx, next)
+    ) -> ExecuteAction<'a> {
+        ExecuteAction::Continue(ctx, next)
     }
 
     /// Called after operation execution completes, allowing extensions to be
@@ -3340,7 +3344,7 @@ macro_rules! forward_instrumentation_arc {
             &'a self,
             ctx: ExecuteContext<'a>,
             next: NextExecute<'a>,
-        ) -> ExecuteControl<'a> {
+        ) -> ExecuteAction<'a> {
             (**self).wrap_execute(ctx, next)
         }
 
@@ -3496,7 +3500,7 @@ impl MaxComplexityInstrumentation {
     }
 
     /// Configure the default list-field multiplier (default `1`).
-    pub const fn with_list_multiplier(mut self, multiplier: usize) -> Self {
+    pub const fn list_multiplier(mut self, multiplier: usize) -> Self {
         self.default_list_multiplier = multiplier;
         self
     }
@@ -3602,13 +3606,13 @@ impl MaxComplexityInstrumentation {
         field: &ast::Field,
         cur_mult: usize,
     ) -> (usize, Option<&'a str>, usize) {
-        let fdef = cur_parent.and_then(|p| schema.get_field_def(p, field.name.as_str()));
+        let fdef = cur_parent.and_then(|p| schema.field_def(p, field.name.as_str()));
         let is_list = fdef
             .as_ref()
             .is_some_and(|fd| fd.ty.nullable_type().is_list());
         let child_parent = fdef
             .as_ref()
-            .and_then(|fd| schema.get_type(fd.ty.named_type()))
+            .and_then(|fd| schema.type_def(fd.ty.type_name()))
             .filter(|t| t.is_composite_type())
             .map(TypeDef::name);
 
@@ -3753,7 +3757,7 @@ impl MaxComplexityInstrumentation {
                                 if cur_mult == 0 {
                                     continue;
                                 }
-                                let Some(frag) = frags.get(spread.fragment_name.as_str()) else {
+                                let Some(frag) = frags.get(spread.name.as_str()) else {
                                     continue;
                                 };
                                 let ptr = std::ptr::from_ref(frag).addr();
@@ -3834,7 +3838,7 @@ impl MaxComplexityInstrumentation {
                     }
                     ast::Selection::FragmentSpread(spread) => {
                         if cur_mult > 0
-                            && let Some(&target) = frag_ids.get(spread.fragment_name.as_str())
+                            && let Some(&target) = frag_ids.get(spread.name.as_str())
                         {
                             edges.push((target, cur_mult));
                         }

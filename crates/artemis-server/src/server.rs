@@ -54,7 +54,7 @@ pub struct Request {
     /// The operation types this request may run (default
     /// [`OperationTypes::ALL`]): an operation of another type is refused
     /// before it is validated or executed, with a request error coded
-    /// [`artemis_core::OPERATION_NOT_ALLOWED_CODE`], on every entry point
+    /// [`artemis_core::codes::OPERATION_NOT_ALLOWED`], on every entry point
     /// ([`Server::execute`], [`Server::subscribe`],
     /// [`Server::execute_incremental`]) and whatever resolved the document
     /// (`query` text, persisted operations, an instrumentation, a cache).
@@ -339,7 +339,7 @@ impl Server {
 
     /// Execute `request`: a query or a mutation, answered with one response.
     ///
-    /// Each call gets its own request scope: a fresh dataloader registry
+    /// Each call gets its own request scope: fresh per-request [`DataLoader`](artemis_dataloader::DataLoader)s
     /// (so concurrent requests never share caches or batches), the
     /// request's data and extensions, and — when loaders are registered —
     /// the executor's batch dispatcher, which fires one wave of batches
@@ -347,7 +347,7 @@ impl Server {
     ///
     /// A **subscription** operation is not executed: it returns a stream of
     /// responses, so the response is a request error (no `data`, message
-    /// [`artemis_core::SUBSCRIPTION_NEEDS_STREAM`]) telling the caller to use
+    /// [`artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE`]) telling the caller to use
     /// [`Server::subscribe`]. No subscribe resolver runs.
     ///
     /// The returned future is `Send` and does not depend on any async
@@ -614,11 +614,11 @@ impl Server {
                     let stripe = thread_inst_stripe();
                     let shared_insts =
                         self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
-                    exec = exec.with_shared_instrumentations(Arc::clone(shared_insts));
+                    exec = exec.shared_instrumentations(Arc::clone(shared_insts));
                 }
             }
             ExecInstrumentations::Shared(insts) => {
-                exec = exec.with_shared_instrumentations(insts);
+                exec = exec.shared_instrumentations(insts);
             }
             ExecInstrumentations::Owned(insts) => {
                 exec.instrumentations = insts;

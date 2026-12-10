@@ -26,7 +26,7 @@ use artemis_parser as ast;
 
 use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
 use crate::dispatch::JoinAll;
-use crate::error::{ErrorLocation, ErrorSink, FieldError, GraphQLError, PathSegment};
+use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{
     CompiledItemPlan, ExecCtx, ExecutionResponse, FieldOutcome, InstStates, NullBubble, StepResult,
     StreamItemsCompleted, complete_stream_items_step, delegate_complete_value,
@@ -166,7 +166,7 @@ pub(crate) enum StreamSource {
         values: Vec<Value>,
         locals: Vec<Option<LocalContextTree>>,
     },
-    /// An async list's item stream.
+    /// A list stream's item stream.
     Async(ItemStream),
 }
 
@@ -912,15 +912,15 @@ pub(crate) fn start_group_step<'a>(
                 .schema
                 .get_object_field_def(record.parent_type, field_name)
             && matches!(field_def.ty.nullable_type(), TypeRef::Named(_))
-            && let Some(type_def) = op.schema.get_type(field_def.ty.named_type())
+            && let Some(type_def) = op.schema.type_def(field_def.ty.type_name())
             && matches!(type_def, TypeDef::Scalar(_) | TypeDef::Enum(_))
             && let Some(resolver) = op
                 .resolvers
-                .and_then(|r| r.get_field(&record.parent_type.name, field_name))
+                .and_then(|r| r.field_resolver(&record.parent_type.name, field_name))
                 .or_else(|| {
                     op.schema
                         .resolvers()
-                        .get_field(&record.parent_type.name, field_name)
+                        .field_resolver(&record.parent_type.name, field_name)
                 })
         {
             let field_path = with_field(&record.path, key);
@@ -940,7 +940,8 @@ pub(crate) fn start_group_step<'a>(
                         if err.locations.is_empty()
                             && let Some(src) = op.source
                         {
-                            err.locations.push(ErrorLocation::from_span(src, node.span));
+                            err.locations
+                                .push(SourceLocation::from_span(src, node.span));
                         }
                         let data = (!field_def.ty.is_non_null()).then(|| {
                             let mut map = OrderedMap::with_capacity(1);
@@ -1033,7 +1034,7 @@ fn finish_single_leaf_group<'a>(
     let non_null = field_def.ty.is_non_null();
     let outcome = match resolved.map(|rv| rv.value) {
         Err(err) => {
-            let loc = source.map(|src| ErrorLocation::from_span(src, span));
+            let loc = source.map(|src| SourceLocation::from_span(src, span));
             all_errors.push(err.into_graphql_error(loc, field_path));
             if non_null { None } else { Some(Value::Null) }
         }
@@ -1045,7 +1046,7 @@ fn finish_single_leaf_group<'a>(
                 ))
                 .with_path(field_path);
                 if let Some(src) = source {
-                    err = err.with_location(ErrorLocation::from_span(src, span));
+                    err = err.with_location(SourceLocation::from_span(src, span));
                 }
                 all_errors.push(err);
                 None
@@ -1056,7 +1057,7 @@ fn finish_single_leaf_group<'a>(
         Ok(val) => match serialize_leaf_value_owned(type_def, val) {
             Ok(serialized) => Some(serialized),
             Err(err) => {
-                let loc = source.map(|src| ErrorLocation::from_span(src, span));
+                let loc = source.map(|src| SourceLocation::from_span(src, span));
                 all_errors.push(err.into_graphql_error(loc, field_path));
                 if non_null { None } else { Some(Value::Null) }
             }
@@ -1078,12 +1079,12 @@ fn finish_single_leaf_group<'a>(
 
 fn has_custom_field_resolver(op: &OpCtx<'_>, type_name: &str, field_name: &str) -> bool {
     op.resolvers
-        .and_then(|r| r.get_field(type_name, field_name))
+        .and_then(|r| r.field_resolver(type_name, field_name))
         .is_some()
         || op
             .schema
             .resolvers()
-            .get_field(type_name, field_name)
+            .field_resolver(type_name, field_name)
             .is_some()
 }
 
@@ -1112,7 +1113,7 @@ fn group_has_no_custom_resolvers(
         let Some(field_def) = op.schema.get_object_field_def(parent_type, field_name) else {
             return true;
         };
-        let Some(target) = op.schema.get_type(field_def.ty.named_type()) else {
+        let Some(target) = op.schema.type_def(field_def.ty.type_name()) else {
             return false;
         };
         match target {
@@ -1162,7 +1163,7 @@ fn selection_set_has_no_custom_resolvers(
                 let Some(fd) = op.schema.get_object_field_def(parent_type, fname) else {
                     continue;
                 };
-                match op.schema.get_type(fd.ty.named_type()) {
+                match op.schema.type_def(fd.ty.type_name()) {
                     Some(TypeDef::Scalar(_) | TypeDef::Enum(_)) => {}
                     Some(TypeDef::Object(child_obj)) => {
                         if let Some(sub) = &field.selection_set
@@ -1185,7 +1186,7 @@ fn selection_set_has_no_custom_resolvers(
                 }
             }
             ast::Selection::FragmentSpread(spread) => {
-                let Some(frag) = op.fragments.get(spread.fragment_name.as_str()) else {
+                let Some(frag) = op.fragments.get(spread.name.as_str()) else {
                     return false;
                 };
                 if !selection_set_has_no_custom_resolvers(
@@ -1383,11 +1384,11 @@ fn pull_async_ready(
         Some(Err(error)) => BatchPull::SourceError(error),
         Some(Ok(ResolvedValue {
             value,
-            local_context,
+            local_updates,
         })) => BatchPull::Items {
             source_kind: StreamSourceKind::Async,
             raw: vec![value],
-            item_locals: canonicalize_single_item_local(local_context),
+            item_locals: canonicalize_single_item_local(local_updates),
             next_stream: Some(stream),
         },
     }
@@ -1537,7 +1538,7 @@ pub(crate) fn start_stream_batch<'a>(
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
             let loc = op
                 .source
-                .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+                .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return StepResult::Ready(StreamDone {
                 items: Vec::new(),
@@ -1675,7 +1676,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
             let loc = op
                 .source
-                .map(|src| ErrorLocation::from_span(src, record.nodes[0].span));
+                .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return StreamDone {
                 items: Vec::new(),
@@ -1944,7 +1945,7 @@ async fn run_stream_batch_body<'a>(
                     record.item_spine,
                     with_index(&record.path, start + i),
                     &record.local_context,
-                    ResolvedValue::with_tree(item, item_tree),
+                    ResolvedValue::with_local_updates(item, item_tree),
                     DeferSet::default(),
                     DeferMap::default(),
                 )
@@ -2408,7 +2409,7 @@ fn stream_usage(
     {
         return Ok(None);
     }
-    let Some(def) = op.schema.get_directive("stream") else {
+    let Some(def) = op.schema.directive("stream") else {
         return Ok(None);
     };
     let args = coerce_argument_values(
@@ -2818,12 +2819,12 @@ fn complete_non_null<'x, 'a: 'x>(
             TypeRef::Named(type_name) => {
                 let Resolved::Value(ResolvedValue {
                     value,
-                    local_context: local_tree,
+                    local_updates: local_tree,
                 }) = resolved
                 else {
                     return Ok(Value::Null);
                 };
-                match ctx.schema.get_type(type_name) {
+                match ctx.schema.type_def(type_name) {
                     Some(TypeDef::Object(obj)) => {
                         let owned_local = local_tree.map(|t| t.split_for_value(local).0);
                         let child_local = owned_local.as_ref().unwrap_or(local);
@@ -2867,7 +2868,7 @@ fn complete_non_null<'x, 'a: 'x>(
                         }
                         let Some(obj) = ctx
                             .schema
-                            .get_type(&concrete_name)
+                            .type_def(&concrete_name)
                             .and_then(TypeDef::as_object)
                         else {
                             return Ok(Value::Null);
@@ -2981,7 +2982,7 @@ fn complete_item<'x, 'a: 'x>(
                 nodes,
                 &path,
                 local,
-                item.local_context,
+                item.local_updates,
                 item.value,
             )
             .await
@@ -3070,8 +3071,8 @@ fn complete_list<'x, 'a: 'x>(
         } = match resolved {
             Resolved::Value(ResolvedValue {
                 value: Value::List(items),
-                local_context,
-            }) => split_sync_list(local, items, local_context, stream.as_ref()),
+                local_updates,
+            }) => split_sync_list(local, items, local_updates, stream.as_ref()),
             Resolved::Value(_) => {
                 let mut err = GraphQLError::new(format!(
                     "Expected Iterable, but did not find one for field \"{parent_type_name}.{field_name}\"."
@@ -3179,7 +3180,7 @@ fn complete_list<'x, 'a: 'x>(
                         item_spine,
                         with_index(&path, i),
                         list_local,
-                        ResolvedValue::with_tree(item, item_tree),
+                        ResolvedValue::with_local_updates(item, item_tree),
                         defer_set.clone(),
                         defer_map.clone(),
                     )

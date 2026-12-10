@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use artemis_core::{
     DEFAULT_MAX_DEPTH, ExecutionRequest, FieldTimingInstrumentation, FieldWrapContext,
     FieldWrapper, Instrumentation, InstrumentationPhases, MaxComplexityInstrumentation,
-    MaxDepthInstrumentation, NextField, ResolveFuture, Schema, SchemaBuilder, Value, execute,
-    execute_incremental, subscribe, subscription, validate,
+    MaxDepthInstrumentation, NextField, ParseOptions, ResolveFuture, Schema, SchemaBuilder, Value,
+    execute, execute_incremental, subscribe, subscription, validate,
 };
 
 const STACK_2MIB: usize = 2 * 1024 * 1024;
@@ -148,7 +148,10 @@ fn long_validated_fragment_chain_is_rejected_on_2mib_stack() {
         let huge = fragment_chain("", 3_500, "a");
         let doc = artemis_parser::parse(&huge).into_result().expect("parses");
         assert!(validate(&schema, &doc).is_empty(), "valid document");
-        let resp = block_on(execute(&schema, ExecutionRequest::new(huge)));
+        let resp = block_on(execute(
+            &schema,
+            ExecutionRequest::new(huge).parse_options(ParseOptions::default()),
+        ));
         assert!(resp.data.is_none());
         assert_eq!(
             resp.errors[0].message,
@@ -265,16 +268,22 @@ fn flat_fragment_chains_and_parallel_merging_do_not_overflow_2mib_stack() {
         // 3,500-fragment flat chain (depth 1): overflowed `validate` (at 2,960)
         // and `execute` field collection (at 1,985) on `main`.
         let q = flat_fragment_chain("", "Query", 3_500, "a");
-        let resp = block_on(execute(&schema, ExecutionRequest::new(q)));
+        let resp = block_on(execute(
+            &schema,
+            ExecutionRequest::new(q).parse_options(ParseOptions::default()),
+        ));
         assert!(resp.is_ok(), "{:?}", resp.errors);
         assert_eq!(resp.data, Some(Value::object([("a", Value::Int(1))])));
 
         // Same flat chain with `@defer` at the leaf.
         let q_defer = flat_fragment_chain("", "Query", 3_500, "... @defer { a }");
         block_on(async {
-            let mut stream = execute_incremental(&schema, ExecutionRequest::new(q_defer))
-                .await
-                .expect("stream");
+            let mut stream = execute_incremental(
+                &schema,
+                ExecutionRequest::new(q_defer).parse_options(ParseOptions::default()),
+            )
+            .await
+            .expect("stream");
             let mut payloads = 0;
             while let Some(r) = stream.next().await {
                 assert!(r.is_ok(), "{:?}", r.errors);
@@ -309,9 +318,12 @@ fn flat_fragment_chains_and_parallel_merging_do_not_overflow_2mib_stack() {
         // Flat chain at a subscription root (exercises `collect_subscription_root_fields`).
         let q_sub = flat_fragment_chain("subscription ", "Subscription", 3_500, "a");
         block_on(async {
-            let mut stream = subscribe(&schema, ExecutionRequest::new(q_sub))
-                .await
-                .expect("stream");
+            let mut stream = subscribe(
+                &schema,
+                ExecutionRequest::new(q_sub).parse_options(ParseOptions::default()),
+            )
+            .await
+            .expect("stream");
             let first = stream.next().await.expect("event");
             assert!(first.is_ok(), "{:?}", first.errors);
             assert_eq!(first.data, Some(Value::object([("a", Value::Int(1))])));
@@ -339,7 +351,10 @@ fn flat_fragment_chains_and_parallel_merging_do_not_overflow_2mib_stack() {
             .into_result()
             .expect("parses");
         assert!(validate(&schema, &doc).is_empty(), "valid parallel chain");
-        let resp = block_on(execute(&schema, ExecutionRequest::new(parallel)));
+        let resp = block_on(execute(
+            &schema,
+            ExecutionRequest::new(parallel).parse_options(ParseOptions::default()),
+        ));
         assert!(resp.data.is_none());
         assert_eq!(
             resp.errors[0].message,
@@ -370,7 +385,7 @@ fn default_max_depth_boundary_is_safe_on_2mib_stack() {
         // incremental spine with `@defer` / `@stream` and field timing enabled.
         let at_limit_defer = plain_nested("", "list", DEFAULT_MAX_DEPTH, "... @defer { a }");
         let req = ExecutionRequest::new(at_limit_defer)
-            .with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+            .instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
         block_on(async {
             let mut stream = execute_incremental(&schema, req).await.expect("at limit");
             let mut count = 0;
@@ -388,7 +403,7 @@ fn default_max_depth_boundary_is_safe_on_2mib_stack() {
             "list @stream(initialCount: 0) { a }",
         );
         let req = ExecutionRequest::new(at_limit_stream)
-            .with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+            .instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
         block_on(async {
             let mut stream = execute_incremental(&schema, req).await.expect("at limit");
             let mut count = 0;
@@ -481,11 +496,10 @@ fn default_max_depth_boundary_is_safe_on_the_field_wrapped_route() {
                 let query = nested_with_sibling(field, DEFAULT_MAX_DEPTH - 1);
                 let mut req = ExecutionRequest::new(query);
                 if wrap {
-                    req = req.with_instrumentation(Arc::new(PassThrough));
+                    req = req.instrumentation(Arc::new(PassThrough));
                 }
                 if time {
-                    req =
-                        req.with_instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
+                    req = req.instrumentation(Arc::new(FieldTimingInstrumentation::new(false)));
                 }
                 let resp = block_on(execute(&schema, req));
                 assert!(
@@ -556,7 +570,7 @@ fn max_depth_configuration_opt_out_and_instrumentation_coexistence() {
         let inst_strict: Arc<dyn Instrumentation> = Arc::new(MaxDepthInstrumentation::new(3));
         let resp = block_on(execute(
             &schema,
-            ExecutionRequest::new(q60.clone()).with_instrumentation(inst_strict),
+            ExecutionRequest::new(q60.clone()).instrumentation(inst_strict),
         ));
         assert!(resp.data.is_none());
         assert_eq!(resp.errors.len(), 1);
@@ -570,7 +584,7 @@ fn max_depth_configuration_opt_out_and_instrumentation_coexistence() {
         let inst_loose: Arc<dyn Instrumentation> = Arc::new(MaxDepthInstrumentation::new(80));
         let resp = block_on(execute(
             &schema,
-            ExecutionRequest::new(q60.clone()).with_instrumentation(Arc::clone(&inst_loose)),
+            ExecutionRequest::new(q60.clone()).instrumentation(Arc::clone(&inst_loose)),
         ));
         assert!(resp.data.is_none());
         assert_eq!(
@@ -581,7 +595,7 @@ fn max_depth_configuration_opt_out_and_instrumentation_coexistence() {
             &schema,
             ExecutionRequest::new(q60)
                 .max_depth(None)
-                .with_instrumentation(inst_loose),
+                .instrumentation(inst_loose),
         ));
         assert!(resp.is_ok(), "{:?}", resp.errors);
     });

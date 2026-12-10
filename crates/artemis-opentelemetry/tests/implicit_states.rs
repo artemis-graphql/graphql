@@ -11,8 +11,7 @@ use artemis_core::{
 };
 use artemis_opentelemetry::{
     FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext, RequestTraceContext,
-    W3cTraceContextPropagator, current_context, extract_context_with, inject_current_context,
-    semconv,
+    W3cTraceContextPropagator, current_context, inject_current_context, semconv,
 };
 use artemis_server::{Request, Server, stream};
 use opentelemetry::Context;
@@ -49,7 +48,7 @@ fn cancelled(span: &SpanData) -> bool {
 fn parse_traceparent(value: &str) -> Option<ParentTraceContext> {
     let mut headers = HashMap::new();
     headers.insert("traceparent".to_owned(), value.to_owned());
-    extract_context_with(&headers, &W3cTraceContextPropagator::new())
+    ParentTraceContext::extract_with(&headers, &W3cTraceContextPropagator::new())
 }
 
 fn incoming_parent(flags: &str) -> ParentTraceContext {

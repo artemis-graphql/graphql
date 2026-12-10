@@ -52,21 +52,21 @@ fn root_request_local_context_propagates_to_tree() {
             ",
         )
         .sync_resolver("Query", "root", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("none", |t| t.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("none", |t| t.0.as_str());
             Ok(Value::from(format!("root:{t}")))
         })
         .sync_resolver("Query", "branch", |_| Ok(empty_obj()))
         .sync_resolver("Branch", "leaf", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("none", |t| t.0.as_str());
-            let l = ctx.local::<Locale>().map_or("none", |l| l.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("none", |t| t.0.as_str());
+            let l = ctx.local_opt::<Locale>().map_or("none", |l| l.0.as_str());
             Ok(Value::from(format!("leaf:{t}:{l}")))
         })
         .build()
         .expect("schema");
 
     let req = ExecutionRequest::new("{ root branch { leaf } }")
-        .with_local(Tenant("acme".into()))
-        .with_local(Locale("en-US".into()));
+        .local(Tenant("acme".into()))
+        .local(Locale("en-US".into()));
     let resp = block_on(execute(&schema, req));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert_eq!(
@@ -100,7 +100,7 @@ fn layered_inheritance_shadowing_and_concurrent_sibling_isolation() {
         )
         .async_scoped_resolver("Query", "org", |ctx| {
             let id = ctx
-                .arg("id")
+                .arg_value("id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
@@ -125,16 +125,16 @@ fn layered_inheritance_shadowing_and_concurrent_sibling_isolation() {
             Ok(empty_obj())
         })
         .sync_resolver("Org", "direct", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let l = ctx.local::<Locale>().map_or("-", |l| l.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let l = ctx.local_opt::<Locale>().map_or("-", |l| l.0.as_str());
             Ok(Value::from(format!("{t}/{l}")))
         })
         .async_resolver("Child", "info", |ctx| {
             let t = ctx
-                .local::<Tenant>()
+                .local_opt::<Tenant>()
                 .map_or_else(|| "-".to_owned(), |t| t.0.clone());
             let l = ctx
-                .local::<Locale>()
+                .local_opt::<Locale>()
                 .map_or_else(|| "-".to_owned(), |l| l.0.clone());
             async move {
                 tokio::task::yield_now().await;
@@ -143,8 +143,8 @@ fn layered_inheritance_shadowing_and_concurrent_sibling_isolation() {
         })
         .sync_resolver("Child", "grand", |_| Ok(empty_obj()))
         .sync_resolver("Grand", "summary", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let l = ctx.local::<Locale>().map_or("-", |l| l.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let l = ctx.local_opt::<Locale>().map_or("-", |l| l.0.as_str());
             Ok(Value::from(format!("{t}/{l}")))
         })
         .build()
@@ -210,8 +210,8 @@ fn replace_and_clear_local_context() {
         })
         .sync_resolver("Node", "kept", |_| Ok(empty_obj()))
         .sync_resolver("Node", "read", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let l = ctx.local::<Locale>().map_or("-", |l| l.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let l = ctx.local_opt::<Locale>().map_or("-", |l| l.0.as_str());
             Ok(Value::from(format!("{t}:{l}")))
         })
         .build()
@@ -268,7 +268,7 @@ fn default_property_fields_preserve_local_context() {
                 .and_then(|m| m.get("cents"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let cur = ctx.local::<Locale>().map_or("?", |l| l.0.as_str());
+            let cur = ctx.local_opt::<Locale>().map_or("?", |l| l.0.as_str());
             Ok(Value::from(format!(
                 "{}.{:02} {cur}",
                 cents / 100,
@@ -290,6 +290,7 @@ fn default_property_fields_preserve_local_context() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn list_and_per_item_local_context_concrete_abstract_and_nested() {
     let schema = SchemaBuilder::new()
         .add_sdl(
@@ -326,7 +327,10 @@ fn list_and_per_item_local_context_concrete_abstract_and_nested() {
                 ])
                 .map(Box::new),
             );
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_scoped_resolver("Query", "nodes", |_| {
             let vals = Value::List(vec![
@@ -348,7 +352,10 @@ fn list_and_per_item_local_context_concrete_abstract_and_nested() {
                 ))),
             ])
             .unwrap();
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_scoped_resolver("Query", "matrix", |_| {
             let vals = Value::List(vec![
@@ -362,7 +369,10 @@ fn list_and_per_item_local_context_concrete_abstract_and_nested() {
                 LocalContextUpdate::extend(ItemTag("cell-1-0".into())),
             ))]);
             let tree = LocalContextTree::list(vec![row0, row1]).unwrap();
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
         .sync_resolver("Item", "label", |ctx| {
             let id = ctx
@@ -371,8 +381,8 @@ fn list_and_per_item_local_context_concrete_abstract_and_nested() {
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{id}:{t}:{tag}")))
         })
         .build()
@@ -418,7 +428,7 @@ fn defer_inherits_ancestor_local_context() {
         })
         .async_resolver("Org", "slowSecret", |ctx| {
             let t = ctx
-                .local::<Tenant>()
+                .local_opt::<Tenant>()
                 .map_or_else(|| "-".to_owned(), |t| t.0.clone());
             async move {
                 tokio::task::yield_now().await;
@@ -426,7 +436,7 @@ fn defer_inherits_ancestor_local_context() {
             }
         })
         .sync_resolver("Nested", "tag", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
             Ok(Value::from(format!("nested:{t}")))
         })
         .build()
@@ -476,7 +486,7 @@ impl ListStreamResolver for ScopedItemsStream {
         ctx: ResolveContext<'a>,
     ) -> artemis_core::incremental::ListStreamFuture<'a> {
         let tenant = ctx
-            .local::<Tenant>()
+            .local_opt::<Tenant>()
             .map_or_else(|| "none".to_owned(), |t| t.0.clone());
         let items: Vec<Result<ResolvedValue, FieldError>> = (1..=3)
             .map(|i| {
@@ -491,6 +501,7 @@ impl ListStreamResolver for ScopedItemsStream {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn stream_propagates_list_and_item_local_context_sync_and_async() {
     let schema = SchemaBuilder::new()
         .add_sdl(
@@ -527,9 +538,12 @@ fn stream_propagates_list_and_item_local_context_sync_and_async() {
                 ])
                 .map(Box::new),
             );
-            Ok(ResolvedValue::with_tree(vals, Some(Box::new(tree))))
+            Ok(ResolvedValue::with_local_updates(
+                vals,
+                Some(Box::new(tree)),
+            ))
         })
-        .list_stream_resolver("Query", "asyncItems", ScopedItemsStream)
+        .list_stream_impl("Query", "asyncItems", ScopedItemsStream)
         .sync_resolver("Item", "label", |ctx| {
             let id = ctx
                 .parent
@@ -537,8 +551,8 @@ fn stream_propagates_list_and_item_local_context_sync_and_async() {
                 .and_then(|m| m.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{id}:{t}:{tag}")))
         })
         .build()
@@ -548,7 +562,7 @@ fn stream_propagates_list_and_item_local_context_sync_and_async() {
     let non_stream = block_on(execute(
         &schema,
         ExecutionRequest::new("{ syncItems { label } asyncItems { label } }")
-            .with_local(Tenant("req".into())),
+            .local(Tenant("req".into())),
     ));
     assert!(non_stream.errors.is_empty(), "{:?}", non_stream.errors);
     assert_eq!(
@@ -582,7 +596,7 @@ fn stream_propagates_list_and_item_local_context_sync_and_async() {
         let mut stream = execute_incremental(
             &schema,
             ExecutionRequest::new("{ asyncItems @stream(initialCount: 1) { label } }")
-                .with_local(Tenant("req".into())),
+                .local(Tenant("req".into())),
         )
         .await
         .expect("incremental");
@@ -617,7 +631,7 @@ fn subscription_request_and_per_event_local_context() {
         .sync_resolver("Query", "ok", |_| Ok(Value::Boolean(true)))
         .sync_subscription("Subscription", "direct", |ctx| {
             let tenant = ctx
-                .local::<Tenant>()
+                .local_opt::<Tenant>()
                 .map_or_else(|| "none".to_owned(), |t| t.0.clone());
             let events = vec![
                 Ok(ResolvedValue::new(Value::object([("seq", Value::Int(1))]))
@@ -629,7 +643,7 @@ fn subscription_request_and_per_event_local_context() {
         })
         .sync_subscription("Subscription", "mapped", |ctx| {
             let tenant = ctx
-                .local::<Tenant>()
+                .local_opt::<Tenant>()
                 .map_or_else(|| "none".to_owned(), |t| t.0.clone());
             let events = vec![
                 Ok(ResolvedValue::new(Value::object([("seq", Value::Int(10))]))
@@ -643,14 +657,14 @@ fn subscription_request_and_per_event_local_context() {
             // Root field resolver sees both request Tenant and per-event ItemTag,
             // and layers Locale on top.
             let tag = ctx
-                .local::<ItemTag>()
+                .local_opt::<ItemTag>()
                 .map_or_else(|| "-".to_owned(), |t| t.0.clone());
             Ok(ResolvedValue::new(ctx.parent.clone()).with_local(Locale(format!("mapped:{tag}"))))
         })
         .sync_resolver("Event", "detail", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
-            let loc = ctx.local::<Locale>().map_or("-", |l| l.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let loc = ctx.local_opt::<Locale>().map_or("-", |l| l.0.as_str());
             Ok(Value::from(format!("{t}|{tag}|{loc}")))
         })
         .build()
@@ -661,7 +675,7 @@ fn subscription_request_and_per_event_local_context() {
         let mut sub = subscribe(
             &schema,
             ExecutionRequest::new("subscription { direct { seq detail } }")
-                .with_local(Tenant("sub-t".into())),
+                .local(Tenant("sub-t".into())),
         )
         .await
         .expect("subscribe");
@@ -685,7 +699,7 @@ fn subscription_request_and_per_event_local_context() {
         let mut sub = subscribe(
             &schema,
             ExecutionRequest::new("subscription { mapped { seq detail } }")
-                .with_local(Tenant("sub-t".into())),
+                .local(Tenant("sub-t".into())),
         )
         .await
         .expect("subscribe");
@@ -764,9 +778,9 @@ fn instrumentation_and_field_wrapper_see_and_modify_local_context() {
             Ok(ResolvedValue::new(empty_obj()).with_local(ItemTag("from-resolver".into())))
         })
         .sync_resolver("Child", "value", |ctx| {
-            let t = ctx.local::<Tenant>().map_or("-", |t| t.0.as_str());
-            let l = ctx.local::<Locale>().map_or("-", |l| l.0.as_str());
-            let tag = ctx.local::<ItemTag>().map_or("-", |x| x.0.as_str());
+            let t = ctx.local_opt::<Tenant>().map_or("-", |t| t.0.as_str());
+            let l = ctx.local_opt::<Locale>().map_or("-", |l| l.0.as_str());
+            let tag = ctx.local_opt::<ItemTag>().map_or("-", |x| x.0.as_str());
             Ok(Value::from(format!("{t}|{l}|{tag}")))
         })
         .build()
@@ -777,7 +791,7 @@ fn instrumentation_and_field_wrapper_see_and_modify_local_context() {
     });
     let resp = block_on(execute(
         &schema,
-        ExecutionRequest::new("{ parent { value } }").with_instrumentation(inst),
+        ExecutionRequest::new("{ parent { value } }").instrumentation(inst),
     ));
     assert!(resp.errors.is_empty(), "{:?}", resp.errors);
     assert_eq!(

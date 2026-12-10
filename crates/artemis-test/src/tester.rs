@@ -76,6 +76,7 @@ impl Tester {
     }
 
     /// Execute `query` with no variables or data, on [`block_on`].
+    #[track_caller]
     pub fn execute_blocking(&self, query: impl Into<String>) -> TestResponse {
         block_on(self.execute(query))
     }
@@ -160,6 +161,7 @@ impl TestRequest<'_> {
     }
 
     /// [`execute`](Self::execute) on [`block_on`], for plain `#[test]`s.
+    #[track_caller]
     pub fn execute_blocking(self) -> TestResponse {
         block_on(self.execute())
     }

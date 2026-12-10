@@ -687,8 +687,8 @@ impl<'a> CtxInner<'a> {
     #[inline]
     fn arg(&self, name: &str) -> Option<&'a Value> {
         match self {
-            Self::Borrowed(c) => c.arg(name),
-            Self::Owned(c) => c.arg(name),
+            Self::Borrowed(c) => c.arg_value(name),
+            Self::Owned(c) => c.arg_value(name),
         }
     }
 
@@ -719,8 +719,8 @@ impl<'a> CtxInner<'a> {
     #[inline]
     fn add_error_at(&self, relative_path: &[PathSegment], error: artemis_core::FieldError) {
         match self {
-            Self::Borrowed(c) => c.add_error_at(relative_path, error),
-            Self::Owned(c) => c.add_error_at(relative_path, error),
+            Self::Borrowed(c) => c.report_error_at(relative_path, error),
+            Self::Owned(c) => c.report_error_at(relative_path, error),
         }
     }
 }
@@ -966,7 +966,7 @@ impl<'a> Ctx<'a> {
     /// an async block). Loads it queues are dispatched by the executor once
     /// the current level of resolvers has yielded.
     ///
-    /// Only the loaders of the request's own registry are dispatched: a
+    /// Only the loaders of the request's own scope are dispatched: a
     /// `DataLoader` reached any other way (injected as application or
     /// request data, kept from another request, or used by a spawned task
     /// after this request finished) is not, and its loads wait until

@@ -2,9 +2,10 @@
 //! for `artemis-parser`.
 
 use artemis_parser::{
-    Definition, DirectiveLocationKind, ErrorKind, Lexer, Location, OperationType, ParseOptions,
-    Selection, TokenKind, Type, TypeDefinition, TypeExtension, ValueKind, parse, parse_const_value,
-    parse_executable, parse_type, parse_type_system, parse_value, parse_with_options,
+    Definition, DirectiveLocationKind, Lexer, OperationType, ParseErrorKind, ParseOptions,
+    Selection, SourceLocation, TokenKind, Type, TypeDefinition, TypeExtension, ValueKind, parse,
+    parse_const_value, parse_executable, parse_type, parse_type_system, parse_value,
+    parse_with_options,
 };
 
 fn lex_all(src: &str) -> Result<Vec<(TokenKind, String)>, artemis_parser::ParseError> {
@@ -64,11 +65,11 @@ fn lex_all_punctuators() {
 
     assert_eq!(
         lex_all(".").unwrap_err().kind,
-        ErrorKind::UnexpectedCharacter
+        ParseErrorKind::UnexpectedCharacter
     );
     assert_eq!(
         lex_all("..").unwrap_err().kind,
-        ErrorKind::UnexpectedCharacter
+        ParseErrorKind::UnexpectedCharacter
     );
 }
 
@@ -107,7 +108,11 @@ fn lex_numbers_valid_and_invalid() {
     ];
     for s in invalid_numbers {
         let err = lex_all(s).expect_err(&format!("expected invalid number for {s:?}"));
-        assert_eq!(err.kind, ErrorKind::InvalidNumber, "wrong error for {s:?}");
+        assert_eq!(
+            err.kind,
+            ParseErrorKind::InvalidNumber,
+            "wrong error for {s:?}"
+        );
     }
 }
 
@@ -147,24 +152,24 @@ fn lex_single_line_strings_and_escapes() {
 #[test]
 fn lex_invalid_strings() {
     let invalid = [
-        ("\"", ErrorKind::UnterminatedString),
-        ("\"no end quote", ErrorKind::UnterminatedString),
-        ("\"multi\nline\"", ErrorKind::UnterminatedString),
-        ("\"multi\rline\"", ErrorKind::UnterminatedString),
-        ("\"bad \\x escape\"", ErrorKind::InvalidEscape),
-        ("\"bad \\u123\"", ErrorKind::InvalidEscape),
-        ("\"bad \\uZZZZ\"", ErrorKind::InvalidEscape),
-        ("\"bad \\u{}\"", ErrorKind::InvalidEscape),
-        ("\"bad \\u{110000}\"", ErrorKind::InvalidEscape),
-        ("\"bad \\u{D800}\"", ErrorKind::InvalidEscape),
-        ("\"bad \\u{1F600\"", ErrorKind::InvalidEscape),
-        ("\"unpaired high \\uD83D\"", ErrorKind::InvalidEscape),
+        ("\"", ParseErrorKind::UnterminatedString),
+        ("\"no end quote", ParseErrorKind::UnterminatedString),
+        ("\"multi\nline\"", ParseErrorKind::UnterminatedString),
+        ("\"multi\rline\"", ParseErrorKind::UnterminatedString),
+        ("\"bad \\x escape\"", ParseErrorKind::InvalidEscape),
+        ("\"bad \\u123\"", ParseErrorKind::InvalidEscape),
+        ("\"bad \\uZZZZ\"", ParseErrorKind::InvalidEscape),
+        ("\"bad \\u{}\"", ParseErrorKind::InvalidEscape),
+        ("\"bad \\u{110000}\"", ParseErrorKind::InvalidEscape),
+        ("\"bad \\u{D800}\"", ParseErrorKind::InvalidEscape),
+        ("\"bad \\u{1F600\"", ParseErrorKind::InvalidEscape),
+        ("\"unpaired high \\uD83D\"", ParseErrorKind::InvalidEscape),
         (
             "\"high + non-low \\uD83D\\u0041\"",
-            ErrorKind::InvalidEscape,
+            ParseErrorKind::InvalidEscape,
         ),
-        ("\"unpaired low \\uDE00\"", ErrorKind::InvalidEscape),
-        ("\"ctrl \u{0001}\"", ErrorKind::UnexpectedCharacter),
+        ("\"unpaired low \\uDE00\"", ParseErrorKind::InvalidEscape),
+        ("\"ctrl \u{0001}\"", ParseErrorKind::UnexpectedCharacter),
     ];
 
     for (src, expected_kind) in invalid {
@@ -225,11 +230,11 @@ fn lex_block_strings_spec_indentation_and_escapes() {
     // Unterminated block string.
     assert_eq!(
         lex_all("\"\"\"unterminated").unwrap_err().kind,
-        ErrorKind::UnterminatedString
+        ParseErrorKind::UnterminatedString
     );
     assert_eq!(
         lex_all("\"\"\"escaped end \\\"\"\"").unwrap_err().kind,
-        ErrorKind::UnterminatedString
+        ParseErrorKind::UnterminatedString
     );
 }
 
@@ -336,24 +341,27 @@ fragment frag on Friend @onFragmentDefinition {
 #[test]
 fn reject_invalid_executable_syntax() {
     let cases = [
-        ("", ErrorKind::UnexpectedEof),
-        ("# comment only\n   ", ErrorKind::UnexpectedEof),
-        ("{ field() }", ErrorKind::InvalidSyntax),
-        ("query () { a }", ErrorKind::InvalidSyntax),
-        ("fragment on on User { id }", ErrorKind::InvalidSyntax),
-        ("query { ...on }", ErrorKind::UnexpectedToken),
-        ("query ($x: Int!!) { a }", ErrorKind::InvalidSyntax),
-        ("query ($x: Int = $y) { a }", ErrorKind::InvalidSyntax),
-        ("query ($x: [Int] = [$y]) { a }", ErrorKind::InvalidSyntax),
+        ("", ParseErrorKind::UnexpectedEof),
+        ("# comment only\n   ", ParseErrorKind::UnexpectedEof),
+        ("{ field() }", ParseErrorKind::InvalidSyntax),
+        ("query () { a }", ParseErrorKind::InvalidSyntax),
+        ("fragment on on User { id }", ParseErrorKind::InvalidSyntax),
+        ("query { ...on }", ParseErrorKind::UnexpectedToken),
+        ("query ($x: Int!!) { a }", ParseErrorKind::InvalidSyntax),
+        ("query ($x: Int = $y) { a }", ParseErrorKind::InvalidSyntax),
+        (
+            "query ($x: [Int] = [$y]) { a }",
+            ParseErrorKind::InvalidSyntax,
+        ),
         (
             "query ($x: Obj = { a: $y }) { a }",
-            ErrorKind::InvalidSyntax,
+            ParseErrorKind::InvalidSyntax,
         ),
         (
             "query ($x: Int @dir(a: $y)) { a }",
-            ErrorKind::InvalidSyntax,
+            ParseErrorKind::InvalidSyntax,
         ),
-        ("\"desc\" { a }", ErrorKind::InvalidSyntax),
+        ("\"desc\" { a }", ParseErrorKind::InvalidSyntax),
     ];
 
     for (src, expected) in cases {
@@ -381,7 +389,7 @@ fn reject_invalid_executable_syntax() {
         strict_empty
             .errors
             .iter()
-            .any(|e| e.kind == ErrorKind::InvalidSyntax)
+            .any(|e| e.kind == ParseErrorKind::InvalidSyntax)
     );
 }
 
@@ -591,12 +599,12 @@ fn mode_enforcement_executable_vs_type_system() {
 
     let exec_out = parse_executable(mixed);
     assert_eq!(exec_out.errors.len(), 1);
-    assert_eq!(exec_out.errors[0].kind, ErrorKind::InvalidSyntax);
+    assert_eq!(exec_out.errors[0].kind, ParseErrorKind::InvalidSyntax);
     assert_eq!(exec_out.document.definitions.len(), 1);
 
     let sdl_out = parse_type_system(mixed);
     assert_eq!(sdl_out.errors.len(), 1);
-    assert_eq!(sdl_out.errors[0].kind, ErrorKind::InvalidSyntax);
+    assert_eq!(sdl_out.errors[0].kind, ParseErrorKind::InvalidSyntax);
     assert_eq!(sdl_out.document.definitions.len(), 1);
 }
 
@@ -633,10 +641,7 @@ fn spans_slice_original_source_accurately() {
     assert_eq!(op.span.slice(src), Some(src.trim_end()));
     assert_eq!(op.name.as_ref().unwrap().span.slice(src), Some("GetUser"));
     assert_eq!(op.variable_definitions[0].span.slice(src), Some("$id: ID!"));
-    assert_eq!(
-        op.variable_definitions[0].variable.span.slice(src),
-        Some("id")
-    );
+    assert_eq!(op.variable_definitions[0].name.span.slice(src), Some("id"));
     assert_eq!(op.variable_definitions[0].ty.span().slice(src), Some("ID!"));
 
     let Selection::Field(field) = &op.selection_set.selections[0] else {
@@ -661,15 +666,15 @@ fn error_locations_handle_lf_crlf_cr_and_utf8() {
         "expected >= 2 recovered errors, got {:?}",
         out.errors
     );
-    assert_eq!(out.errors[0].location, Location::new(3, 10));
-    assert_eq!(out.errors[1].location, Location::new(4, 10));
+    assert_eq!(out.errors[0].location, SourceLocation::new(3, 10));
+    assert_eq!(out.errors[1].location, SourceLocation::new(4, 10));
 
     // UTF-8 column count on the same line: "héllo" is 5 chars, 6 bytes.
     let utf8_src = "{ a(s: \"héllo\", b: @) }";
     let utf8_out = parse(utf8_src);
     assert_eq!(utf8_out.errors.len(), 1);
     // Position of '@' is char index 19 -> 1-based column 20.
-    assert_eq!(utf8_out.errors[0].location, Location::new(1, 20));
+    assert_eq!(utf8_out.errors[0].location, SourceLocation::new(1, 20));
 }
 
 #[test]
@@ -708,7 +713,7 @@ fn recursion_limit_prevents_stack_overflow() {
     let out = parse_with_options(
         &deep_query,
         ParseOptions {
-            max_depth: 64,
+            max_nesting_depth: 64,
             max_errors: 20,
             ..ParseOptions::default()
         },
@@ -716,8 +721,8 @@ fn recursion_limit_prevents_stack_overflow() {
     assert!(
         out.errors
             .iter()
-            .any(|e| e.kind == ErrorKind::RecursionLimitExceeded),
-        "expected RecursionLimitExceeded, got {:?}",
+            .any(|e| e.kind == ParseErrorKind::NestingLimitExceeded),
+        "expected NestingLimitExceeded, got {:?}",
         out.errors
     );
 
@@ -725,7 +730,7 @@ fn recursion_limit_prevents_stack_overflow() {
     let out = parse_with_options(
         &deep_list,
         ParseOptions {
-            max_depth: 64,
+            max_nesting_depth: 64,
             max_errors: 20,
             ..ParseOptions::default()
         },
@@ -733,8 +738,8 @@ fn recursion_limit_prevents_stack_overflow() {
     assert!(
         out.errors
             .iter()
-            .any(|e| e.kind == ErrorKind::RecursionLimitExceeded),
-        "expected RecursionLimitExceeded on nested list, got {:?}",
+            .any(|e| e.kind == ParseErrorKind::NestingLimitExceeded),
+        "expected NestingLimitExceeded on nested list, got {:?}",
         out.errors
     );
 }
@@ -751,4 +756,71 @@ fn truncated_prefixes_never_panic_or_hang() {
             let _ = parse(prefix);
         }
     }
+}
+
+#[test]
+fn from_str_and_conversion_helpers() {
+    use artemis_parser::{ParseDirectiveLocationKindError, ParseOperationTypeError, Span};
+
+    for op in [
+        OperationType::Query,
+        OperationType::Mutation,
+        OperationType::Subscription,
+    ] {
+        assert_eq!(op.as_str().parse::<OperationType>(), Ok(op));
+    }
+    assert_eq!(
+        "QUERY".parse::<OperationType>(),
+        Err(ParseOperationTypeError)
+    );
+    assert_eq!(
+        "other".parse::<OperationType>(),
+        Err(ParseOperationTypeError)
+    );
+
+    for loc in [
+        DirectiveLocationKind::Query,
+        DirectiveLocationKind::Mutation,
+        DirectiveLocationKind::Subscription,
+        DirectiveLocationKind::Field,
+        DirectiveLocationKind::FragmentDefinition,
+        DirectiveLocationKind::FragmentSpread,
+        DirectiveLocationKind::InlineFragment,
+        DirectiveLocationKind::VariableDefinition,
+        DirectiveLocationKind::Schema,
+        DirectiveLocationKind::Scalar,
+        DirectiveLocationKind::Object,
+        DirectiveLocationKind::FieldDefinition,
+        DirectiveLocationKind::ArgumentDefinition,
+        DirectiveLocationKind::Interface,
+        DirectiveLocationKind::Union,
+        DirectiveLocationKind::Enum,
+        DirectiveLocationKind::EnumValue,
+        DirectiveLocationKind::InputObject,
+        DirectiveLocationKind::InputFieldDefinition,
+        DirectiveLocationKind::DirectiveDefinition,
+    ] {
+        assert_eq!(loc.as_str().parse::<DirectiveLocationKind>(), Ok(loc));
+    }
+    assert_eq!(
+        "query".parse::<DirectiveLocationKind>(),
+        Err(ParseDirectiveLocationKindError)
+    );
+
+    let mut lexer = Lexer::new("# one\n# two\nfoo").max_comments(1);
+    let err = lexer.next_token().unwrap_err();
+    assert_eq!(err.kind, ParseErrorKind::CommentLimitExceeded);
+
+    let span = Span::new(2, 5);
+    assert_eq!(span.to_range(), 2..5);
+    assert_eq!(
+        SourceLocation::from_span("a\nbc", Span::new(2, 4)),
+        SourceLocation::new(2, 1)
+    );
+    assert_eq!(TokenKind::Spread.as_str(), "'...'");
+
+    let int_val = parse_value("42").unwrap();
+    assert_eq!(int_val.to_i32(), Some(42));
+    assert_eq!(int_val.to_i64(), Some(42));
+    assert_eq!(int_val.to_f64(), Some(42.0));
 }

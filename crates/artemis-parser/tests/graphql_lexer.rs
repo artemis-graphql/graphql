@@ -5,7 +5,7 @@
 //! - `src/language/__tests__/printString-test.ts`
 
 use artemis_parser::{
-    ErrorKind, Lexer, Location, ParseError, Token, TokenKind, dedent_block_string_lines,
+    Lexer, ParseError, ParseErrorKind, SourceLocation, Token, TokenKind, dedent_block_string_lines,
     is_printable_as_block_string, print_string,
 };
 
@@ -39,8 +39,8 @@ fn lex_err(src: &str) -> ParseError {
     }
 }
 
-fn tok_loc(src: &str, tok: Token<'_>) -> Location {
-    Location::from_offset(src, tok.span.start_usize())
+fn tok_loc(src: &str, tok: Token<'_>) -> SourceLocation {
+    SourceLocation::from_offset(src, tok.span.start_usize())
 }
 
 // =============================================================================
@@ -48,7 +48,7 @@ fn tok_loc(src: &str, tok: Token<'_>) -> Location {
 // =============================================================================
 
 #[test]
-fn graphql_js_lexer_ignores_bom_header() {
+fn lexer_ignores_bom_header() {
     let src = "\u{FEFF} foo";
     let tok = lex_one(src);
     assert_eq!(tok.kind, TokenKind::Name);
@@ -58,15 +58,15 @@ fn graphql_js_lexer_ignores_bom_header() {
 }
 
 #[test]
-fn graphql_js_lexer_tracks_line_breaks() {
+fn lexer_tracks_line_breaks() {
     let cases = [
-        ("foo", Location::new(1, 1)),
-        ("\nfoo", Location::new(2, 1)),
-        ("\rfoo", Location::new(2, 1)),
-        ("\r\nfoo", Location::new(2, 1)),
-        ("\n\rfoo", Location::new(3, 1)),
-        ("\r\r\n\nfoo", Location::new(4, 1)),
-        ("\n\n\r\rfoo", Location::new(5, 1)),
+        ("foo", SourceLocation::new(1, 1)),
+        ("\nfoo", SourceLocation::new(2, 1)),
+        ("\rfoo", SourceLocation::new(2, 1)),
+        ("\r\nfoo", SourceLocation::new(2, 1)),
+        ("\n\rfoo", SourceLocation::new(3, 1)),
+        ("\r\r\n\nfoo", SourceLocation::new(4, 1)),
+        ("\n\n\r\rfoo", SourceLocation::new(5, 1)),
     ];
     for (src, expected_loc) in cases {
         let tok = lex_one(src);
@@ -77,18 +77,18 @@ fn graphql_js_lexer_tracks_line_breaks() {
 }
 
 #[test]
-fn graphql_js_lexer_records_line_and_column() {
+fn lexer_records_line_and_column() {
     let src = "\n \r\n \r  foo\n";
     let tok = lex_one(src);
     assert_eq!(tok.kind, TokenKind::Name);
     assert_eq!(tok.span.start, 8);
     assert_eq!(tok.span.end, 11);
-    assert_eq!(tok_loc(src, tok), Location::new(4, 3));
+    assert_eq!(tok_loc(src, tok), SourceLocation::new(4, 3));
     assert_eq!(tok.text, "foo");
 }
 
 #[test]
-fn graphql_js_lexer_skips_whitespace_and_comments() {
+fn lexer_skips_whitespace_and_comments() {
     let s1 = "\n\n    foo\n\n\n";
     let t1 = lex_one(s1);
     assert_eq!(
@@ -119,18 +119,18 @@ fn graphql_js_lexer_skips_whitespace_and_comments() {
 }
 
 #[test]
-fn graphql_js_lexer_errors_respect_whitespace() {
+fn lexer_errors_respect_whitespace() {
     let err = lex_err(".");
-    assert_eq!(err.kind, ErrorKind::UnexpectedCharacter);
-    assert_eq!(err.location, Location::new(1, 1));
+    assert_eq!(err.kind, ParseErrorKind::UnexpectedCharacter);
+    assert_eq!(err.location, SourceLocation::new(1, 1));
 
     let err = lex_err("\n\n ~\n");
-    assert_eq!(err.kind, ErrorKind::UnexpectedCharacter);
-    assert_eq!(err.location, Location::new(3, 2));
+    assert_eq!(err.kind, ParseErrorKind::UnexpectedCharacter);
+    assert_eq!(err.location, SourceLocation::new(3, 2));
 }
 
 #[test]
-fn graphql_js_lexer_strings() {
+fn lexer_strings() {
     let cases = [
         ("\"\"", ""),
         ("\"simple\"", "simple"),
@@ -198,144 +198,152 @@ fn graphql_js_lexer_strings() {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn graphql_js_lexer_string_errors_and_locations() {
+fn lexer_string_errors_and_locations() {
     let cases = [
-        ("\"", ErrorKind::UnterminatedString, Location::new(1, 2)),
-        ("\"\"\"", ErrorKind::UnterminatedString, Location::new(1, 4)),
+        (
+            "\"",
+            ParseErrorKind::UnterminatedString,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "\"\"\"",
+            ParseErrorKind::UnterminatedString,
+            SourceLocation::new(1, 4),
+        ),
         (
             "\"\"\"\"",
-            ErrorKind::UnterminatedString,
-            Location::new(1, 5),
+            ParseErrorKind::UnterminatedString,
+            SourceLocation::new(1, 5),
         ),
         (
             "\"no end quote",
-            ErrorKind::UnterminatedString,
-            Location::new(1, 14),
+            ParseErrorKind::UnterminatedString,
+            SourceLocation::new(1, 14),
         ),
         (
             "'single quotes'",
-            ErrorKind::UnexpectedCharacter,
-            Location::new(1, 1),
+            ParseErrorKind::UnexpectedCharacter,
+            SourceLocation::new(1, 1),
         ),
         (
             "\"multi\nline\"",
-            ErrorKind::UnterminatedString,
-            Location::new(1, 7),
+            ParseErrorKind::UnterminatedString,
+            SourceLocation::new(1, 7),
         ),
         (
             "\"multi\rline\"",
-            ErrorKind::UnterminatedString,
-            Location::new(1, 7),
+            ParseErrorKind::UnterminatedString,
+            SourceLocation::new(1, 7),
         ),
         (
             "\"bad \\z esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\x esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u1 esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u0XX1 esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\uXXXX esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\uFXXX esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\uXXXF esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u{} esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u{FXXX} esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u{FFFF esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u{FFFF\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"too high \\u{110000} esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 11),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 11),
         ),
         (
             "\"way too high \\u{12345678} esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 15),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 15),
         ),
         (
             "\"bad \\u{100000041}\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u{00000D800}\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad \\u{0000",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
         (
             "\"bad surrogate \\uDEAD esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 16),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 16),
         ),
         (
             "\"bad surrogate \\u{DEAD} esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 16),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 16),
         ),
         (
             "\"cannot use braces for surrogate pair \\u{D83D}\\u{DE00} esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 39),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 39),
         ),
         (
             "\"bad high surrogate pair \\uDEAD\\uDEAD esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 26),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 26),
         ),
         (
             "\"bad low surrogate pair \\uD800\\uD800 esc\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 25),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 25),
         ),
         (
             "\"bad \\uD83D\\not an escape\"",
-            ErrorKind::InvalidEscape,
-            Location::new(1, 6),
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 6),
         ),
     ];
 
@@ -350,7 +358,7 @@ fn graphql_js_lexer_string_errors_and_locations() {
 }
 
 #[test]
-fn graphql_js_lexer_block_strings_and_line_advancement() {
+fn lexer_block_strings_and_line_advancement() {
     let cases = [
         ("\"\"\"\"\"\"", ""),
         ("\"\"\"simple\"\"\"", "simple"),
@@ -391,21 +399,22 @@ fn graphql_js_lexer_block_strings_and_line_advancement() {
     let t1 = lex_second(s1);
     assert_eq!(t1.kind, TokenKind::Name);
     assert_eq!(t1.text, "second_token");
-    assert_eq!(tok_loc(s1, t1), Location::new(8, 6));
+    assert_eq!(tok_loc(s1, t1), SourceLocation::new(8, 6));
 
     let s2 = "\"\"\" \nspans \r\nmultiple \n\rlines \n\n\"\"\"\n second_token";
     let t2 = lex_second(s2);
     assert_eq!(t2.kind, TokenKind::Name);
     assert_eq!(t2.text, "second_token");
-    assert_eq!(tok_loc(s2, t2), Location::new(8, 2));
+    assert_eq!(tok_loc(s2, t2), SourceLocation::new(8, 2));
 
     let err = lex_err("\"\"\"no end quote");
-    assert_eq!(err.kind, ErrorKind::UnterminatedString);
-    assert_eq!(err.location, Location::new(1, 16));
+    assert_eq!(err.kind, ParseErrorKind::UnterminatedString);
+    assert_eq!(err.location, SourceLocation::new(1, 16));
 }
 
 #[test]
-fn graphql_js_lexer_numbers_and_number_errors() {
+#[allow(clippy::too_many_lines)]
+fn lexer_numbers_and_number_errors() {
     let valid = [
         ("4", TokenKind::Int),
         ("4.123", TokenKind::Float),
@@ -431,34 +440,126 @@ fn graphql_js_lexer_numbers_and_number_errors() {
     }
 
     let errors = [
-        ("00", ErrorKind::InvalidNumber, Location::new(1, 2)),
-        ("01", ErrorKind::InvalidNumber, Location::new(1, 2)),
-        ("01.23", ErrorKind::InvalidNumber, Location::new(1, 2)),
-        ("+1", ErrorKind::UnexpectedCharacter, Location::new(1, 1)),
-        ("1.", ErrorKind::InvalidNumber, Location::new(1, 3)),
-        ("1e", ErrorKind::InvalidNumber, Location::new(1, 3)),
-        ("1E", ErrorKind::InvalidNumber, Location::new(1, 3)),
-        ("1.e1", ErrorKind::InvalidNumber, Location::new(1, 3)),
-        (".123", ErrorKind::InvalidNumber, Location::new(1, 1)),
-        ("1.A", ErrorKind::InvalidNumber, Location::new(1, 3)),
-        ("-A", ErrorKind::InvalidNumber, Location::new(1, 2)),
-        ("1.0e", ErrorKind::InvalidNumber, Location::new(1, 5)),
-        ("1.0eA", ErrorKind::InvalidNumber, Location::new(1, 5)),
-        ("1.0e\"", ErrorKind::InvalidNumber, Location::new(1, 5)),
-        ("1.2e3e", ErrorKind::InvalidNumber, Location::new(1, 6)),
-        ("1.2e3.4", ErrorKind::InvalidNumber, Location::new(1, 6)),
-        ("1.23.4", ErrorKind::InvalidNumber, Location::new(1, 5)),
-        ("0xF1", ErrorKind::InvalidNumber, Location::new(1, 2)),
-        ("0b10", ErrorKind::InvalidNumber, Location::new(1, 2)),
-        ("123abc", ErrorKind::InvalidNumber, Location::new(1, 4)),
-        ("1_234", ErrorKind::InvalidNumber, Location::new(1, 2)),
+        (
+            "00",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "01",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "01.23",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "+1",
+            ParseErrorKind::UnexpectedCharacter,
+            SourceLocation::new(1, 1),
+        ),
+        (
+            "1.",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 3),
+        ),
+        (
+            "1e",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 3),
+        ),
+        (
+            "1E",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 3),
+        ),
+        (
+            "1.e1",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 3),
+        ),
+        (
+            ".123",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 1),
+        ),
+        (
+            "1.A",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 3),
+        ),
+        (
+            "-A",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "1.0e",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 5),
+        ),
+        (
+            "1.0eA",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 5),
+        ),
+        (
+            "1.0e\"",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 5),
+        ),
+        (
+            "1.2e3e",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 6),
+        ),
+        (
+            "1.2e3.4",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 6),
+        ),
+        (
+            "1.23.4",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 5),
+        ),
+        (
+            "0xF1",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "0b10",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "123abc",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 4),
+        ),
+        (
+            "1_234",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
         (
             "1\u{00DF}",
-            ErrorKind::UnexpectedCharacter,
-            Location::new(1, 2),
+            ParseErrorKind::UnexpectedCharacter,
+            SourceLocation::new(1, 2),
         ),
-        ("1.23f", ErrorKind::InvalidNumber, Location::new(1, 5)),
-        ("1.234_5", ErrorKind::InvalidNumber, Location::new(1, 6)),
+        (
+            "1.23f",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 5),
+        ),
+        (
+            "1.234_5",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 6),
+        ),
     ];
 
     for (src, expected_kind, expected_loc) in errors {
@@ -469,7 +570,7 @@ fn graphql_js_lexer_numbers_and_number_errors() {
 }
 
 #[test]
-fn graphql_js_lexer_unknown_chars_dashes_comments_and_is_punctuator() {
+fn lexer_unknown_chars_dashes_comments_and_is_punctuator() {
     let unknown = [
         "..",
         "~",
@@ -484,8 +585,8 @@ fn graphql_js_lexer_unknown_chars_dashes_comments_and_is_punctuator() {
     ];
     for src in unknown {
         let err = lex_err(src);
-        assert_eq!(err.kind, ErrorKind::UnexpectedCharacter, "for {src:?}");
-        assert_eq!(err.location, Location::new(1, 1), "for {src:?}");
+        assert_eq!(err.kind, ParseErrorKind::UnexpectedCharacter, "for {src:?}");
+        assert_eq!(err.location, SourceLocation::new(1, 1), "for {src:?}");
     }
 
     // Dashes in names: `a-b` lexes `a`, then fails at column 3 (`b`).
@@ -494,8 +595,8 @@ fn graphql_js_lexer_unknown_chars_dashes_comments_and_is_punctuator() {
     assert_eq!(first.kind, TokenKind::Name);
     assert_eq!(first.text, "a");
     let err = lexer.next_token().unwrap_err();
-    assert_eq!(err.kind, ErrorKind::InvalidNumber);
-    assert_eq!(err.location, Location::new(1, 3));
+    assert_eq!(err.kind, ParseErrorKind::InvalidNumber);
+    assert_eq!(err.location, SourceLocation::new(1, 3));
 
     // Comments with UTF-8.
     assert_eq!(lex_one("# Comment").kind, TokenKind::Eof);
@@ -522,45 +623,57 @@ fn graphql_js_lexer_unknown_chars_dashes_comments_and_is_punctuator() {
 // =============================================================================
 
 #[test]
-fn graphql_js_location_all_line_endings_and_unicode() {
-    assert_eq!(Location::from_offset("", 0), Location::new(1, 1));
-    assert_eq!(Location::from_offset("abc", 0), Location::new(1, 1));
-    assert_eq!(Location::from_offset("abc", 2), Location::new(1, 3));
-    assert_eq!(Location::from_offset("abc", 3), Location::new(1, 4));
+fn location_all_line_endings_and_unicode() {
+    assert_eq!(
+        SourceLocation::from_offset("", 0),
+        SourceLocation::new(1, 1)
+    );
+    assert_eq!(
+        SourceLocation::from_offset("abc", 0),
+        SourceLocation::new(1, 1)
+    );
+    assert_eq!(
+        SourceLocation::from_offset("abc", 2),
+        SourceLocation::new(1, 3)
+    );
+    assert_eq!(
+        SourceLocation::from_offset("abc", 3),
+        SourceLocation::new(1, 4)
+    );
 
     // 'a\nb\rc\r\nd'
     let src = "a\nb\rc\r\nd";
     let locs: Vec<_> = (0..=src.len())
-        .map(|pos| Location::from_offset(src, pos))
+        .map(|pos| SourceLocation::from_offset(src, pos))
         .collect();
     assert_eq!(
         locs,
         vec![
-            Location::new(1, 1),
-            Location::new(1, 2),
-            Location::new(2, 1),
-            Location::new(2, 2),
-            Location::new(3, 1),
-            Location::new(3, 2),
-            Location::new(3, 3),
-            Location::new(4, 1),
-            Location::new(4, 2),
+            SourceLocation::new(1, 1),
+            SourceLocation::new(1, 2),
+            SourceLocation::new(2, 1),
+            SourceLocation::new(2, 2),
+            SourceLocation::new(3, 1),
+            SourceLocation::new(3, 2),
+            SourceLocation::new(3, 3),
+            SourceLocation::new(4, 1),
+            SourceLocation::new(4, 2),
         ]
     );
 
     // '\n\r\r\n'
     let src2 = "\n\r\r\n";
     let locs2: Vec<_> = (0..=src2.len())
-        .map(|pos| Location::from_offset(src2, pos))
+        .map(|pos| SourceLocation::from_offset(src2, pos))
         .collect();
     assert_eq!(
         locs2,
         vec![
-            Location::new(1, 1),
-            Location::new(2, 1),
-            Location::new(3, 1),
-            Location::new(3, 2),
-            Location::new(4, 1),
+            SourceLocation::new(1, 1),
+            SourceLocation::new(2, 1),
+            SourceLocation::new(3, 1),
+            SourceLocation::new(3, 2),
+            SourceLocation::new(4, 1),
         ]
     );
 
@@ -568,8 +681,14 @@ fn graphql_js_location_all_line_endings_and_unicode() {
     let uni = "a\u{2028}b\u{2029}c";
     let b_offset = uni.find('b').unwrap();
     let c_offset = uni.find('c').unwrap();
-    assert_eq!(Location::from_offset(uni, b_offset), Location::new(1, 3));
-    assert_eq!(Location::from_offset(uni, c_offset), Location::new(1, 5));
+    assert_eq!(
+        SourceLocation::from_offset(uni, b_offset),
+        SourceLocation::new(1, 3)
+    );
+    assert_eq!(
+        SourceLocation::from_offset(uni, c_offset),
+        SourceLocation::new(1, 5)
+    );
 }
 
 // =============================================================================
@@ -577,7 +696,7 @@ fn graphql_js_location_all_line_endings_and_unicode() {
 // =============================================================================
 
 #[test]
-fn graphql_js_dedent_block_string_lines() {
+fn block_string_dedent_lines() {
     assert_eq!(dedent_block_string_lines(&[""]), Vec::<&str>::new());
     assert_eq!(dedent_block_string_lines(&["  a"]), vec!["  a"]);
     assert_eq!(dedent_block_string_lines(&[" a", "  b"]), vec![" a", "b"]);
@@ -658,7 +777,7 @@ fn graphql_js_dedent_block_string_lines() {
 }
 
 #[test]
-fn graphql_js_is_printable_as_block_string() {
+fn block_string_is_printable() {
     assert!(is_printable_as_block_string(""));
     assert!(is_printable_as_block_string(" a"));
     assert!(is_printable_as_block_string("\t\"\n\""));
@@ -701,7 +820,7 @@ fn graphql_js_is_printable_as_block_string() {
 // =============================================================================
 
 #[test]
-fn graphql_js_print_string() {
+fn print_string_escaping() {
     assert_eq!(print_string("hello world"), "\"hello world\"");
     assert_eq!(print_string("\"hello world\""), "\"\\\"hello world\\\"\"");
     assert_eq!(print_string("who's test"), "\"who's test\"");
