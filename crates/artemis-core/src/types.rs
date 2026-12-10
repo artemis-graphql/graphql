@@ -301,6 +301,8 @@ pub struct DirectiveDef {
     pub is_repeatable: bool,
     /// Allowed directive locations.
     pub locations: Vec<ast::DirectiveLocationKind>,
+    /// Applied directives (from definition and `extend directive` extensions).
+    pub directives: Vec<AppliedDirective>,
 }
 
 /// Any named GraphQL type definition in a [`Schema`].
@@ -983,6 +985,7 @@ pub(crate) fn incremental_directive_defs() -> Vec<DirectiveDef> {
             arguments: defer_args,
             is_repeatable: false,
             locations: vec![Loc::FragmentSpread, Loc::InlineFragment],
+            directives: Vec::new(),
         },
         DirectiveDef {
             name: "stream".to_owned(),
@@ -992,6 +995,7 @@ pub(crate) fn incremental_directive_defs() -> Vec<DirectiveDef> {
             arguments: stream_args,
             is_repeatable: false,
             locations: vec![Loc::Field],
+            directives: Vec::new(),
         },
     ]
 }
@@ -1038,7 +1042,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             description: Some(
                 "Explains why this element was deprecated, usually also including a suggestion for how to access supported similar data. Formatted using the Markdown syntax, as specified by [CommonMark](https://commonmark.org/).".to_owned(),
             ),
-            ty: TypeRef::named("String"),
+            ty: TypeRef::non_null(TypeRef::named("String")),
             default_value: Some(Value::String("No longer supported".to_owned())),
             default_value_ast: Some(ast::Value::new(
                 ast::ValueKind::String(ast::StringValue::new(
@@ -1076,6 +1080,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: include_args,
             is_repeatable: false,
             locations: vec![Loc::Field, Loc::FragmentSpread, Loc::InlineFragment],
+            directives: Vec::new(),
         },
         DirectiveDef {
             name: "skip".to_owned(),
@@ -1085,6 +1090,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: skip_args,
             is_repeatable: false,
             locations: vec![Loc::Field, Loc::FragmentSpread, Loc::InlineFragment],
+            directives: Vec::new(),
         },
         DirectiveDef {
             name: "deprecated".to_owned(),
@@ -1098,7 +1104,9 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
                 Loc::ArgumentDefinition,
                 Loc::InputFieldDefinition,
                 Loc::EnumValue,
+                Loc::DirectiveDefinition,
             ],
+            directives: Vec::new(),
         },
         DirectiveDef {
             name: "specifiedBy".to_owned(),
@@ -1106,6 +1114,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: specified_by_args,
             is_repeatable: false,
             locations: vec![Loc::Scalar],
+            directives: Vec::new(),
         },
         DirectiveDef {
             name: "oneOf".to_owned(),
@@ -1115,6 +1124,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: OrderedMap::new(),
             is_repeatable: false,
             locations: vec![Loc::InputObject],
+            directives: Vec::new(),
         },
     ]
 }
