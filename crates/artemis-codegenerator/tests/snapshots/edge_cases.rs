@@ -18,12 +18,13 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, AsyncFieldResolver, Ctx, FromValue, IntoValue, ObjectField, OrderedMap,
-    Registration, ServerBuilder, TakeFieldValue, TypedObject, codes, enum_value, input_field,
+    Registration, ServerBuilder, TakeFieldValue, TypedObject, enum_value, input_field,
     input_field_or_else, input_object, unknown_enum_value,
 };
 
@@ -57,18 +58,25 @@ impl Kind {
             Self::Type => "type",
         }
     }
-}
 
-#[allow(deprecated)]
-impl FromValue for Kind {
-    fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
-        match enum_value(value, "Kind")? {
+    fn from_graphql_name(name: &str) -> Result<Self, ::artemis_server::Error> {
+        match name {
             "ALPHA" => Ok(Self::Alpha),
             "BETA" => Ok(Self::Beta),
             "GAMMA_RAY" => Ok(Self::GammaRay),
             "type" => Ok(Self::Type),
             other => Err(unknown_enum_value("Kind", other)),
         }
+    }
+}
+
+impl FromValue for Kind {
+    fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        Self::from_graphql_name(enum_value(value, "Kind")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, ::artemis_server::Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Kind")?)
     }
 }
 
@@ -261,13 +269,16 @@ impl IntoValue for OneOf {
 impl FromValue for OneOf {
     fn from_value(value: &::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
         let object = input_object(value, "OneOf")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("a"), None) => input_field(object, "OneOf", "a").map(Self::A),
-            (Some("b"), None) => input_field(object, "OneOf", "b").map(Self::B),
-            (Some("c"), None) => input_field(object, "OneOf", "c").map(Self::C),
-            (Some("type"), None) => input_field(object, "OneOf", "type").map(Self::Type),
-            _ => Err(one_of_error("OneOf")),
+            (Some((k, v)), None) => match k.as_str() {
+                "a" => __rt::convert_input_field(v, "OneOf", "a").map(Self::A),
+                "b" => __rt::convert_input_field(v, "OneOf", "b").map(Self::B),
+                "c" => __rt::convert_input_field(v, "OneOf", "c").map(Self::C),
+                "type" => __rt::convert_input_field(v, "OneOf", "type").map(Self::Type),
+                _ => Err(__rt::one_of_error("OneOf")),
+            },
+            _ => Err(__rt::one_of_error("OneOf")),
         }
     }
 }
@@ -347,9 +358,7 @@ impl TypedObject for Error {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("message"), AsFieldValue::as_field_value(&self.message).into_value());
-        map
+        __rt::typed_to_map(self, &["message"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -386,6 +395,10 @@ impl FromValue for Error {
         Ok(Self {
             message: input_field(object, "Error", "message")?,
         })
+    }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -459,19 +472,22 @@ impl TypedObject for Keywords {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(11);
-        map.insert(String::from("type"), AsFieldValue::as_field_value(&self.r#type).into_value());
-        map.insert(String::from("fn"), AsFieldValue::as_field_value(&self.r#fn).into_value());
-        map.insert(String::from("crate"), AsFieldValue::as_field_value(&self.crate_).into_value());
-        map.insert(String::from("self"), AsFieldValue::as_field_value(&self.self_).into_value());
-        map.insert(String::from("Self"), AsFieldValue::as_field_value(&self.self_2).into_value());
-        map.insert(String::from("super"), AsFieldValue::as_field_value(&self.super_).into_value());
-        map.insert(String::from("gen"), AsFieldValue::as_field_value(&self.r#gen).into_value());
-        map.insert(String::from("async"), AsFieldValue::as_field_value(&self.r#async).into_value());
-        map.insert(String::from("_private"), AsFieldValue::as_field_value(&self.private).into_value());
-        map.insert(String::from("fooBar"), AsFieldValue::as_field_value(&self.foo_bar).into_value());
-        map.insert(String::from("foo_bar"), AsFieldValue::as_field_value(&self.foo_bar_2).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "type",
+                "fn",
+                "crate",
+                "self",
+                "Self",
+                "super",
+                "gen",
+                "async",
+                "_private",
+                "fooBar",
+                "foo_bar",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -519,6 +535,10 @@ impl FromValue for Keywords {
             foo_bar_2: input_field(object, "Keywords", "foo_bar")?,
         })
     }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// Collides with the prelude's `Option`.
@@ -550,9 +570,7 @@ impl TypedObject for Option {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("some"), AsFieldValue::as_field_value(&self.some).into_value());
-        map
+        __rt::typed_to_map(self, &["some"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -589,6 +607,10 @@ impl FromValue for Option {
         Ok(Self {
             some: input_field(object, "Option", "some")?,
         })
+    }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -638,13 +660,7 @@ impl TypedObject for Person {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(5);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map.insert(String::from("bestFriend"), AsFieldValue::as_field_value(&self.best_friend).into_value());
-        map.insert(String::from("partner"), AsFieldValue::as_field_value(&self.partner).into_value());
-        map.insert(String::from("oldName"), AsFieldValue::as_field_value(&self.old_name).into_value());
-        map
+        __rt::typed_to_map(self, &["id", "name", "bestFriend", "partner", "oldName"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -686,6 +702,10 @@ impl FromValue for Person {
             partner: input_field(object, "Person", "partner")?,
             old_name: input_field(object, "Person", "oldName")?,
         })
+    }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -732,10 +752,7 @@ impl TypedObject for Robot {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("model"), AsFieldValue::as_field_value(&self.model).into_value());
-        map
+        __rt::typed_to_map(self, &["id", "model"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -774,6 +791,10 @@ impl FromValue for Robot {
             model: input_field(object, "Robot", "model")?,
         })
     }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Self`.
@@ -803,9 +824,7 @@ impl TypedObject for Self_ {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("s"), AsFieldValue::as_field_value(&self.s).into_value());
-        map
+        __rt::typed_to_map(self, &["s"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -843,6 +862,10 @@ impl FromValue for Self_ {
             s: input_field(object, "Self", "s")?,
         })
     }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// Recursive through a nullable field, a list and a non-null-free cycle.
@@ -878,10 +901,7 @@ impl TypedObject for Tree {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("value"), AsFieldValue::as_field_value(&self.value).into_value());
-        map.insert(String::from("parent"), AsFieldValue::as_field_value(&self.parent).into_value());
-        map
+        __rt::typed_to_map(self, &["value", "parent"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -919,6 +939,10 @@ impl FromValue for Tree {
             value: input_field(object, "Tree", "value")?,
             parent: input_field(object, "Tree", "parent")?,
         })
+    }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -963,9 +987,7 @@ impl TypedObject for UserProfile {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map
+        __rt::typed_to_map(self, &["id"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -1003,6 +1025,10 @@ impl FromValue for UserProfile {
             id: input_field(object, "UserProfile", "id")?,
         })
     }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// Collides with `artemis_server::Value`.
@@ -1034,9 +1060,7 @@ impl TypedObject for Value {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("value"), AsFieldValue::as_field_value(&self.value).into_value());
-        map
+        __rt::typed_to_map(self, &["value"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -1074,6 +1098,10 @@ impl FromValue for Value {
             value: input_field(object, "Value", "value")?,
         })
     }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `user_profile`.
@@ -1103,9 +1131,7 @@ impl TypedObject for UserProfile2 {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, ::artemis_server::Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map
+        __rt::typed_to_map(self, &["id"])
     }
 
     fn clone_arc(&self) -> ::core::option::Option<Arc<dyn TypedObject>> {
@@ -1143,6 +1169,10 @@ impl FromValue for UserProfile2 {
             id: input_field(object, "user_profile", "id")?,
         })
     }
+
+    fn from_owned_value(value: ::artemis_server::Value) -> Result<Self, ::artemis_server::Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -1175,11 +1205,9 @@ impl From<Person> for Named {
 
 impl IntoValue for Named {
     fn into_value(self) -> ::artemis_server::Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Person(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -1198,7 +1226,7 @@ impl FromValue for Named {
         };
         match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
-            other => Err(unknown_abstract_type("Named", other)),
+            other => Err(__rt::unknown_abstract_type("Named", other)),
         }
     }
 }
@@ -1248,12 +1276,10 @@ impl From<Robot> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> ::artemis_server::Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -1273,7 +1299,7 @@ impl FromValue for Node {
         match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(unknown_abstract_type("Node", other)),
+            other => Err(__rt::unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -1320,13 +1346,11 @@ impl From<Keywords> for SearchResult {
 
 impl IntoValue for SearchResult {
     fn into_value(self) -> ::artemis_server::Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
             Self::Keywords(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -1347,7 +1371,7 @@ impl FromValue for SearchResult {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
             Some("Keywords") => Keywords::from_value(value).map(Self::Keywords),
-            other => Err(unknown_abstract_type("SearchResult", other)),
+            other => Err(__rt::unknown_abstract_type("SearchResult", other)),
         }
     }
 }
@@ -1933,9 +1957,8 @@ where
             struct __Handler<__R>(Arc<__R>);
             impl<__R: TreeResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = Vec<Tree>;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Tree>, ::artemis_server::Error> {
-                    let parent = ctx.parent::<Tree>()?;
-                    self.0.children(ctx, parent).await
+                fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Vec<Tree>, ::artemis_server::Error>> + Send {
+                    __rt::ready_or_fut(ctx.parent::<Tree>().map(|parent| self.0.children(ctx, parent)))
                 }
             }
             __Handler(resolvers)
@@ -1957,27 +1980,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_query(Arc::clone(&resolvers)))
             .register(register_tree(resolvers))
     }
-}
-
-/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
-fn with_typename(value: ::artemis_server::Value, typename: &str) -> ::artemis_server::Value {
-    match value {
-        ::artemis_server::Value::Object(mut object) => {
-            object.insert("__typename".to_owned(), ::artemis_server::Value::from(typename));
-            ::artemis_server::Value::Object(object)
-        }
-        other => other,
-    }
-}
-
-/// The error for an interface or union value whose `__typename` is not a member.
-#[cold]
-fn unknown_abstract_type(type_name: &str, found: ::core::option::Option<&str>) -> ::artemis_server::Error {
-    ::artemis_server::Error::internal_message(format!("{found:?} is not a type of {type_name}"))
-}
-
-/// The error for a `@oneOf` input object without exactly one field set.
-fn one_of_error(type_name: &str) -> ::artemis_server::Error {
-    ::artemis_server::Error::new(format!("exactly one field of {type_name} must be set"))
-        .with_code(codes::BAD_USER_INPUT)
 }

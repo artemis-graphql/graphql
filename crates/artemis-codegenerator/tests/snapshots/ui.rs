@@ -18,6 +18,7 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
@@ -56,9 +57,7 @@ impl TypedObject for Book {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map
+        __rt::typed_to_map(self, &["id"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -95,6 +94,10 @@ impl FromValue for Book {
         Ok(Self {
             id: input_field(object, "Book", "id")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 

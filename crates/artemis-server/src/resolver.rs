@@ -2,7 +2,10 @@
 //! [`FieldResolver`] interface, plus small resolver building blocks.
 
 use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use artemis_core::{
     FieldError, FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture, ResolvedValue,
@@ -179,6 +182,47 @@ where
     Fut: Future<Output = T> + Send,
 {
     fut.map(Result::Ok)
+}
+
+/// Immediately-ready error future whose size is independent of `T` and which
+/// is unconditionally `Send + Unpin` for any `T`.
+pub(crate) struct ReadyErr<T> {
+    err: Option<Error>,
+    _marker: PhantomData<fn() -> T>,
+}
+
+impl<T> Unpin for ReadyErr<T> {}
+
+impl<T> Future for ReadyErr<T> {
+    type Output = Result<T, Error>;
+
+    #[inline]
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Poll::Ready(Err(self
+            .err
+            .take()
+            .expect("ReadyErr polled after completion")))
+    }
+}
+
+/// Adapt a fallible future constructor (`Result<Fut, Error>`) into a single
+/// `Future<Output = Result<T, Error>> + Send` without an outer `async` state
+/// machine and without inflating future size by `size_of::<T>()`.
+#[doc(hidden)]
+#[inline]
+pub fn ready_or_fut<Fut, T>(
+    res: Result<Fut, Error>,
+) -> impl Future<Output = Result<T, Error>> + Send + use<Fut, T>
+where
+    Fut: Future<Output = Result<T, Error>> + Send,
+{
+    match res {
+        Ok(fut) => futures_util::future::Either::Left(fut),
+        Err(err) => futures_util::future::Either::Right(ReadyErr {
+            err: Some(err),
+            _marker: PhantomData,
+        }),
+    }
 }
 
 /// An async field resolver whose future may borrow `&self` and [`Ctx`].

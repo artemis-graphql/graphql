@@ -133,6 +133,23 @@ impl Code {
         self.out.push('\n');
     }
 
+    /// Write a line assembled from slice pieces without `core::fmt` overhead.
+    #[inline]
+    pub(crate) fn line_parts(&mut self, parts: &[&str]) {
+        self.push_indent();
+        for p in parts {
+            self.out.push_str(p);
+        }
+        self.out.push('\n');
+    }
+
+    /// Write an opening line assembled from slice pieces and indent what follows.
+    #[inline]
+    pub(crate) fn open_parts(&mut self, parts: &[&str]) {
+        self.line_parts(parts);
+        self.depth += 1;
+    }
+
     /// Write a formatted line directly into the output buffer without an
     /// intermediate `String` allocation.
     #[inline]

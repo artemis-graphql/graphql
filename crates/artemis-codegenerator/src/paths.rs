@@ -49,10 +49,11 @@ pub(crate) enum Rt {
     ObjectFieldHelper,
     EnumValue,
     UnknownEnumValue,
+    Private,
 }
 
 impl Rt {
-    const ALL: [Self; 37] = [
+    const ALL: [Self; 38] = [
         Self::Option,
         Self::Vec,
         Self::String,
@@ -90,6 +91,7 @@ impl Rt {
         Self::ObjectFieldHelper,
         Self::EnumValue,
         Self::UnknownEnumValue,
+        Self::Private,
     ];
 
     /// The short name, the full path, and whether the short name needs a
@@ -153,6 +155,7 @@ impl Rt {
                 "::artemis_server::unknown_enum_value",
                 true,
             ),
+            Self::Private => ("__rt", "::artemis_server::__private", true),
         }
     }
 }
@@ -221,6 +224,10 @@ impl Paths {
                 if matches!(rt, Rt::FromValue | Rt::IntoValue) {
                     std.push(format!("use artemis_server::{short} as _;"));
                 }
+                continue;
+            }
+            if rt == Rt::Private {
+                std.push("use artemis_server::__private as __rt;".to_owned());
                 continue;
             }
             if let Some(name) = full.strip_prefix("::artemis_server::") {

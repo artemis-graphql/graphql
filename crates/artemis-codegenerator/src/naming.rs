@@ -10,12 +10,72 @@
 //! [`rust_type_ident`]), and a [`Namer`] gives names that collide after
 //! conversion distinct, deterministic suffixes.
 
+use std::borrow::Borrow;
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 
 use artemis_parser::CompactStr;
 
 use crate::arena::{StrArena, Sym};
 use crate::hash::{FxBuildHasher, FxHashSet};
+
+/// Inline-first byte key for [`Namer::taken`]: stores up to 23 bytes inline
+/// without heap allocation and hashes/compares raw bytes without per-lookup
+/// UTF-8 validation.
+#[derive(Debug, Clone)]
+enum NameKey {
+    Inline { len: u8, buf: [u8; 23] },
+    Heap(Box<[u8]>),
+}
+
+impl NameKey {
+    #[inline]
+    fn new(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 23 {
+            let mut buf = [0u8; 23];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            #[allow(clippy::cast_possible_truncation)]
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(Box::from(bytes))
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(b) => b,
+        }
+    }
+}
+
+impl Borrow<[u8]> for NameKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl PartialEq for NameKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for NameKey {}
+
+impl Hash for NameKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
 
 /// Keywords that cannot be raw identifiers; they get a trailing `_`.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
@@ -325,7 +385,7 @@ pub fn rust_type_ident(pascal: &str) -> String {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Namer {
-    taken: FxHashSet<CompactStr>,
+    taken: FxHashSet<NameKey>,
     separator: &'static str,
 }
 
@@ -381,7 +441,7 @@ impl Namer {
     /// assert_eq!(types.claim("Resolvers"), "Resolvers2");
     /// ```
     pub fn reserve(&mut self, name: &str) {
-        self.taken.insert(CompactStr::new(strip_raw(name)));
+        self.taken.insert(NameKey::new(strip_raw(name)));
     }
 
     /// Is `name` taken?
@@ -393,7 +453,7 @@ impl Namer {
     /// assert!(!fields.is_taken("kind"));
     /// ```
     pub fn is_taken(&self, name: &str) -> bool {
-        self.taken.contains(strip_raw(name))
+        self.taken.contains(strip_raw(name).as_bytes())
     }
 
     /// Claim `name`, or the first free suffixed variant of it.
@@ -411,7 +471,7 @@ impl Namer {
     /// Like [`claim`](Self::claim), returning a [`Sym`] interned in `arena`.
     pub(crate) fn claim_sym(&mut self, name: &str, arena: &mut StrArena) -> Sym {
         let base = strip_raw(name);
-        if self.taken.insert(CompactStr::new(base)) {
+        if self.taken.insert(NameKey::new(base)) {
             return arena.push(name);
         }
         let stem = base.trim_end_matches('_');
@@ -421,7 +481,7 @@ impl Namer {
             candidate.push_str(stem);
             candidate.push_str(self.separator);
             let _ = write!(candidate, "{n}");
-            if self.taken.insert(CompactStr::new(&candidate)) {
+            if self.taken.insert(NameKey::new(&candidate)) {
                 return arena.push(&candidate);
             }
         }
@@ -432,7 +492,7 @@ impl Namer {
     /// allocation for identifiers up to 22 bytes.
     pub(crate) fn claim_compact(&mut self, name: &str) -> CompactStr {
         let base = strip_raw(name);
-        if self.taken.insert(CompactStr::new(base)) {
+        if self.taken.insert(NameKey::new(base)) {
             return CompactStr::new(name);
         }
         let stem = base.trim_end_matches('_');
@@ -442,7 +502,7 @@ impl Namer {
             candidate.push_str(stem);
             candidate.push_str(self.separator);
             let _ = write!(candidate, "{n}");
-            if self.taken.insert(CompactStr::new(&candidate)) {
+            if self.taken.insert(NameKey::new(&candidate)) {
                 return CompactStr::new(&candidate);
             }
         }

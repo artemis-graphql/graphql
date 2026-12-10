@@ -10,9 +10,9 @@ use crate::hash::FxHashSet;
 use crate::model::TypeRef;
 use crate::paths::{Paths, Rt};
 use crate::plan::{
-    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EventMethod, FieldItem, FieldValueKind, KeyDoc,
-    KeyItem, KeyShape, Method, MethodKind, Plan, ScalarItem, SdlEmbed, StructItem, StructKind,
-    TraitItem, TraitKind, kind_word,
+    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EventMethod, FieldItem, FieldTake,
+    FieldValueKind, KeyDoc, KeyItem, KeyShape, Method, MethodKind, Plan, ScalarItem, SdlEmbed,
+    StructItem, StructKind, TraitItem, TraitKind, kind_word,
 };
 use crate::writer::{Code, Lit, lit_len, raw_hashes};
 
@@ -63,7 +63,7 @@ fn estimate_capacity(plan: &Plan<'_>) -> usize {
             SdlEmbed::File { name, include } => name.len() + include.len() + 64,
         })
         .sum();
-    let enum_bytes: usize = plan.enums.len() * 380 + plan.all_enum_values.len() * 110;
+    let enum_bytes: usize = plan.enums.len() * 520 + plan.all_enum_values.len() * 110;
     let input_bytes: usize = plan
         .inputs
         .iter()
@@ -72,7 +72,7 @@ fn estimate_capacity(plan: &Plan<'_>) -> usize {
     let object_bytes: usize = plan
         .objects
         .iter()
-        .map(|s| 900 + s.fields.len() * 260 + if s.boxed { 240 } else { 0 })
+        .map(|s| 900 + s.fields.len() * 220 + if s.boxed { 240 } else { 0 })
         .sum();
     let abstract_bytes: usize = plan
         .abstracts
@@ -87,7 +87,7 @@ fn estimate_capacity(plan: &Plan<'_>) -> usize {
                 KeyShape::Struct(f) => f.len(),
                 KeyShape::Enum(v) => v.iter().map(|(_, _, f)| f.len() + 2).sum(),
             };
-            520 + n * 160
+            700 + n * 180
         })
         .sum();
     let args_bytes: usize = plan.args.iter().map(|a| 380 + a.fields.len() * 130).sum();
@@ -136,11 +136,11 @@ fn premark_paths(plan: &Plan<'_>) {
         p.mark(Rt::AsFieldValue);
         p.mark(Rt::ObjectField);
         p.mark(Rt::TakeFieldValue);
+        p.mark(Rt::Private);
     }
 
     let has_clone = plan.derives.iter().any(|d| d == "Clone");
     let mut any_value_default = false;
-    let mut any_one_of = false;
     for s in &plan.inputs {
         p.mark(Rt::Value);
         p.mark(Rt::IntoValue);
@@ -151,10 +151,7 @@ fn premark_paths(plan: &Plan<'_>) {
         let fields = plan.fields(s.fields);
         match s.kind {
             StructKind::OneOfInput => {
-                any_one_of = true;
-                if !fields.is_empty() {
-                    p.mark(Rt::InputField);
-                }
+                p.mark(Rt::Private);
             }
             StructKind::Input => {
                 for f in fields {
@@ -195,16 +192,24 @@ fn premark_paths(plan: &Plan<'_>) {
                 p.mark(Rt::ObjectFieldHelper);
             }
         }
+        let mut any_visible = false;
         for f in fields {
             if f.extra_doc {
                 continue;
             }
+            any_visible = true;
             if matches!(
                 f.value_kind,
                 FieldValueKind::AsAndTake | FieldValueKind::CloneAsTake
             ) {
                 p.mark(Rt::TakeFieldValue);
             }
+        }
+        if any_visible || has_clone {
+            p.mark(Rt::Private);
+        }
+        if s.take_field_value {
+            p.mark(Rt::TakeFieldValue);
         }
         if s.boxed {
             p.mark(Rt::Box);
@@ -218,28 +223,30 @@ fn premark_paths(plan: &Plan<'_>) {
         p.mark(Rt::Result);
         p.mark(Rt::Error);
         p.mark(Rt::InputObject);
-        p.mark(Rt::Option);
         p.mark(Rt::AsFieldValue);
         p.mark(Rt::ObjectField);
+        p.mark(Rt::Private);
         if plan.abstracts.iter().any(|a| a.boxed) {
             p.mark(Rt::Box);
         }
     }
 
     if !plan.keys.is_empty() {
-        p.mark(Rt::OrderedMap);
-        p.mark(Rt::String);
-        p.mark(Rt::Value);
         p.mark(Rt::Error);
-        p.mark(Rt::FromValue);
         p.mark(Rt::Result);
-        p.mark(Rt::Codes);
+        p.mark(Rt::Private);
+        let mut any_nested = false;
         for k in &plan.keys {
             if k.top_level {
                 p.mark(Rt::Representation);
             } else if matches!(k.shape, KeyShape::Struct(_)) {
+                any_nested = true;
                 p.mark(Rt::InputObject);
             }
+        }
+        if any_nested {
+            p.mark(Rt::Value);
+            p.mark(Rt::FromValue);
         }
     }
 
@@ -253,7 +260,9 @@ fn premark_paths(plan: &Plan<'_>) {
         p.mark(Rt::Arc);
         for t in &plan.traits {
             match &t.kind {
-                TraitKind::Fields { methods, .. } => {
+                TraitKind::Fields {
+                    parent, methods, ..
+                } => {
                     for m in plan.methods(*methods) {
                         p.mark(Rt::Ctx);
                         p.mark(Rt::Result);
@@ -264,6 +273,9 @@ fn premark_paths(plan: &Plan<'_>) {
                         }
                         if m.is_async {
                             p.mark(Rt::Future);
+                            if parent.is_some() || m.args.is_some() {
+                                p.mark(Rt::Private);
+                            }
                             if m.kind.is_stream() {
                                 p.mark(Rt::AsyncStreamResolver);
                                 p.mark(Rt::IntoEvent);
@@ -276,6 +288,7 @@ fn premark_paths(plan: &Plan<'_>) {
                             if e.is_async {
                                 p.mark(Rt::Future);
                                 p.mark(Rt::AsyncFieldResolver);
+                                p.mark(Rt::Private);
                             }
                         }
                     }
@@ -294,6 +307,7 @@ fn premark_paths(plan: &Plan<'_>) {
                     if *is_async {
                         p.mark(Rt::Future);
                         p.mark(Rt::AsyncEntityResolver);
+                        p.mark(Rt::Private);
                     }
                 }
             }
@@ -306,10 +320,6 @@ fn premark_paths(plan: &Plan<'_>) {
         p.mark(Rt::Error);
         p.mark(Rt::FromValue);
         p.mark(Rt::Result);
-        p.mark(Rt::Codes);
-    }
-    if any_one_of {
-        p.mark(Rt::Error);
         p.mark(Rt::Codes);
     }
 }
@@ -702,6 +712,12 @@ impl Emitter<'_> {
         }
         c.close("}");
 
+        let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
+        let result = self.rt(Rt::Result);
+        let obj_field = self.rt(Rt::ObjectField);
+        let enum_val = self.rt(Rt::EnumValue);
+        let unknown = self.rt(Rt::UnknownEnumValue);
+
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
@@ -729,39 +745,15 @@ impl Emitter<'_> {
             c.close("}");
         }
         c.close("}");
-        c.close("}");
-
-        let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
         c.blank();
-        if deprecated {
-            c.line("#[allow(deprecated)]");
-        }
         c.begin_line();
-        c.push("impl ");
-        c.push(self.rt(Rt::FromValue));
-        c.push(" for ");
-        c.push(e_rust);
-        c.push(" {");
-        c.end_open();
-        c.begin_line();
-        c.push("fn from_value(value: &");
-        c.push(value);
-        c.push(") -> ");
-        c.push(self.rt(Rt::Result));
+        c.push("fn from_graphql_name(name: &str) -> ");
+        c.push(result);
         c.push("<Self, ");
         c.push(error);
         c.push("> {");
         c.end_open();
-        let enum_val = self.rt(Rt::EnumValue);
-        let unknown = self.rt(Rt::UnknownEnumValue);
         if values.is_empty() {
-            c.begin_line();
-            c.push("let name = ");
-            c.push(enum_val);
-            c.push("(value, ");
-            c.push_lit(e.name);
-            c.push(")?;");
-            c.end_line();
             c.begin_line();
             c.push("Err(");
             c.push(unknown);
@@ -770,13 +762,7 @@ impl Emitter<'_> {
             c.push(", name))");
             c.end_line();
         } else {
-            c.begin_line();
-            c.push("match ");
-            c.push(enum_val);
-            c.push("(value, ");
-            c.push_lit(e.name);
-            c.push(")? {");
-            c.end_open();
+            c.open("match name {");
             for v in values {
                 c.begin_line();
                 c.push_lit(v.name);
@@ -794,6 +780,51 @@ impl Emitter<'_> {
             c.end_line();
             c.close("}");
         }
+        c.close("}");
+        c.close("}");
+
+        c.blank();
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(e_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(result);
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("Self::from_graphql_name(");
+        c.push(enum_val);
+        c.push("(value, ");
+        c.push_lit(e.name);
+        c.push(")?)");
+        c.end_line();
+        c.close("}");
+        c.blank();
+        c.begin_line();
+        c.push("fn from_object_field(field: ");
+        c.push(obj_field);
+        c.push("<'_>) -> ");
+        c.push(result);
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("Self::from_graphql_name(");
+        c.push(self.rt(Rt::Private));
+        c.push("::enum_field_value(&field, ");
+        c.push_lit(e.name);
+        c.push(")?)");
+        c.end_line();
         c.close("}");
         c.close("}");
 
@@ -1148,7 +1179,7 @@ impl Emitter<'_> {
         if has_clone_field {
             c.line("#[allow(clippy::clone_on_copy)]");
         }
-        c.open_fmt(format_args!("impl {typed_obj} for {s_rust} {{"));
+        c.open_parts(&["impl ", typed_obj, " for ", s_rust, " {"]);
         c.open("fn type_name(&self) -> &'static str {");
         c.begin_line();
         c.push_lit(s.name);
@@ -1156,27 +1187,45 @@ impl Emitter<'_> {
         c.close("}");
         c.blank();
         if visible_count == 0 {
-            c.open_fmt(format_args!(
-                "fn field(&self, _name: &str) -> {option}<{obj_field}<'_>> {{"
-            ));
+            c.open_parts(&[
+                "fn field(&self, _name: &str) -> ",
+                option,
+                "<",
+                obj_field,
+                "<'_>> {",
+            ]);
             c.line("None");
             c.close("}");
             c.blank();
-            c.open_fmt(format_args!(
-                "fn take_field(&mut self, _name: &str) -> {option}<{value}> {{"
-            ));
+            c.open_parts(&[
+                "fn take_field(&mut self, _name: &str) -> ",
+                option,
+                "<",
+                value,
+                "> {",
+            ]);
             c.line("None");
             c.close("}");
             c.blank();
-            c.open_fmt(format_args!(
-                "fn to_value_object(&self) -> {map}<{string}, {value}> {{"
-            ));
-            c.line_fmt(format_args!("{map}::new()"));
+            c.open_parts(&[
+                "fn to_value_object(&self) -> ",
+                map,
+                "<",
+                string,
+                ", ",
+                value,
+                "> {",
+            ]);
+            c.line_parts(&[map, "::new()"]);
             c.close("}");
         } else {
-            c.open_fmt(format_args!(
-                "fn field(&self, name: &str) -> {option}<{obj_field}<'_>> {{"
-            ));
+            c.open_parts(&[
+                "fn field(&self, name: &str) -> ",
+                option,
+                "<",
+                obj_field,
+                "<'_>> {",
+            ]);
             c.open("match name {");
             for f in fields {
                 if f.extra_doc {
@@ -1207,10 +1256,15 @@ impl Emitter<'_> {
             c.close("}");
 
             c.blank();
-            c.open_fmt(format_args!(
-                "fn take_field(&mut self, name: &str) -> {option}<{value}> {{"
-            ));
+            c.open_parts(&[
+                "fn take_field(&mut self, name: &str) -> ",
+                option,
+                "<",
+                value,
+                "> {",
+            ]);
             c.open("match name {");
+            let take_fv = self.rt(Rt::TakeFieldValue);
             for f in fields {
                 if f.extra_doc {
                     continue;
@@ -1221,7 +1275,7 @@ impl Emitter<'_> {
                 c.push(" => Some(");
                 match f.value_kind {
                     FieldValueKind::AsAndTake | FieldValueKind::CloneAsTake => {
-                        c.push(self.rt(Rt::TakeFieldValue));
+                        c.push(take_fv);
                         c.push("::take_field_value(&mut self.");
                         c.push(f_rust);
                         c.push(")),");
@@ -1245,123 +1299,231 @@ impl Emitter<'_> {
             c.close("}");
 
             c.blank();
-            c.open_fmt(format_args!(
-                "fn to_value_object(&self) -> {map}<{string}, {value}> {{"
-            ));
-            c.line_fmt(format_args!(
-                "let mut map = {map}::with_capacity({visible_count});"
-            ));
-            for f in fields {
-                if f.extra_doc {
-                    continue;
-                }
-                let f_rust = self.s(f.rust);
+            c.open_parts(&[
+                "fn to_value_object(&self) -> ",
+                map,
+                "<",
+                string,
+                ", ",
+                value,
+                "> {",
+            ]);
+            let priv_rt = self.rt(Rt::Private);
+            let names_len: usize = fields
+                .iter()
+                .filter(|f| !f.extra_doc)
+                .map(|f| lit_len(f.key))
+                .sum::<usize>()
+                + visible_count.saturating_sub(1) * 2;
+            let one_line_len =
+                priv_rt.len() + "::typed_to_map(self, &[".len() + names_len + "])".len();
+            if c.fits_len(one_line_len) {
                 c.begin_line();
-                c.push("map.insert(");
-                c.push(string);
-                c.push("::from(");
-                c.push_lit(f.key);
-                c.push("), ");
-                match f.value_kind {
-                    FieldValueKind::AsAndTake | FieldValueKind::AsOnly => {
-                        c.push(as_fv);
-                        c.push("::as_field_value(&self.");
-                        c.push(f_rust);
-                        c.push(").into_value());");
+                c.push(priv_rt);
+                c.push("::typed_to_map(self, &[");
+                let mut first = true;
+                for f in fields {
+                    if f.extra_doc {
+                        continue;
                     }
-                    FieldValueKind::CloneAsTake | FieldValueKind::CloneOnly => {
-                        c.push("self.");
-                        c.push(f_rust);
-                        c.push(".clone().into_value());");
+                    if !first {
+                        c.push(", ");
                     }
+                    first = false;
+                    c.push_lit(f.key);
                 }
+                c.push("])");
                 c.end_line();
+            } else {
+                c.open_parts(&[priv_rt, "::typed_to_map("]);
+                c.line("self,");
+                c.open("&[");
+                for f in fields {
+                    if f.extra_doc {
+                        continue;
+                    }
+                    c.begin_line();
+                    c.push_lit(f.key);
+                    c.push_char(',');
+                    c.end_line();
+                }
+                c.close("],");
+                c.close(")");
             }
-            c.line("map");
             c.close("}");
         }
         if self.has_clone {
             c.blank();
-            c.open_fmt(format_args!(
-                "fn clone_arc(&self) -> {option}<{arc}<dyn {typed_obj}>> {{"
-            ));
-            c.line_fmt(format_args!("Some({arc}::new(self.clone()))"));
+            c.open_parts(&[
+                "fn clone_arc(&self) -> ",
+                option,
+                "<",
+                arc,
+                "<dyn ",
+                typed_obj,
+                ">> {",
+            ]);
+            c.line_parts(&["Some(", arc, "::new(self.clone()))"]);
             c.close("}");
         }
         c.blank();
-        c.open_fmt(format_args!(
-            "fn as_any(&self) -> &(dyn {any} + {send} + {sync}) {{"
-        ));
+        c.open_parts(&[
+            "fn as_any(&self) -> &(dyn ",
+            any,
+            " + ",
+            send,
+            " + ",
+            sync,
+            ") {",
+        ]);
         c.line("self");
         c.close("}");
         c.blank();
-        c.open_fmt(format_args!(
-            "fn into_any_arc(self: {arc}<Self>) -> {arc}<dyn {any} + {send} + {sync}> {{"
-        ));
+        c.open_parts(&[
+            "fn into_any_arc(self: ",
+            arc,
+            "<Self>) -> ",
+            arc,
+            "<dyn ",
+            any,
+            " + ",
+            send,
+            " + ",
+            sync,
+            "> {",
+        ]);
         c.line("self");
         c.close("}");
         c.close("}");
 
         // IntoValue
         c.blank();
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::IntoValue)
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
-        c.line_fmt(format_args!("{value}::Typed({arc}::new(self))"));
+        c.open_parts(&["impl ", self.rt(Rt::IntoValue), " for ", s_rust, " {"]);
+        c.open_parts(&["fn into_value(self) -> ", value, " {"]);
+        c.line_parts(&[value, "::Typed(", arc, "::new(self))"]);
         c.close("}");
         c.close("}");
 
         // AsFieldValue
         c.blank();
-        c.open_fmt(format_args!("impl {as_fv} for {s_rust} {{"));
-        c.open_fmt(format_args!(
-            "fn as_field_value(&self) -> {obj_field}<'_> {{"
-        ));
+        c.open_parts(&["impl ", as_fv, " for ", s_rust, " {"]);
+        c.open_parts(&["fn as_field_value(&self) -> ", obj_field, "<'_> {"]);
         if self.has_clone {
-            c.line_fmt(format_args!(
-                "{obj_field}::Owned({value}::Typed({arc}::new(self.clone())))"
-            ));
+            c.line_parts(&[
+                obj_field,
+                "::Owned(",
+                value,
+                "::Typed(",
+                arc,
+                "::new(self.clone())))",
+            ]);
         } else {
-            c.line_fmt(format_args!(
-                "{obj_field}::Owned({value}::Object(self.to_value_object()))"
-            ));
+            c.line_parts(&[
+                obj_field,
+                "::Owned(",
+                value,
+                "::Object(self.to_value_object()))",
+            ]);
         }
         c.close("}");
         c.close("}");
 
+        // TakeFieldValue (for objects embedded as non-null fields of another object)
+        if s.take_field_value {
+            let take_fv = self.rt(Rt::TakeFieldValue);
+            let has_take_clone = fields.iter().any(|f| f.take == FieldTake::Clone);
+            c.blank();
+            if deprecated {
+                c.line("#[allow(deprecated)]");
+            }
+            if has_take_clone {
+                c.line("#[allow(clippy::clone_on_copy)]");
+            }
+            c.open_parts(&["impl ", take_fv, " for ", s_rust, " {"]);
+            c.open_parts(&["fn take_field_value(&mut self) -> ", value, " {"]);
+            c.open_parts(&[value, "::Typed(", arc, "::new(Self {"]);
+            for f in fields {
+                let f_rust = self.s(f.rust);
+                c.begin_line();
+                c.push(f_rust);
+                c.push(": ");
+                match f.take {
+                    FieldTake::MemTake => {
+                        c.push("::core::mem::take(&mut self.");
+                        c.push(f_rust);
+                        c.push("),");
+                    }
+                    FieldTake::OptionTake => {
+                        c.push("self.");
+                        c.push(f_rust);
+                        c.push(".take(),");
+                    }
+                    FieldTake::ValueReplace => {
+                        c.push("::core::mem::replace(&mut self.");
+                        c.push(f_rust);
+                        c.push(", ");
+                        c.push(value);
+                        c.push("::Null),");
+                    }
+                    FieldTake::Copy => {
+                        c.push("self.");
+                        c.push(f_rust);
+                        c.push_char(',');
+                    }
+                    FieldTake::Clone => {
+                        c.push("self.");
+                        c.push(f_rust);
+                        c.push(".clone(),");
+                    }
+                    FieldTake::Unsupported => {
+                        unreachable!("take_field_value is only set when every field is supported")
+                    }
+                }
+                c.end_line();
+            }
+            c.close("}))");
+            c.close("}");
+            c.close("}");
+        }
+
         // FromValue
+        let res_rt = self.rt(Rt::Result);
+        let err_rt = self.rt(Rt::Error);
+        let input_obj = self.rt(Rt::InputObject);
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::FromValue)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
+        c.open_parts(&["impl ", self.rt(Rt::FromValue), " for ", s_rust, " {"]);
+        c.open_parts(&[
+            "fn from_value(value: &",
+            value,
+            ") -> ",
+            res_rt,
+            "<Self, ",
+            err_rt,
+            "> {",
+        ]);
         if self.has_clone {
             c.open("if let Some(v) = value.downcast_ref::<Self>() {");
             c.line("return Ok(v.clone());");
             c.close("}");
             if fields.is_empty() {
-                c.line_fmt(format_args!(
-                    "{}(value, {})?;",
-                    self.rt(Rt::InputObject),
-                    Lit(s.name)
-                ));
+                c.begin_line();
+                c.push(input_obj);
+                c.push("(value, ");
+                c.push_lit(s.name);
+                c.push(")?;");
+                c.end_line();
                 c.line("Ok(Self {})");
             } else {
-                c.line_fmt(format_args!(
-                    "let object = {}(value, {})?;",
-                    self.rt(Rt::InputObject),
-                    Lit(s.name)
-                ));
+                c.begin_line();
+                c.push("let object = ");
+                c.push(input_obj);
+                c.push("(value, ");
+                c.push_lit(s.name);
+                c.push(")?;");
+                c.end_line();
                 c.open("Ok(Self {");
                 let input_field = self.rt(Rt::InputField);
                 for f in fields {
@@ -1380,11 +1542,12 @@ impl Emitter<'_> {
             }
         } else {
             c.open("if value.as_typed().is_none() {");
-            c.line_fmt(format_args!(
-                "{}(value, {})?;",
-                self.rt(Rt::InputObject),
-                Lit(s.name)
-            ));
+            c.begin_line();
+            c.push(input_obj);
+            c.push("(value, ");
+            c.push_lit(s.name);
+            c.push(")?;");
+            c.end_line();
             c.close("}");
             if fields.is_empty() {
                 c.line("Ok(Self {})");
@@ -1407,6 +1570,20 @@ impl Emitter<'_> {
             }
         }
         c.close("}");
+        if self.has_clone {
+            c.blank();
+            c.open_parts(&[
+                "fn from_owned_value(value: ",
+                value,
+                ") -> ",
+                res_rt,
+                "<Self, ",
+                err_rt,
+                "> {",
+            ]);
+            c.line_parts(&[self.rt(Rt::Private), "::from_owned_typed(value)"]);
+            c.close("}");
+        }
         c.close("}");
     }
 
@@ -1418,11 +1595,8 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::IntoValue)
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
+        c.open_parts(&["impl ", self.rt(Rt::IntoValue), " for ", s_rust, " {"]);
+        c.open_parts(&["fn into_value(self) -> ", value, " {"]);
         if fields.is_empty() {
             c.line("match self {}");
         } else {
@@ -1447,41 +1621,58 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::FromValue)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
+        c.open_parts(&["impl ", self.rt(Rt::FromValue), " for ", s_rust, " {"]);
+        c.open_parts(&[
+            "fn from_value(value: &",
+            value,
+            ") -> ",
             self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
-        c.line_fmt(format_args!(
-            "let object = {}(value, {})?;",
-            self.rt(Rt::InputObject),
-            Lit(s.name)
-        ));
-        c.line(
-            "let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());",
-        );
+            "<Self, ",
+            self.rt(Rt::Error),
+            "> {",
+        ]);
+        c.begin_line();
+        c.push("let object = ");
+        c.push(self.rt(Rt::InputObject));
+        c.push("(value, ");
+        c.push_lit(s.name);
+        c.push(")?;");
+        c.end_line();
+        let priv_rt = self.rt(Rt::Private);
+        c.line("let mut set = object.iter().filter(|(_, v)| !v.is_null());");
         c.open("match (set.next(), set.next()) {");
-        let input_field = self.rt(Rt::InputField);
-        for f in fields {
+        if !fields.is_empty() {
+            c.open("(Some((k, v)), None) => match k.as_str() {");
+            for f in fields {
+                c.begin_line();
+                c.push_lit(f.key);
+                c.push(" => ");
+                c.push(priv_rt);
+                c.push("::convert_input_field(v, ");
+                c.push_lit(s.name);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push(").map(Self::");
+                c.push(self.s(f.rust));
+                c.push("),");
+                c.end_line();
+            }
             c.begin_line();
-            c.push("(Some(");
-            c.push_lit(f.key);
-            c.push("), None) => ");
-            c.push(input_field);
-            c.push("(object, ");
+            c.push("_ => Err(");
+            c.push(priv_rt);
+            c.push("::one_of_error(");
             c.push_lit(s.name);
-            c.push(", ");
-            c.push_lit(f.key);
-            c.push(").map(Self::");
-            c.push(self.s(f.rust));
-            c.push("),");
+            c.push(")),");
             c.end_line();
+            c.close("},");
         }
-        c.line_fmt(format_args!("_ => Err(one_of_error({})),", Lit(s.name)));
+        c.begin_line();
+        c.push("_ => Err(");
+        c.push(priv_rt);
+        c.push("::one_of_error(");
+        c.push_lit(s.name);
+        c.push(")),");
+        c.end_line();
         c.close("}");
         c.close("}");
         c.close("}");
@@ -1623,7 +1814,7 @@ impl Emitter<'_> {
         c.end_open();
         if members.is_empty() {
             c.line("match self {}");
-        } else {
+        } else if a.has_mapped_member {
             c.line("let type_name = self.type_name();");
             c.open("let value = match self {");
             for &(_, variant_sym) in members {
@@ -1634,7 +1825,20 @@ impl Emitter<'_> {
                 c.end_line();
             }
             c.close("};");
-            c.line("with_typename(value, type_name)");
+            c.begin_line();
+            c.push(self.rt(Rt::Private));
+            c.push("::with_typename(value, type_name)");
+            c.end_line();
+        } else {
+            c.open("match self {");
+            for &(_, variant_sym) in members {
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(variant_sym));
+                c.push("(v) => v.into_value(),");
+                c.end_line();
+            }
+            c.close("}");
         }
         c.close("}");
         c.close("}");
@@ -1709,7 +1913,9 @@ impl Emitter<'_> {
             c.end_line();
         }
         c.begin_line();
-        c.push("other => Err(unknown_abstract_type(");
+        c.push("other => Err(");
+        c.push(self.rt(Rt::Private));
+        c.push("::unknown_abstract_type(");
         c.push_lit(a.name);
         c.push(", other)),");
         c.end_line();
@@ -1754,21 +1960,21 @@ impl Emitter<'_> {
         Self::emit_key_derives(c, &k.derives);
         match &k.shape {
             KeyShape::Struct(fields) => {
-                c.open_fmt(format_args!("pub struct {k_rust} {{"));
+                c.open_parts(&["pub struct ", k_rust, " {"]);
                 for f in fields {
                     Self::field_docs(c, f, "The key field", "field");
-                    c.line_fmt(format_args!("pub {}: {},", self.s(f.rust), self.s(f.ty)));
+                    c.line_parts(&["pub ", self.s(f.rust), ": ", self.s(f.ty), ","]);
                 }
                 c.close("}");
             }
             KeyShape::Enum(variants) => {
-                c.open_fmt(format_args!("pub enum {k_rust} {{"));
+                c.open_parts(&["pub enum ", k_rust, " {"]);
                 for (variant, selection, fields) in variants {
-                    c.line_fmt(format_args!("/// `@key(fields: \"{selection}\")`"));
-                    c.open_fmt(format_args!("{} {{", self.s(*variant)));
+                    c.line_parts(&["/// `@key(fields: \"", selection, "\")`"]);
+                    c.open_parts(&[self.s(*variant), " {"]);
                     for f in fields {
                         Self::field_docs(c, f, "The key field", "field");
-                        c.line_fmt(format_args!("{}: {},", self.s(f.rust), self.s(f.ty)));
+                        c.line_parts(&[self.s(f.rust), ": ", self.s(f.ty), ","]);
                     }
                     c.close("},");
                 }
@@ -1783,29 +1989,111 @@ impl Emitter<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn key_from_representation(&self, c: &mut Code, k: &KeyItem<'_>) {
-        c.open_fmt(format_args!("impl {} {{", self.s(k.rust)));
+        let priv_rt = self.rt(Rt::Private);
+        let repr_rt = self.rt(Rt::Representation);
+        let res_rt = self.rt(Rt::Result);
+        let err_rt = self.rt(Rt::Error);
+        c.open_parts(&["impl ", self.s(k.rust), " {"]);
         c.line(
             "/// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).",
         );
-        c.open_fmt(format_args!(
-            "pub fn from_representation(representation: &{}) -> {}<Self, {}> {{",
-            self.rt(Rt::Representation),
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
+        c.open_parts(&[
+            "pub fn from_representation(representation: &",
+            repr_rt,
+            ") -> ",
+            res_rt,
+            "<Self, ",
+            err_rt,
+            "> {",
+        ]);
         c.line("let object = representation.fields();");
         match &k.shape {
             KeyShape::Struct(fields) => {
-                self.key_variant_check(c, k.type_name, None, fields);
+                self.key_variant_check(c, None, fields, priv_rt, "::try_key_field(object, ");
             }
             KeyShape::Enum(variants) => {
                 for (v, _, fields) in variants {
-                    self.key_variant_check(c, k.type_name, Some(self.s(*v)), fields);
+                    self.key_variant_check(
+                        c,
+                        Some(self.s(*v)),
+                        fields,
+                        priv_rt,
+                        "::try_key_field(object, ",
+                    );
                 }
             }
         }
-        c.line_fmt(format_args!("Err(missing_key({}))", Lit(k.type_name)));
+        c.begin_line();
+        c.push("Err(");
+        c.push(priv_rt);
+        c.push("::missing_key(");
+        c.push_lit(k.type_name);
+        c.push("))");
+        c.end_line();
+        c.close("}");
+        c.blank();
+        c.line(
+            "/// Read the key by consuming an `_entities` representation without cloning key strings.",
+        );
+        c.open_parts(&[
+            "pub fn from_representation_owned(representation: ",
+            repr_rt,
+            ") -> ",
+            res_rt,
+            "<Self, ",
+            err_rt,
+            "> {",
+        ]);
+        let needs_mut = match &k.shape {
+            KeyShape::Struct(_) => true,
+            KeyShape::Enum(variants) => variants.iter().enumerate().any(|(idx, (_, _, fields))| {
+                !fields.iter().any(|f| {
+                    variants[idx + 1..]
+                        .iter()
+                        .any(|(_, _, later)| later.iter().any(|lf| lf.key == f.key))
+                })
+            }),
+        };
+        if needs_mut {
+            c.line("let mut object = representation.into_fields();");
+        } else {
+            c.line("let object = representation.into_fields();");
+        }
+        match &k.shape {
+            KeyShape::Struct(fields) => {
+                self.key_variant_check(
+                    c,
+                    None,
+                    fields,
+                    priv_rt,
+                    "::try_take_key_field(&mut object, ",
+                );
+            }
+            KeyShape::Enum(variants) => {
+                for (idx, (v, _, fields)) in variants.iter().enumerate() {
+                    let overlaps_later = fields.iter().any(|f| {
+                        variants[idx + 1..]
+                            .iter()
+                            .any(|(_, _, later)| later.iter().any(|lf| lf.key == f.key))
+                    });
+                    let suffix = if overlaps_later {
+                        "::try_key_field(&object, "
+                    } else {
+                        "::try_take_key_field(&mut object, "
+                    };
+                    self.key_variant_check(c, Some(self.s(*v)), fields, priv_rt, suffix);
+                }
+            }
+        }
+        c.begin_line();
+        c.push("Err(");
+        c.push(priv_rt);
+        c.push("::missing_key(");
+        c.push_lit(k.type_name);
+        c.push("))");
+        c.end_line();
         c.close("}");
         c.close("}");
     }
@@ -1814,32 +2102,30 @@ impl Emitter<'_> {
     fn key_variant_check(
         &self,
         c: &mut Code,
-        type_name: &str,
         variant: Option<&str>,
         fields: &[FieldItem<'_>],
+        priv_rt: &str,
+        helper_suffix: &str,
     ) {
-        let type_lit = lit_len(type_name);
+        let helper_len = priv_rt.len() + helper_suffix.len();
         let one_line_len = if fields.len() == 1 {
             let f = &fields[0];
-            "if let Ok(".len()
+            "if let Some(".len()
                 + self.s(f.rust).len()
-                + ") = key_field(object, ".len()
-                + type_lit
-                + ", ".len()
+                + ") = ".len()
+                + helper_len
                 + lit_len(f.key)
                 + ") {".len()
         } else {
             let pat_len: usize = fields
                 .iter()
-                .map(|f| "Ok(".len() + self.s(f.rust).len() + ")".len())
+                .map(|f| "Some(".len() + self.s(f.rust).len() + ")".len())
                 .sum::<usize>()
                 + fields.len().saturating_sub(1) * ", ".len()
                 + "()".len();
             let scr_len: usize = fields
                 .iter()
-                .map(|f| {
-                    "key_field(object, ".len() + type_lit + ", ".len() + lit_len(f.key) + ")".len()
-                })
+                .map(|f| helper_len + lit_len(f.key) + ")".len())
                 .sum::<usize>()
                 + fields.len().saturating_sub(1) * ", ".len()
                 + "()".len();
@@ -1849,11 +2135,11 @@ impl Emitter<'_> {
             c.begin_line();
             c.push("if let ");
             if fields.len() == 1 {
-                c.push("Ok(");
+                c.push("Some(");
                 c.push(self.s(fields[0].rust));
-                c.push(") = key_field(object, ");
-                c.push_lit(type_name);
-                c.push(", ");
+                c.push(") = ");
+                c.push(priv_rt);
+                c.push(helper_suffix);
                 c.push_lit(fields[0].key);
                 c.push(") {");
             } else {
@@ -1862,7 +2148,7 @@ impl Emitter<'_> {
                     if i > 0 {
                         c.push(", ");
                     }
-                    c.push("Ok(");
+                    c.push("Some(");
                     c.push(self.s(f.rust));
                     c.push_char(')');
                 }
@@ -1871,9 +2157,8 @@ impl Emitter<'_> {
                     if i > 0 {
                         c.push(", ");
                     }
-                    c.push("key_field(object, ");
-                    c.push_lit(type_name);
-                    c.push(", ");
+                    c.push(priv_rt);
+                    c.push(helper_suffix);
                     c.push_lit(f.key);
                     c.push_char(')');
                 }
@@ -1884,34 +2169,38 @@ impl Emitter<'_> {
             c.begin_line();
             c.push("if let ");
             if fields.len() == 1 {
-                c.push("Ok(");
+                c.push("Some(");
                 c.push(self.s(fields[0].rust));
-                c.push(") = (");
+                c.push(") = ");
+                c.push(priv_rt);
+                c.push(helper_suffix);
+                c.push_lit(fields[0].key);
+                c.push(") {");
+                c.end_open();
             } else {
                 c.push_char('(');
                 for (i, f) in fields.iter().enumerate() {
                     if i > 0 {
                         c.push(", ");
                     }
-                    c.push("Ok(");
+                    c.push("Some(");
                     c.push(self.s(f.rust));
                     c.push_char(')');
                 }
                 c.push(") = (");
-            }
-            c.end_line();
-            c.indent();
-            for f in fields {
-                c.begin_line();
-                c.push("key_field(object, ");
-                c.push_lit(type_name);
-                c.push(", ");
-                c.push_lit(f.key);
-                c.push("),");
                 c.end_line();
+                c.indent();
+                for f in fields {
+                    c.begin_line();
+                    c.push(priv_rt);
+                    c.push(helper_suffix);
+                    c.push_lit(f.key);
+                    c.push("),");
+                    c.end_line();
+                }
+                c.dedent();
+                c.open(") {");
             }
-            c.dedent();
-            c.open(") {");
         }
         c.begin_line();
         c.push("return Ok(Self");
@@ -1933,30 +2222,62 @@ impl Emitter<'_> {
 
     fn nested_key_from_value(&self, c: &mut Code, k: &KeyItem<'_>, fields: &[FieldItem<'_>]) {
         let value = self.rt(Rt::Value);
+        let result = self.rt(Rt::Result);
+        let error = self.rt(Rt::Error);
+        let input_obj = self.rt(Rt::InputObject);
+        let priv_rt = self.rt(Rt::Private);
         c.open_fmt(format_args!(
             "impl {} for {} {{",
             self.rt(Rt::FromValue),
             self.s(k.rust)
         ));
         c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
+            "fn from_value(value: &{value}) -> {result}<Self, {error}> {{"
         ));
         c.line_fmt(format_args!(
-            "let object = {}(value, {})?;",
-            self.rt(Rt::InputObject),
+            "let object = {input_obj}(value, {})?;",
             Lit(k.type_name)
         ));
         c.open("Ok(Self {");
         for f in fields {
             c.begin_line();
             c.push(self.s(f.rust));
-            c.push(": key_field(object, ");
+            c.push(": ");
+            c.push(priv_rt);
+            c.push("::key_field(object, ");
             c.push_lit(k.type_name);
             c.push(", ");
             c.push_lit(f.key);
             c.push(")?,");
+            c.end_line();
+        }
+        c.close("})");
+        c.close("}");
+        c.blank();
+        c.open_fmt(format_args!(
+            "fn from_owned_value(value: {value}) -> {result}<Self, {error}> {{"
+        ));
+        c.open_fmt(format_args!(
+            "let {value}::Object(mut object) = value else {{"
+        ));
+        c.line_fmt(format_args!(
+            "return Err({input_obj}(&value, {}).unwrap_err());",
+            Lit(k.type_name)
+        ));
+        c.close("};");
+        c.open("Ok(Self {");
+        for f in fields {
+            c.begin_line();
+            c.push(self.s(f.rust));
+            c.push(": ");
+            c.push(priv_rt);
+            c.push("::try_take_key_field(&mut object, ");
+            c.push_lit(f.key);
+            c.push(").ok_or_else(|| ");
+            c.push(priv_rt);
+            c.push("::missing_key(");
+            c.push_lit(k.type_name);
+            c.push("))?,");
             c.end_line();
         }
         c.close("})");
@@ -2879,6 +3200,7 @@ impl Emitter<'_> {
                     let ret_str = self.s(*ret);
                     let entity_ctx = self.rt(Rt::EntityCtx);
                     let repr_rt = self.rt(Rt::Representation);
+                    let fut_rt = self.rt(Rt::Future);
                     let res_rt = self.rt(Rt::Result);
                     let err_rt = self.rt(Rt::Error);
                     let send = self.rt(Rt::Send);
@@ -2895,19 +3217,23 @@ impl Emitter<'_> {
                     ));
                     c.indent();
                     c.line_fmt(format_args!("type Output = {ret_str};"));
-                    c.open("async fn resolve(");
+                    c.open("fn resolve(");
                     c.line("&self,");
                     c.line_fmt(format_args!("ctx: &{entity_ctx}<'_>,"));
                     c.line_fmt(format_args!("representation: {repr_rt},"));
                     c.dedent();
-                    c.open_fmt(format_args!(") -> {res_rt}<{ret_str}, {err_rt}> {{"));
-                    c.line_fmt(format_args!(
-                        "let key = {key_str}::from_representation(&representation)?;"
+                    c.open_fmt(format_args!(
+                        ") -> impl {fut_rt}<Output = {res_rt}<{ret_str}, {err_rt}>> + {send} {{"
                     ));
+                    let priv_rt = self.rt(Rt::Private);
                     if *representation {
-                        c.line("self.0.resolve_reference(ctx, key, representation).await");
+                        c.line_fmt(format_args!(
+                            "{priv_rt}::ready_or_fut({key_str}::from_representation(&representation).map(|key| self.0.resolve_reference(ctx, key, representation)))"
+                        ));
                     } else {
-                        c.line("self.0.resolve_reference(ctx, key).await");
+                        c.line_fmt(format_args!(
+                            "{priv_rt}::ready_or_fut({key_str}::from_representation_owned(representation).map(|key| self.0.resolve_reference(ctx, key)))"
+                        ));
                     }
                     c.close("}");
                     c.close("}");
@@ -2929,18 +3255,18 @@ impl Emitter<'_> {
                     } else {
                         let invoke_len = "resolvers.resolve_reference(&ctx, ".len()
                             + key_str.len()
-                            + "::from_representation(&representation)?)".len();
+                            + "::from_representation_owned(representation)?)".len();
                         if c.fits_len(invoke_len) {
                             c.begin_line();
                             c.push("resolvers.resolve_reference(&ctx, ");
                             c.push(key_str);
-                            c.push("::from_representation(&representation)?)");
+                            c.push("::from_representation_owned(representation)?)");
                             c.end_line();
                         } else {
                             c.begin_line();
                             c.push("let key = ");
                             c.push(key_str);
-                            c.push("::from_representation(&representation)?;");
+                            c.push("::from_representation_owned(representation)?;");
                             c.end_line();
                             c.line("resolvers.resolve_reference(&ctx, key)");
                         }
@@ -2987,6 +3313,7 @@ impl Emitter<'_> {
         if e.is_async {
             let m_ret = self.s(m.ret);
             let ctx_rt = self.rt(Rt::Ctx);
+            let fut_rt = self.rt(Rt::Future);
             let res_rt = self.rt(Rt::Result);
             let err_rt = self.rt(Rt::Error);
             let send = self.rt(Rt::Send);
@@ -3004,7 +3331,11 @@ impl Emitter<'_> {
             c.indent();
             c.line_fmt(format_args!("type Output = {m_ret};"));
             c.open_fmt(format_args!(
-                "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{m_ret}, {err_rt}> {{"
+                "fn resolve(&self, ctx: &{ctx_rt}<'_>) -> impl {fut_rt}<Output = {res_rt}<{m_ret}, {err_rt}>> + {send} {{"
+            ));
+            c.open_fmt(format_args!(
+                "{}::ready_or_fut((|| {{",
+                self.rt(Rt::Private)
             ));
             c.line_fmt(format_args!(
                 "let event = <{} as {from_value}>::from_value(ctx.parent_value())?;",
@@ -3015,10 +3346,11 @@ impl Emitter<'_> {
                     "let args = {}::from_ctx(ctx)?;",
                     self.s(args_sym)
                 ));
-                c.line_fmt(format_args!("self.0.{e_rust}(ctx, event, args).await"));
+                c.line_fmt(format_args!("Ok(self.0.{e_rust}(ctx, event, args))"));
             } else {
-                c.line_fmt(format_args!("self.0.{e_rust}(ctx, event).await"));
+                c.line_fmt(format_args!("Ok(self.0.{e_rust}(ctx, event))"));
             }
+            c.close("})())");
             c.close("}");
             c.close("}");
             if last {
@@ -3247,49 +3579,75 @@ impl Emitter<'_> {
             "impl<__R: {trait_rust} + {send} + {sync} + 'static> {handler_trait} for __Handler<__R> {{"
         ));
         c.indent();
+        let fut_rt = self.rt(Rt::Future);
         if is_stream {
             let stream_rt = self.rt(Rt::Stream);
             let into_event = self.rt(Rt::IntoEvent);
-            c.open("async fn resolve(");
+            c.open("fn resolve(");
             c.line("&self,");
             c.line_fmt(format_args!("ctx: &{ctx_rt}<'_>,"));
             c.dedent();
             c.open_fmt(format_args!(
-                ") -> {res_rt}<impl {stream_rt}<Item: {into_event}> + {send} + use<__R>, {err_rt}> {{"
+                ") -> impl {fut_rt}<Output = {res_rt}<impl {stream_rt}<Item: {into_event}> + {send} + use<__R>, {err_rt}>> + {send} {{"
             ));
         } else {
             c.line_fmt(format_args!("type Output = {m_ret};"));
             c.open_fmt(format_args!(
-                "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{m_ret}, {err_rt}> {{"
+                "fn resolve(&self, ctx: &{ctx_rt}<'_>) -> impl {fut_rt}<Output = {res_rt}<{m_ret}, {err_rt}>> + {send} {{"
             ));
         }
 
-        if let Some(rust_sym) = parent {
-            c.begin_line();
-            c.push("let parent = ctx.parent::<");
-            c.push(self.s(rust_sym));
-            c.push(">()?;");
-            c.end_line();
+        match (parent, m.args) {
+            (None, None) => {
+                c.begin_line();
+                c.push("self.0.");
+                c.push(m_rust);
+                c.push("(ctx)");
+                c.end_line();
+            }
+            (Some(rust_sym), None) => {
+                c.begin_line();
+                c.push(self.rt(Rt::Private));
+                c.push("::ready_or_fut(ctx.parent::<");
+                c.push(self.s(rust_sym));
+                c.push(">().map(|parent| self.0.");
+                c.push(m_rust);
+                c.push("(ctx, parent)))");
+                c.end_line();
+            }
+            (None, Some(args_sym)) => {
+                c.begin_line();
+                c.push(self.rt(Rt::Private));
+                c.push("::ready_or_fut(");
+                c.push(self.s(args_sym));
+                c.push("::from_ctx(ctx).map(|args| self.0.");
+                c.push(m_rust);
+                c.push("(ctx, args)))");
+                c.end_line();
+            }
+            (Some(rust_sym), Some(args_sym)) => {
+                c.begin_line();
+                c.push(self.rt(Rt::Private));
+                c.push("::ready_or_fut((|| {");
+                c.end_open();
+                c.begin_line();
+                c.push("let parent = ctx.parent::<");
+                c.push(self.s(rust_sym));
+                c.push(">()?;");
+                c.end_line();
+                c.begin_line();
+                c.push("let args = ");
+                c.push(self.s(args_sym));
+                c.push("::from_ctx(ctx)?;");
+                c.end_line();
+                c.begin_line();
+                c.push("Ok(self.0.");
+                c.push(m_rust);
+                c.push("(ctx, parent, args))");
+                c.end_line();
+                c.close("})())");
+            }
         }
-        if let Some(args_sym) = m.args {
-            c.begin_line();
-            c.push("let args = ");
-            c.push(self.s(args_sym));
-            c.push("::from_ctx(ctx)?;");
-            c.end_line();
-        }
-        c.begin_line();
-        c.push("self.0.");
-        c.push(m_rust);
-        c.push("(ctx");
-        if parent.is_some() {
-            c.push(", parent");
-        }
-        if m.args.is_some() {
-            c.push(", args");
-        }
-        c.push(").await");
-        c.end_line();
 
         c.close("}");
         c.close("}");
@@ -3359,14 +3717,6 @@ impl Emitter<'_> {
     // ------------------------------------------------------------------
 
     fn helpers(&self, c: &mut Code) {
-        let object = || {
-            format!(
-                "&{}<{}, {}>",
-                self.rt(Rt::OrderedMap),
-                self.rt(Rt::String),
-                self.rt(Rt::Value)
-            )
-        };
         let any_value_default = self.plan.inputs.iter().any(|s| {
             matches!(s.kind, StructKind::Input)
                 && self
@@ -3376,7 +3726,13 @@ impl Emitter<'_> {
                     .any(|f| matches!(f.default, Some(DefaultExpr::Value(_))))
         });
         if any_value_default {
-            let (value, error, object) = (self.rt(Rt::Value), self.rt(Rt::Error), object());
+            let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
+            let object = format!(
+                "&{}<{}, {}>",
+                self.rt(Rt::OrderedMap),
+                self.rt(Rt::String),
+                value
+            );
             c.blank();
             c.line("/// Input field `field`, or `default` when it is absent.");
             c.list(
@@ -3400,108 +3756,6 @@ impl Emitter<'_> {
             c.close("}");
             c.close("}");
         }
-        if !self.plan.abstracts.is_empty() {
-            let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
-            c.blank();
-            c.line(
-                "/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).",
-            );
-            c.open_fmt(format_args!(
-                "fn with_typename(value: {value}, typename: &str) -> {value} {{"
-            ));
-            c.open("match value {");
-            c.open_fmt(format_args!("{value}::Object(mut object) => {{"));
-            c.line_fmt(format_args!(
-                "object.insert(\"__typename\".to_owned(), {value}::from(typename));"
-            ));
-            c.line_fmt(format_args!("{value}::Object(object)"));
-            c.close("}");
-            c.line("other => other,");
-            c.close("}");
-            c.close("}");
-            c.blank();
-            c.line(
-                "/// The error for an interface or union value whose `__typename` is not a member.",
-            );
-            c.line("#[cold]");
-            c.open_fmt(format_args!(
-                "fn unknown_abstract_type(type_name: &str, found: {}<&str>) -> {error} {{",
-                self.rt(Rt::Option)
-            ));
-            c.line_fmt(format_args!(
-                "{error}::internal_message(format!(\"{{found:?}} is not a type of {{type_name}}\"))"
-            ));
-            c.close("}");
-        }
-        if !self.plan.keys.is_empty() {
-            self.key_helpers(c, &object());
-        }
-        if self
-            .plan
-            .inputs
-            .iter()
-            .any(|s| matches!(s.kind, StructKind::OneOfInput))
-        {
-            let error = self.rt(Rt::Error);
-            c.blank();
-            c.line("/// The error for a `@oneOf` input object without exactly one field set.");
-            c.open_fmt(format_args!(
-                "fn one_of_error(type_name: &str) -> {error} {{"
-            ));
-            c.line_fmt(format_args!(
-                "{error}::new(format!(\"exactly one field of {{type_name}} must be set\"))"
-            ));
-            c.indent();
-            c.line_fmt(format_args!(
-                ".with_code({}::BAD_USER_INPUT)",
-                self.rt(Rt::Codes)
-            ));
-            c.dedent();
-            c.close("}");
-        }
-    }
-
-    /// `key_field` and `missing_key`, for reading entity keys.
-    fn key_helpers(&self, c: &mut Code, object: &str) {
-        let error = self.rt(Rt::Error);
-        c.blank();
-        c.line("/// Key field `field`: present (even when nullable) and of the right type.");
-        c.list(
-            &format!("fn key_field<T: {}>(", self.rt(Rt::FromValue)),
-            &[
-                format!("object: {object}"),
-                "type_name: &str".into(),
-                "field: &str".into(),
-            ],
-            &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
-        );
-        c.open("match object.get(field) {");
-        c.open("Some(v) => T::from_value(v).map_err(|e| {");
-        c.line_fmt(format_args!(
-            "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
-            self.rt(Rt::Codes)
-        ));
-        c.close("}),");
-        c.line("None => Err(missing_key(type_name)),");
-        c.close("}");
-        c.close("}");
-        c.blank();
-        c.line(
-            "/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).",
-        );
-        c.open_fmt(format_args!(
-            "fn missing_key(type_name: &str) -> {error} {{"
-        ));
-        c.line_fmt(format_args!(
-            "{error}::new(format!(\"representation of {{type_name}} does not contain its key fields\"))"
-        ));
-        c.indent();
-        c.line_fmt(format_args!(
-            ".with_code({}::BAD_USER_INPUT)",
-            self.rt(Rt::Codes)
-        ));
-        c.dedent();
-        c.close("}");
     }
 }
 

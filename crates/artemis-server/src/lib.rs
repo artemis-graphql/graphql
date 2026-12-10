@@ -208,6 +208,151 @@ pub mod __private {
         Value,
     };
 
+    pub use crate::resolver::ready_or_fut;
+
+    /// Read a federation key field from a representation map without allocating
+    /// an error on miss.
+    #[inline]
+    pub fn try_key_field<T: FromValue>(
+        object: &artemis_core::OrderedMap<String, Value>,
+        field: &str,
+    ) -> Option<T> {
+        object.get(field).and_then(|v| T::from_value(v).ok())
+    }
+
+    /// Move a federation key field out of an owned representation map without
+    /// cloning strings or allocating an error on miss.
+    #[inline]
+    pub fn try_take_key_field<T: FromValue>(
+        object: &mut artemis_core::OrderedMap<String, Value>,
+        field: &str,
+    ) -> Option<T> {
+        object
+            .get_mut(field)
+            .and_then(|v| T::from_owned_value(std::mem::replace(v, Value::Null)).ok())
+    }
+
+    /// Borrow an enum variant name directly from an [`ObjectField`] without
+    /// materializing a `Value::Enum(String)`.
+    #[inline]
+    pub fn enum_field_value<'a>(
+        field: &'a ObjectField<'_>,
+        enum_type: &str,
+    ) -> Result<&'a str, Error> {
+        match field {
+            ObjectField::Enum(s) | ObjectField::Str(s) => Ok(s),
+            ObjectField::Value(v) => crate::enum_value(v, enum_type),
+            ObjectField::Owned(v) => crate::enum_value(v, enum_type),
+            other => Err(crate::value::mismatch_field_named("enum", enum_type, other)),
+        }
+    }
+
+    /// Convert an owned `Value` into a typed object `T` without double-cloning
+    /// when `value` is a uniquely-owned `Value::Typed(Arc<T>)`.
+    #[inline]
+    pub fn from_owned_typed<T: TypedObject + FromValue + Clone + 'static>(
+        value: Value,
+    ) -> Result<T, Error> {
+        if let Value::Typed(ref obj) = value
+            && obj.as_any().is::<T>()
+        {
+            if let Value::Typed(obj) = value
+                && let Ok(arc) = obj.into_any_arc().downcast::<T>()
+            {
+                return Ok(Arc::unwrap_or_clone(arc));
+            }
+            unreachable!("type checked above");
+        }
+        T::from_value(&value)
+    }
+
+    /// Convert a known-present input field value (used by `@oneOf` inputs to
+    /// avoid a second map lookup).
+    #[inline]
+    pub fn convert_input_field<T: FromValue>(
+        value: &Value,
+        type_name: &str,
+        field: &str,
+    ) -> Result<T, Error> {
+        T::from_value(value).map_err(|e| crate::value::field_error(type_name, field, &e))
+    }
+
+    /// Materialize a [`TypedObject`] into an [`artemis_core::OrderedMap`] from its schema
+    /// field names (non-generic so generated structs don't emit per-field map
+    /// insertion boilerplate).
+    pub fn typed_to_map(
+        obj: &dyn TypedObject,
+        fields: &[&str],
+    ) -> artemis_core::OrderedMap<String, Value> {
+        if fields.is_empty() {
+            return artemis_core::OrderedMap::new();
+        }
+        let iter = fields.iter().map(|&name| {
+            (
+                name,
+                obj.field(name).map_or(Value::Null, ObjectField::into_value),
+            )
+        });
+        match Value::object(iter) {
+            Value::Object(map) => map,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Key field `field`: present (even when nullable) and of the right type.
+    #[inline]
+    pub fn key_field<T: FromValue>(
+        object: &artemis_core::OrderedMap<String, Value>,
+        type_name: &str,
+        field: &str,
+    ) -> Result<T, Error> {
+        match object.get(field) {
+            Some(v) => {
+                T::from_value(v).map_err(|e| crate::value::field_error(type_name, field, &e))
+            }
+            None => Err(missing_key(type_name)),
+        }
+    }
+
+    /// Error for a representation without its key fields.
+    #[cold]
+    #[inline(never)]
+    pub fn missing_key(type_name: &str) -> Error {
+        Error::new(format!(
+            "representation of {type_name} does not contain its key fields"
+        ))
+        .with_code(crate::codes::BAD_USER_INPUT)
+    }
+
+    /// Error for a `@oneOf` input object without exactly one field set.
+    #[cold]
+    #[inline(never)]
+    pub fn one_of_error(type_name: &str) -> Error {
+        Error::new(format!("exactly one field of {type_name} must be set"))
+            .with_code(crate::codes::BAD_USER_INPUT)
+    }
+
+    /// Error for an interface or union value whose `__typename` is not a member.
+    #[cold]
+    #[inline(never)]
+    pub fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
+        Error::internal_message(format!("{found:?} is not a type of {type_name}"))
+    }
+
+    /// Ensure an object value carries `__typename` (no-op for [`Value::Typed`]).
+    #[inline]
+    pub fn with_typename(value: Value, typename: &str) -> Value {
+        match value {
+            Value::Object(mut object) => {
+                if object.get("__typename").and_then(Value::as_str) != Some(typename) {
+                    object.insert("__typename".to_owned(), Value::from(typename));
+                }
+                Value::Object(object)
+            }
+            other => other,
+        }
+    }
+
     // --- Borrowed field dispatch (`AsFieldValue` -> `IntoValue + Clone`) ---
 
     pub struct Field2<'a, T: ?Sized>(&'a T);

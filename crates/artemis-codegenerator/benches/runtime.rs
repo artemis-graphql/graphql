@@ -26,6 +26,9 @@ fn bench_startup(c: &mut Criterion) {
     group.bench_function("dynamic", |b| {
         b.iter(|| black_box(support::dynamic(&store)));
     });
+    group.bench_function("hand_typed", |b| {
+        b.iter(|| black_box(support::hand_typed(&store)));
+    });
     group.bench_function("generated", |b| {
         b.iter(|| black_box(support::generated(&store)));
     });
@@ -38,12 +41,17 @@ fn bench_requests(c: &mut Criterion) {
         .unwrap();
     let store = Store::new(200);
     let dynamic = support::dynamic(&store);
+    let hand_typed = support::hand_typed(&store);
     let generated = support::generated(&store);
     let mut group = c.benchmark_group("request");
     for w in Workload::all() {
         w.assert_equivalent(&rt, &dynamic, &generated);
+        w.assert_equivalent(&rt, &dynamic, &hand_typed);
         group.bench_with_input(BenchmarkId::new("dynamic", w.name), &w, |b, w| {
             b.iter(|| rt.block_on(async { black_box(w.run(&dynamic).await) }));
+        });
+        group.bench_with_input(BenchmarkId::new("hand_typed", w.name), &w, |b, w| {
+            b.iter(|| rt.block_on(async { black_box(w.run(&hand_typed).await) }));
         });
         group.bench_with_input(BenchmarkId::new("generated", w.name), &w, |b, w| {
             b.iter(|| rt.block_on(async { black_box(w.run(&generated).await) }));

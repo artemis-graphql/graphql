@@ -860,3 +860,88 @@ fn entities_get_required_external_fields_and_interfaces_resolve() {
         r#"{"data":{"media":{"__typename":"Book","title":"Book q"}}}"#
     );
 }
+
+#[test]
+fn typed_conversions_preserve_semantics_across_fast_paths() {
+    use artemis_server::{IntoValue, ObjectField, TypedObject};
+
+    // Enum `from_object_field` borrows directly from `ObjectField::Enum`/`Str`.
+    assert_eq!(
+        Kind::from_object_field(ObjectField::Enum("ALPHA")).unwrap(),
+        Kind::Alpha
+    );
+    assert_eq!(
+        Kind::from_object_field(ObjectField::Str("type")).unwrap(),
+        Kind::Type
+    );
+    assert!(Kind::from_object_field(ObjectField::Int(1)).is_err());
+
+    // Object `from_owned_value` / `from_object_field` unwraps `Value::Typed`.
+    let person = ada();
+    assert_eq!(
+        Person::from_owned_value(person.clone().into_value()).unwrap(),
+        person
+    );
+    assert_eq!(
+        Person::from_object_field(ObjectField::Owned(person.clone().into_value())).unwrap(),
+        person
+    );
+
+    // `to_value_object` materializes every schema field via `typed_to_map`.
+    let map = person.to_value_object();
+    assert_eq!(map.get("id"), Some(&Value::from("p1")));
+    assert_eq!(map.get("name"), Some(&Value::from("Ada")));
+    assert_eq!(map.get("greeting"), Some(&Value::from("Hello, Ada")));
+
+    // Nested non-null object `take_field` moves fields without cloning.
+    let mut user = federation::User {
+        id: "u1".into(),
+        email: "u1@example.com".into(),
+        org: federation::Org {
+            id: "o1".into(),
+            name: Some("Acme".into()),
+        },
+        reviews: Vec::new(),
+    };
+    let taken_org = user.take_field("org").unwrap();
+    assert_eq!(
+        federation::Org::from_owned_value(taken_org).unwrap(),
+        federation::Org {
+            id: "o1".into(),
+            name: Some("Acme".into()),
+        }
+    );
+    // Original heap fields were moved out.
+    assert_eq!(user.org.id, "");
+    assert!(user.org.name.is_none());
+
+    // Owned representation extraction works for both variants and reports missing keys.
+    let rep_id = Representation::new(Value::object([
+        ("__typename", Value::from("User")),
+        ("id", Value::from("u7")),
+    ]))
+    .unwrap();
+    assert_eq!(
+        federation::UserKey::from_representation_owned(rep_id).unwrap(),
+        federation::UserKey::Id { id: "u7".into() }
+    );
+    let rep_nested = Representation::new(Value::object([
+        ("__typename", Value::from("User")),
+        ("email", Value::from("a@b")),
+        ("org", Value::object([("id", Value::from("o9"))])),
+    ]))
+    .unwrap();
+    assert_eq!(
+        federation::UserKey::from_representation_owned(rep_nested).unwrap(),
+        federation::UserKey::OrgEmail {
+            org: federation::UserKeyOrg { id: "o9".into() },
+            email: "a@b".into(),
+        }
+    );
+    let rep_missing = Representation::new(Value::object([
+        ("__typename", Value::from("User")),
+        ("email", Value::from("a@b")),
+    ]))
+    .unwrap();
+    assert!(federation::UserKey::from_representation_owned(rep_missing).is_err());
+}

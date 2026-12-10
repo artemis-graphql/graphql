@@ -24,12 +24,21 @@ pub trait FromValue: Sized {
     /// Convert `value` (possibly `Value::Null`).
     fn from_value(value: &Value) -> Result<Self, Error>;
 
+    /// Convert an owned [`Value`] without cloning when the caller already owns
+    /// it (for example, moving a key field out of a federation
+    /// [`Representation`](crate::Representation)).
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        Self::from_value(&value)
+    }
+
     /// Convert an [`ObjectField`] read off a [`TypedObject`] directly without
     /// materializing and re-cloning an intermediate [`Value`].
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Value(v) => Self::from_value(v),
-            other => Self::from_value(&other.into_value()),
+            ObjectField::Owned(v) => Self::from_owned_value(v),
+            other => Self::from_owned_value(other.into_value()),
         }
     }
 
@@ -76,6 +85,11 @@ impl FromValue for Value {
     #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
         Ok(value.clone())
+    }
+
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        Ok(value)
     }
 
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
@@ -228,6 +242,14 @@ impl FromValue for String {
         }
     }
 
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        match value {
+            Value::String(s) | Value::Enum(s) => Ok(s),
+            other => Err(mismatch("String", &other)),
+        }
+    }
+
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s.to_owned()),
@@ -246,6 +268,15 @@ impl<T: FromValue> FromValue for Option<T> {
             Ok(None)
         } else {
             T::from_value(value).map(Some)
+        }
+    }
+
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        if value.is_null() {
+            Ok(None)
+        } else {
+            T::from_owned_value(value).map(Some)
         }
     }
 
@@ -274,6 +305,15 @@ impl<T: FromValue> FromValue for Vec<T> {
             other => Ok(vec![T::from_value(other)?]),
         }
     }
+
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        match value {
+            Value::List(items) => items.into_iter().map(T::from_owned_value).collect(),
+            Value::Null => Err(mismatch("list", &value)),
+            other => Ok(vec![T::from_owned_value(other)?]),
+        }
+    }
 }
 
 impl FromValue for OrderedMap<String, Value> {
@@ -283,6 +323,14 @@ impl FromValue for OrderedMap<String, Value> {
             .as_object()
             .cloned()
             .ok_or_else(|| mismatch("input object", value))
+    }
+
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        match value {
+            Value::Object(map) => Ok(map),
+            other => Err(mismatch("input object", &other)),
+        }
     }
 
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
@@ -403,7 +451,13 @@ fn mismatch_named(kind: &str, name: &str, value: &Value) -> Error {
 
 #[cold]
 #[inline(never)]
-fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
+pub(crate) fn mismatch_field_named(kind: &str, name: &str, field: &ObjectField<'_>) -> Error {
+    mismatch_field(&format!("{kind} {name}"), field)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
     Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
 }
 

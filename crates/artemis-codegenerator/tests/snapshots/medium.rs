@@ -18,12 +18,13 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
-    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
-    enum_value, input_field, input_field_or_else, input_object, unknown_enum_value,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, enum_value,
+    input_field, input_field_or_else, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -62,16 +63,24 @@ impl Domain0Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain0Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain0Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain0Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain0Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain0Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain0Status")?)
     }
 }
 
@@ -115,16 +124,24 @@ impl Domain10Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain10Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain10Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain10Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain10Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain10Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain10Status")?)
     }
 }
 
@@ -168,16 +185,24 @@ impl Domain11Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain11Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain11Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain11Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain11Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain11Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain11Status")?)
     }
 }
 
@@ -221,16 +246,24 @@ impl Domain12Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain12Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain12Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain12Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain12Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain12Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain12Status")?)
     }
 }
 
@@ -274,16 +307,24 @@ impl Domain13Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain13Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain13Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain13Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain13Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain13Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain13Status")?)
     }
 }
 
@@ -327,16 +368,24 @@ impl Domain14Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain14Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain14Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain14Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain14Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain14Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain14Status")?)
     }
 }
 
@@ -380,16 +429,24 @@ impl Domain15Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain15Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain15Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain15Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain15Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain15Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain15Status")?)
     }
 }
 
@@ -433,16 +490,24 @@ impl Domain16Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain16Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain16Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain16Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain16Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain16Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain16Status")?)
     }
 }
 
@@ -486,16 +551,24 @@ impl Domain17Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain17Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain17Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain17Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain17Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain17Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain17Status")?)
     }
 }
 
@@ -539,16 +612,24 @@ impl Domain18Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain18Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain18Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain18Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain18Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain18Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain18Status")?)
     }
 }
 
@@ -592,16 +673,24 @@ impl Domain19Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain19Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain19Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain19Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain19Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain19Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain19Status")?)
     }
 }
 
@@ -645,16 +734,24 @@ impl Domain1Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain1Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain1Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain1Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain1Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain1Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain1Status")?)
     }
 }
 
@@ -698,16 +795,24 @@ impl Domain20Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain20Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain20Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain20Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain20Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain20Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain20Status")?)
     }
 }
 
@@ -751,16 +856,24 @@ impl Domain21Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain21Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain21Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain21Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain21Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain21Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain21Status")?)
     }
 }
 
@@ -804,16 +917,24 @@ impl Domain22Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain22Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain22Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain22Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain22Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain22Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain22Status")?)
     }
 }
 
@@ -857,16 +978,24 @@ impl Domain23Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain23Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain23Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain23Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain23Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain23Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain23Status")?)
     }
 }
 
@@ -910,16 +1039,24 @@ impl Domain24Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain24Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain24Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain24Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain24Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain24Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain24Status")?)
     }
 }
 
@@ -963,16 +1100,24 @@ impl Domain2Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain2Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain2Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain2Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain2Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain2Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain2Status")?)
     }
 }
 
@@ -1016,16 +1161,24 @@ impl Domain3Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain3Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain3Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain3Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain3Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain3Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain3Status")?)
     }
 }
 
@@ -1069,16 +1222,24 @@ impl Domain4Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain4Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain4Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain4Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain4Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain4Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain4Status")?)
     }
 }
 
@@ -1122,16 +1283,24 @@ impl Domain5Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain5Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain5Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain5Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain5Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain5Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain5Status")?)
     }
 }
 
@@ -1175,16 +1344,24 @@ impl Domain6Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain6Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain6Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain6Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain6Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain6Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain6Status")?)
     }
 }
 
@@ -1228,16 +1405,24 @@ impl Domain7Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain7Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain7Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain7Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain7Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain7Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain7Status")?)
     }
 }
 
@@ -1281,16 +1466,24 @@ impl Domain8Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain8Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain8Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain8Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain8Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain8Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain8Status")?)
     }
 }
 
@@ -1334,16 +1527,24 @@ impl Domain9Status {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for Domain9Status {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Domain9Status")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("Domain9Status", other)),
         }
+    }
+}
+
+impl FromValue for Domain9Status {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Domain9Status")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Domain9Status")?)
     }
 }
 
@@ -1438,11 +1639,14 @@ impl IntoValue for Domain0Lookup {
 impl FromValue for Domain0Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain0Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain0Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain0Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain0Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain0Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain0Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain0Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain0Lookup")),
         }
     }
 }
@@ -1516,11 +1720,14 @@ impl IntoValue for Domain10Lookup {
 impl FromValue for Domain10Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain10Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain10Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain10Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain10Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain10Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain10Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain10Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain10Lookup")),
         }
     }
 }
@@ -1594,11 +1801,14 @@ impl IntoValue for Domain11Lookup {
 impl FromValue for Domain11Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain11Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain11Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain11Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain11Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain11Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain11Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain11Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain11Lookup")),
         }
     }
 }
@@ -1672,11 +1882,14 @@ impl IntoValue for Domain12Lookup {
 impl FromValue for Domain12Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain12Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain12Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain12Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain12Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain12Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain12Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain12Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain12Lookup")),
         }
     }
 }
@@ -1750,11 +1963,14 @@ impl IntoValue for Domain13Lookup {
 impl FromValue for Domain13Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain13Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain13Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain13Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain13Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain13Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain13Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain13Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain13Lookup")),
         }
     }
 }
@@ -1828,11 +2044,14 @@ impl IntoValue for Domain14Lookup {
 impl FromValue for Domain14Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain14Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain14Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain14Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain14Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain14Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain14Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain14Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain14Lookup")),
         }
     }
 }
@@ -1906,11 +2125,14 @@ impl IntoValue for Domain15Lookup {
 impl FromValue for Domain15Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain15Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain15Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain15Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain15Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain15Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain15Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain15Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain15Lookup")),
         }
     }
 }
@@ -1984,11 +2206,14 @@ impl IntoValue for Domain16Lookup {
 impl FromValue for Domain16Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain16Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain16Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain16Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain16Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain16Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain16Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain16Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain16Lookup")),
         }
     }
 }
@@ -2062,11 +2287,14 @@ impl IntoValue for Domain17Lookup {
 impl FromValue for Domain17Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain17Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain17Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain17Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain17Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain17Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain17Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain17Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain17Lookup")),
         }
     }
 }
@@ -2140,11 +2368,14 @@ impl IntoValue for Domain18Lookup {
 impl FromValue for Domain18Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain18Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain18Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain18Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain18Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain18Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain18Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain18Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain18Lookup")),
         }
     }
 }
@@ -2218,11 +2449,14 @@ impl IntoValue for Domain19Lookup {
 impl FromValue for Domain19Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain19Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain19Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain19Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain19Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain19Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain19Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain19Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain19Lookup")),
         }
     }
 }
@@ -2296,11 +2530,14 @@ impl IntoValue for Domain1Lookup {
 impl FromValue for Domain1Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain1Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain1Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain1Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain1Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain1Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain1Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain1Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain1Lookup")),
         }
     }
 }
@@ -2374,11 +2611,14 @@ impl IntoValue for Domain20Lookup {
 impl FromValue for Domain20Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain20Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain20Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain20Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain20Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain20Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain20Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain20Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain20Lookup")),
         }
     }
 }
@@ -2452,11 +2692,14 @@ impl IntoValue for Domain21Lookup {
 impl FromValue for Domain21Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain21Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain21Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain21Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain21Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain21Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain21Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain21Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain21Lookup")),
         }
     }
 }
@@ -2530,11 +2773,14 @@ impl IntoValue for Domain22Lookup {
 impl FromValue for Domain22Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain22Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain22Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain22Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain22Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain22Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain22Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain22Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain22Lookup")),
         }
     }
 }
@@ -2608,11 +2854,14 @@ impl IntoValue for Domain23Lookup {
 impl FromValue for Domain23Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain23Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain23Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain23Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain23Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain23Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain23Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain23Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain23Lookup")),
         }
     }
 }
@@ -2686,11 +2935,14 @@ impl IntoValue for Domain24Lookup {
 impl FromValue for Domain24Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain24Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain24Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain24Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain24Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain24Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain24Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain24Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain24Lookup")),
         }
     }
 }
@@ -2764,11 +3016,14 @@ impl IntoValue for Domain2Lookup {
 impl FromValue for Domain2Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain2Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain2Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain2Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain2Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain2Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain2Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain2Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain2Lookup")),
         }
     }
 }
@@ -2842,11 +3097,14 @@ impl IntoValue for Domain3Lookup {
 impl FromValue for Domain3Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain3Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain3Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain3Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain3Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain3Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain3Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain3Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain3Lookup")),
         }
     }
 }
@@ -2920,11 +3178,14 @@ impl IntoValue for Domain4Lookup {
 impl FromValue for Domain4Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain4Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain4Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain4Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain4Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain4Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain4Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain4Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain4Lookup")),
         }
     }
 }
@@ -2998,11 +3259,14 @@ impl IntoValue for Domain5Lookup {
 impl FromValue for Domain5Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain5Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain5Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain5Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain5Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain5Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain5Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain5Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain5Lookup")),
         }
     }
 }
@@ -3076,11 +3340,14 @@ impl IntoValue for Domain6Lookup {
 impl FromValue for Domain6Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain6Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain6Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain6Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain6Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain6Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain6Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain6Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain6Lookup")),
         }
     }
 }
@@ -3154,11 +3421,14 @@ impl IntoValue for Domain7Lookup {
 impl FromValue for Domain7Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain7Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain7Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain7Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain7Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain7Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain7Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain7Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain7Lookup")),
         }
     }
 }
@@ -3232,11 +3502,14 @@ impl IntoValue for Domain8Lookup {
 impl FromValue for Domain8Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain8Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain8Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain8Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain8Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain8Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain8Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain8Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain8Lookup")),
         }
     }
 }
@@ -3310,11 +3583,14 @@ impl IntoValue for Domain9Lookup {
 impl FromValue for Domain9Lookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Domain9Lookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "Domain9Lookup", "id").map(Self::Id),
-            (Some("slug"), None) => input_field(object, "Domain9Lookup", "slug").map(Self::Slug),
-            _ => Err(one_of_error("Domain9Lookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "Domain9Lookup", "id").map(Self::Id),
+                "slug" => __rt::convert_input_field(v, "Domain9Lookup", "slug").map(Self::Slug),
+                _ => Err(__rt::one_of_error("Domain9Lookup")),
+            },
+            _ => Err(__rt::one_of_error("Domain9Lookup")),
         }
     }
 }
@@ -3351,18 +3627,14 @@ impl TypedObject for Domain0Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3402,6 +3674,10 @@ impl FromValue for Domain0Connection {
             edges: input_field(object, "Domain0Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain0Edge`.
@@ -3429,16 +3705,13 @@ impl TypedObject for Domain0Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3476,6 +3749,10 @@ impl FromValue for Domain0Edge {
             cursor: input_field(object, "Domain0Edge", "cursor")?,
             node: input_field(object, "Domain0Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -3540,17 +3817,20 @@ impl TypedObject for Domain0Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3578,6 +3858,22 @@ impl AsFieldValue for Domain0Entity {
     }
 }
 
+impl TakeFieldValue for Domain0Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain0Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -3595,6 +3891,10 @@ impl FromValue for Domain0Entity {
             created_at: input_field(object, "Domain0Entity", "createdAt")?,
             updated_at: input_field(object, "Domain0Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -3626,18 +3926,14 @@ impl TypedObject for Domain10Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3677,6 +3973,10 @@ impl FromValue for Domain10Connection {
             edges: input_field(object, "Domain10Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain10Edge`.
@@ -3704,16 +4004,13 @@ impl TypedObject for Domain10Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3751,6 +4048,10 @@ impl FromValue for Domain10Edge {
             cursor: input_field(object, "Domain10Edge", "cursor")?,
             node: input_field(object, "Domain10Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -3815,17 +4116,20 @@ impl TypedObject for Domain10Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3853,6 +4157,22 @@ impl AsFieldValue for Domain10Entity {
     }
 }
 
+impl TakeFieldValue for Domain10Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain10Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -3870,6 +4190,10 @@ impl FromValue for Domain10Entity {
             created_at: input_field(object, "Domain10Entity", "createdAt")?,
             updated_at: input_field(object, "Domain10Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -3901,18 +4225,14 @@ impl TypedObject for Domain11Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -3952,6 +4272,10 @@ impl FromValue for Domain11Connection {
             edges: input_field(object, "Domain11Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain11Edge`.
@@ -3979,16 +4303,13 @@ impl TypedObject for Domain11Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4026,6 +4347,10 @@ impl FromValue for Domain11Edge {
             cursor: input_field(object, "Domain11Edge", "cursor")?,
             node: input_field(object, "Domain11Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4090,17 +4415,20 @@ impl TypedObject for Domain11Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4128,6 +4456,22 @@ impl AsFieldValue for Domain11Entity {
     }
 }
 
+impl TakeFieldValue for Domain11Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain11Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -4145,6 +4489,10 @@ impl FromValue for Domain11Entity {
             created_at: input_field(object, "Domain11Entity", "createdAt")?,
             updated_at: input_field(object, "Domain11Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4176,18 +4524,14 @@ impl TypedObject for Domain12Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4227,6 +4571,10 @@ impl FromValue for Domain12Connection {
             edges: input_field(object, "Domain12Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain12Edge`.
@@ -4254,16 +4602,13 @@ impl TypedObject for Domain12Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4301,6 +4646,10 @@ impl FromValue for Domain12Edge {
             cursor: input_field(object, "Domain12Edge", "cursor")?,
             node: input_field(object, "Domain12Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4365,17 +4714,20 @@ impl TypedObject for Domain12Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4403,6 +4755,22 @@ impl AsFieldValue for Domain12Entity {
     }
 }
 
+impl TakeFieldValue for Domain12Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain12Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -4420,6 +4788,10 @@ impl FromValue for Domain12Entity {
             created_at: input_field(object, "Domain12Entity", "createdAt")?,
             updated_at: input_field(object, "Domain12Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4451,18 +4823,14 @@ impl TypedObject for Domain13Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4502,6 +4870,10 @@ impl FromValue for Domain13Connection {
             edges: input_field(object, "Domain13Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain13Edge`.
@@ -4529,16 +4901,13 @@ impl TypedObject for Domain13Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4576,6 +4945,10 @@ impl FromValue for Domain13Edge {
             cursor: input_field(object, "Domain13Edge", "cursor")?,
             node: input_field(object, "Domain13Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4640,17 +5013,20 @@ impl TypedObject for Domain13Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4678,6 +5054,22 @@ impl AsFieldValue for Domain13Entity {
     }
 }
 
+impl TakeFieldValue for Domain13Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain13Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -4695,6 +5087,10 @@ impl FromValue for Domain13Entity {
             created_at: input_field(object, "Domain13Entity", "createdAt")?,
             updated_at: input_field(object, "Domain13Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4726,18 +5122,14 @@ impl TypedObject for Domain14Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4777,6 +5169,10 @@ impl FromValue for Domain14Connection {
             edges: input_field(object, "Domain14Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain14Edge`.
@@ -4804,16 +5200,13 @@ impl TypedObject for Domain14Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4851,6 +5244,10 @@ impl FromValue for Domain14Edge {
             cursor: input_field(object, "Domain14Edge", "cursor")?,
             node: input_field(object, "Domain14Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -4915,17 +5312,20 @@ impl TypedObject for Domain14Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -4953,6 +5353,22 @@ impl AsFieldValue for Domain14Entity {
     }
 }
 
+impl TakeFieldValue for Domain14Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain14Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -4970,6 +5386,10 @@ impl FromValue for Domain14Entity {
             created_at: input_field(object, "Domain14Entity", "createdAt")?,
             updated_at: input_field(object, "Domain14Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5001,18 +5421,14 @@ impl TypedObject for Domain15Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5052,6 +5468,10 @@ impl FromValue for Domain15Connection {
             edges: input_field(object, "Domain15Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain15Edge`.
@@ -5079,16 +5499,13 @@ impl TypedObject for Domain15Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5126,6 +5543,10 @@ impl FromValue for Domain15Edge {
             cursor: input_field(object, "Domain15Edge", "cursor")?,
             node: input_field(object, "Domain15Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5190,17 +5611,20 @@ impl TypedObject for Domain15Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5228,6 +5652,22 @@ impl AsFieldValue for Domain15Entity {
     }
 }
 
+impl TakeFieldValue for Domain15Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain15Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -5245,6 +5685,10 @@ impl FromValue for Domain15Entity {
             created_at: input_field(object, "Domain15Entity", "createdAt")?,
             updated_at: input_field(object, "Domain15Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5276,18 +5720,14 @@ impl TypedObject for Domain16Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5327,6 +5767,10 @@ impl FromValue for Domain16Connection {
             edges: input_field(object, "Domain16Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain16Edge`.
@@ -5354,16 +5798,13 @@ impl TypedObject for Domain16Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5401,6 +5842,10 @@ impl FromValue for Domain16Edge {
             cursor: input_field(object, "Domain16Edge", "cursor")?,
             node: input_field(object, "Domain16Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5465,17 +5910,20 @@ impl TypedObject for Domain16Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5503,6 +5951,22 @@ impl AsFieldValue for Domain16Entity {
     }
 }
 
+impl TakeFieldValue for Domain16Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain16Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -5520,6 +5984,10 @@ impl FromValue for Domain16Entity {
             created_at: input_field(object, "Domain16Entity", "createdAt")?,
             updated_at: input_field(object, "Domain16Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5551,18 +6019,14 @@ impl TypedObject for Domain17Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5602,6 +6066,10 @@ impl FromValue for Domain17Connection {
             edges: input_field(object, "Domain17Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain17Edge`.
@@ -5629,16 +6097,13 @@ impl TypedObject for Domain17Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5676,6 +6141,10 @@ impl FromValue for Domain17Edge {
             cursor: input_field(object, "Domain17Edge", "cursor")?,
             node: input_field(object, "Domain17Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5740,17 +6209,20 @@ impl TypedObject for Domain17Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5778,6 +6250,22 @@ impl AsFieldValue for Domain17Entity {
     }
 }
 
+impl TakeFieldValue for Domain17Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain17Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -5795,6 +6283,10 @@ impl FromValue for Domain17Entity {
             created_at: input_field(object, "Domain17Entity", "createdAt")?,
             updated_at: input_field(object, "Domain17Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -5826,18 +6318,14 @@ impl TypedObject for Domain18Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5877,6 +6365,10 @@ impl FromValue for Domain18Connection {
             edges: input_field(object, "Domain18Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain18Edge`.
@@ -5904,16 +6396,13 @@ impl TypedObject for Domain18Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -5951,6 +6440,10 @@ impl FromValue for Domain18Edge {
             cursor: input_field(object, "Domain18Edge", "cursor")?,
             node: input_field(object, "Domain18Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6015,17 +6508,20 @@ impl TypedObject for Domain18Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6053,6 +6549,22 @@ impl AsFieldValue for Domain18Entity {
     }
 }
 
+impl TakeFieldValue for Domain18Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain18Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -6070,6 +6582,10 @@ impl FromValue for Domain18Entity {
             created_at: input_field(object, "Domain18Entity", "createdAt")?,
             updated_at: input_field(object, "Domain18Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6101,18 +6617,14 @@ impl TypedObject for Domain19Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6152,6 +6664,10 @@ impl FromValue for Domain19Connection {
             edges: input_field(object, "Domain19Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain19Edge`.
@@ -6179,16 +6695,13 @@ impl TypedObject for Domain19Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6226,6 +6739,10 @@ impl FromValue for Domain19Edge {
             cursor: input_field(object, "Domain19Edge", "cursor")?,
             node: input_field(object, "Domain19Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6290,17 +6807,20 @@ impl TypedObject for Domain19Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6328,6 +6848,22 @@ impl AsFieldValue for Domain19Entity {
     }
 }
 
+impl TakeFieldValue for Domain19Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain19Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -6345,6 +6881,10 @@ impl FromValue for Domain19Entity {
             created_at: input_field(object, "Domain19Entity", "createdAt")?,
             updated_at: input_field(object, "Domain19Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6376,18 +6916,14 @@ impl TypedObject for Domain1Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6427,6 +6963,10 @@ impl FromValue for Domain1Connection {
             edges: input_field(object, "Domain1Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain1Edge`.
@@ -6454,16 +6994,13 @@ impl TypedObject for Domain1Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6501,6 +7038,10 @@ impl FromValue for Domain1Edge {
             cursor: input_field(object, "Domain1Edge", "cursor")?,
             node: input_field(object, "Domain1Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6565,17 +7106,20 @@ impl TypedObject for Domain1Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6603,6 +7147,22 @@ impl AsFieldValue for Domain1Entity {
     }
 }
 
+impl TakeFieldValue for Domain1Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain1Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -6620,6 +7180,10 @@ impl FromValue for Domain1Entity {
             created_at: input_field(object, "Domain1Entity", "createdAt")?,
             updated_at: input_field(object, "Domain1Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6651,18 +7215,14 @@ impl TypedObject for Domain20Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6702,6 +7262,10 @@ impl FromValue for Domain20Connection {
             edges: input_field(object, "Domain20Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain20Edge`.
@@ -6729,16 +7293,13 @@ impl TypedObject for Domain20Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6776,6 +7337,10 @@ impl FromValue for Domain20Edge {
             cursor: input_field(object, "Domain20Edge", "cursor")?,
             node: input_field(object, "Domain20Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6840,17 +7405,20 @@ impl TypedObject for Domain20Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6878,6 +7446,22 @@ impl AsFieldValue for Domain20Entity {
     }
 }
 
+impl TakeFieldValue for Domain20Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain20Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -6895,6 +7479,10 @@ impl FromValue for Domain20Entity {
             created_at: input_field(object, "Domain20Entity", "createdAt")?,
             updated_at: input_field(object, "Domain20Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -6926,18 +7514,14 @@ impl TypedObject for Domain21Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -6977,6 +7561,10 @@ impl FromValue for Domain21Connection {
             edges: input_field(object, "Domain21Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain21Edge`.
@@ -7004,16 +7592,13 @@ impl TypedObject for Domain21Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7051,6 +7636,10 @@ impl FromValue for Domain21Edge {
             cursor: input_field(object, "Domain21Edge", "cursor")?,
             node: input_field(object, "Domain21Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7115,17 +7704,20 @@ impl TypedObject for Domain21Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7153,6 +7745,22 @@ impl AsFieldValue for Domain21Entity {
     }
 }
 
+impl TakeFieldValue for Domain21Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain21Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -7170,6 +7778,10 @@ impl FromValue for Domain21Entity {
             created_at: input_field(object, "Domain21Entity", "createdAt")?,
             updated_at: input_field(object, "Domain21Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7201,18 +7813,14 @@ impl TypedObject for Domain22Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7252,6 +7860,10 @@ impl FromValue for Domain22Connection {
             edges: input_field(object, "Domain22Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain22Edge`.
@@ -7279,16 +7891,13 @@ impl TypedObject for Domain22Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7326,6 +7935,10 @@ impl FromValue for Domain22Edge {
             cursor: input_field(object, "Domain22Edge", "cursor")?,
             node: input_field(object, "Domain22Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7390,17 +8003,20 @@ impl TypedObject for Domain22Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7428,6 +8044,22 @@ impl AsFieldValue for Domain22Entity {
     }
 }
 
+impl TakeFieldValue for Domain22Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain22Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -7445,6 +8077,10 @@ impl FromValue for Domain22Entity {
             created_at: input_field(object, "Domain22Entity", "createdAt")?,
             updated_at: input_field(object, "Domain22Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7476,18 +8112,14 @@ impl TypedObject for Domain23Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7527,6 +8159,10 @@ impl FromValue for Domain23Connection {
             edges: input_field(object, "Domain23Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain23Edge`.
@@ -7554,16 +8190,13 @@ impl TypedObject for Domain23Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7601,6 +8234,10 @@ impl FromValue for Domain23Edge {
             cursor: input_field(object, "Domain23Edge", "cursor")?,
             node: input_field(object, "Domain23Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7665,17 +8302,20 @@ impl TypedObject for Domain23Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7703,6 +8343,22 @@ impl AsFieldValue for Domain23Entity {
     }
 }
 
+impl TakeFieldValue for Domain23Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain23Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -7720,6 +8376,10 @@ impl FromValue for Domain23Entity {
             created_at: input_field(object, "Domain23Entity", "createdAt")?,
             updated_at: input_field(object, "Domain23Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7751,18 +8411,14 @@ impl TypedObject for Domain24Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7802,6 +8458,10 @@ impl FromValue for Domain24Connection {
             edges: input_field(object, "Domain24Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain24Edge`.
@@ -7829,16 +8489,13 @@ impl TypedObject for Domain24Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7876,6 +8533,10 @@ impl FromValue for Domain24Edge {
             cursor: input_field(object, "Domain24Edge", "cursor")?,
             node: input_field(object, "Domain24Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -7940,17 +8601,20 @@ impl TypedObject for Domain24Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -7978,6 +8642,22 @@ impl AsFieldValue for Domain24Entity {
     }
 }
 
+impl TakeFieldValue for Domain24Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain24Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -7995,6 +8675,10 @@ impl FromValue for Domain24Entity {
             created_at: input_field(object, "Domain24Entity", "createdAt")?,
             updated_at: input_field(object, "Domain24Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8026,18 +8710,14 @@ impl TypedObject for Domain2Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8077,6 +8757,10 @@ impl FromValue for Domain2Connection {
             edges: input_field(object, "Domain2Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain2Edge`.
@@ -8104,16 +8788,13 @@ impl TypedObject for Domain2Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8151,6 +8832,10 @@ impl FromValue for Domain2Edge {
             cursor: input_field(object, "Domain2Edge", "cursor")?,
             node: input_field(object, "Domain2Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8215,17 +8900,20 @@ impl TypedObject for Domain2Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8253,6 +8941,22 @@ impl AsFieldValue for Domain2Entity {
     }
 }
 
+impl TakeFieldValue for Domain2Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain2Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -8270,6 +8974,10 @@ impl FromValue for Domain2Entity {
             created_at: input_field(object, "Domain2Entity", "createdAt")?,
             updated_at: input_field(object, "Domain2Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8301,18 +9009,14 @@ impl TypedObject for Domain3Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8352,6 +9056,10 @@ impl FromValue for Domain3Connection {
             edges: input_field(object, "Domain3Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain3Edge`.
@@ -8379,16 +9087,13 @@ impl TypedObject for Domain3Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8426,6 +9131,10 @@ impl FromValue for Domain3Edge {
             cursor: input_field(object, "Domain3Edge", "cursor")?,
             node: input_field(object, "Domain3Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8490,17 +9199,20 @@ impl TypedObject for Domain3Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8528,6 +9240,22 @@ impl AsFieldValue for Domain3Entity {
     }
 }
 
+impl TakeFieldValue for Domain3Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain3Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -8545,6 +9273,10 @@ impl FromValue for Domain3Entity {
             created_at: input_field(object, "Domain3Entity", "createdAt")?,
             updated_at: input_field(object, "Domain3Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8576,18 +9308,14 @@ impl TypedObject for Domain4Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8627,6 +9355,10 @@ impl FromValue for Domain4Connection {
             edges: input_field(object, "Domain4Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain4Edge`.
@@ -8654,16 +9386,13 @@ impl TypedObject for Domain4Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8701,6 +9430,10 @@ impl FromValue for Domain4Edge {
             cursor: input_field(object, "Domain4Edge", "cursor")?,
             node: input_field(object, "Domain4Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8765,17 +9498,20 @@ impl TypedObject for Domain4Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8803,6 +9539,22 @@ impl AsFieldValue for Domain4Entity {
     }
 }
 
+impl TakeFieldValue for Domain4Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain4Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -8820,6 +9572,10 @@ impl FromValue for Domain4Entity {
             created_at: input_field(object, "Domain4Entity", "createdAt")?,
             updated_at: input_field(object, "Domain4Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -8851,18 +9607,14 @@ impl TypedObject for Domain5Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8902,6 +9654,10 @@ impl FromValue for Domain5Connection {
             edges: input_field(object, "Domain5Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain5Edge`.
@@ -8929,16 +9685,13 @@ impl TypedObject for Domain5Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -8976,6 +9729,10 @@ impl FromValue for Domain5Edge {
             cursor: input_field(object, "Domain5Edge", "cursor")?,
             node: input_field(object, "Domain5Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9040,17 +9797,20 @@ impl TypedObject for Domain5Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9078,6 +9838,22 @@ impl AsFieldValue for Domain5Entity {
     }
 }
 
+impl TakeFieldValue for Domain5Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain5Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -9095,6 +9871,10 @@ impl FromValue for Domain5Entity {
             created_at: input_field(object, "Domain5Entity", "createdAt")?,
             updated_at: input_field(object, "Domain5Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9126,18 +9906,14 @@ impl TypedObject for Domain6Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9177,6 +9953,10 @@ impl FromValue for Domain6Connection {
             edges: input_field(object, "Domain6Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain6Edge`.
@@ -9204,16 +9984,13 @@ impl TypedObject for Domain6Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9251,6 +10028,10 @@ impl FromValue for Domain6Edge {
             cursor: input_field(object, "Domain6Edge", "cursor")?,
             node: input_field(object, "Domain6Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9315,17 +10096,20 @@ impl TypedObject for Domain6Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9353,6 +10137,22 @@ impl AsFieldValue for Domain6Entity {
     }
 }
 
+impl TakeFieldValue for Domain6Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain6Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -9370,6 +10170,10 @@ impl FromValue for Domain6Entity {
             created_at: input_field(object, "Domain6Entity", "createdAt")?,
             updated_at: input_field(object, "Domain6Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9401,18 +10205,14 @@ impl TypedObject for Domain7Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9452,6 +10252,10 @@ impl FromValue for Domain7Connection {
             edges: input_field(object, "Domain7Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain7Edge`.
@@ -9479,16 +10283,13 @@ impl TypedObject for Domain7Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9526,6 +10327,10 @@ impl FromValue for Domain7Edge {
             cursor: input_field(object, "Domain7Edge", "cursor")?,
             node: input_field(object, "Domain7Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9590,17 +10395,20 @@ impl TypedObject for Domain7Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9628,6 +10436,22 @@ impl AsFieldValue for Domain7Entity {
     }
 }
 
+impl TakeFieldValue for Domain7Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain7Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -9645,6 +10469,10 @@ impl FromValue for Domain7Entity {
             created_at: input_field(object, "Domain7Entity", "createdAt")?,
             updated_at: input_field(object, "Domain7Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9676,18 +10504,14 @@ impl TypedObject for Domain8Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9727,6 +10551,10 @@ impl FromValue for Domain8Connection {
             edges: input_field(object, "Domain8Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain8Edge`.
@@ -9754,16 +10582,13 @@ impl TypedObject for Domain8Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9801,6 +10626,10 @@ impl FromValue for Domain8Edge {
             cursor: input_field(object, "Domain8Edge", "cursor")?,
             node: input_field(object, "Domain8Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9865,17 +10694,20 @@ impl TypedObject for Domain8Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -9903,6 +10735,22 @@ impl AsFieldValue for Domain8Entity {
     }
 }
 
+impl TakeFieldValue for Domain8Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain8Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -9920,6 +10768,10 @@ impl FromValue for Domain8Entity {
             created_at: input_field(object, "Domain8Entity", "createdAt")?,
             updated_at: input_field(object, "Domain8Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -9951,18 +10803,14 @@ impl TypedObject for Domain9Connection {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "totalCount" => Some(TakeFieldValue::take_field_value(&mut self.total_count)),
-            "pageInfo" => Some(AsFieldValue::as_field_value(&self.page_info).into_value()),
+            "pageInfo" => Some(TakeFieldValue::take_field_value(&mut self.page_info)),
             "edges" => Some(TakeFieldValue::take_field_value(&mut self.edges)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("totalCount"), AsFieldValue::as_field_value(&self.total_count).into_value());
-        map.insert(String::from("pageInfo"), AsFieldValue::as_field_value(&self.page_info).into_value());
-        map.insert(String::from("edges"), AsFieldValue::as_field_value(&self.edges).into_value());
-        map
+        __rt::typed_to_map(self, &["totalCount", "pageInfo", "edges"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -10002,6 +10850,10 @@ impl FromValue for Domain9Connection {
             edges: input_field(object, "Domain9Connection", "edges")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Domain9Edge`.
@@ -10029,16 +10881,13 @@ impl TypedObject for Domain9Edge {
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
             "cursor" => Some(TakeFieldValue::take_field_value(&mut self.cursor)),
-            "node" => Some(AsFieldValue::as_field_value(&self.node).into_value()),
+            "node" => Some(TakeFieldValue::take_field_value(&mut self.node)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("cursor"), AsFieldValue::as_field_value(&self.cursor).into_value());
-        map.insert(String::from("node"), AsFieldValue::as_field_value(&self.node).into_value());
-        map
+        __rt::typed_to_map(self, &["cursor", "node"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -10076,6 +10925,10 @@ impl FromValue for Domain9Edge {
             cursor: input_field(object, "Domain9Edge", "cursor")?,
             node: input_field(object, "Domain9Edge", "node")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -10140,17 +10993,20 @@ impl TypedObject for Domain9Entity {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(9);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("slug"), AsFieldValue::as_field_value(&self.slug).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("summary"), AsFieldValue::as_field_value(&self.summary).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("score"), AsFieldValue::as_field_value(&self.score).into_value());
-        map.insert(String::from("metadata"), AsFieldValue::as_field_value(&self.metadata).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map.insert(String::from("updatedAt"), AsFieldValue::as_field_value(&self.updated_at).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "slug",
+                "title",
+                "summary",
+                "status",
+                "score",
+                "metadata",
+                "createdAt",
+                "updatedAt",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -10178,6 +11034,22 @@ impl AsFieldValue for Domain9Entity {
     }
 }
 
+impl TakeFieldValue for Domain9Entity {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            slug: ::core::mem::take(&mut self.slug),
+            title: ::core::mem::take(&mut self.title),
+            summary: self.summary.take(),
+            status: self.status,
+            score: self.score,
+            metadata: self.metadata.take(),
+            created_at: ::core::mem::take(&mut self.created_at),
+            updated_at: ::core::mem::take(&mut self.updated_at),
+        }))
+    }
+}
+
 impl FromValue for Domain9Entity {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -10195,6 +11067,10 @@ impl FromValue for Domain9Entity {
             created_at: input_field(object, "Domain9Entity", "createdAt")?,
             updated_at: input_field(object, "Domain9Entity", "updatedAt")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -10237,12 +11113,7 @@ impl TypedObject for PageInfo {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(4);
-        map.insert(String::from("hasNextPage"), AsFieldValue::as_field_value(&self.has_next_page).into_value());
-        map.insert(String::from("hasPreviousPage"), AsFieldValue::as_field_value(&self.has_previous_page).into_value());
-        map.insert(String::from("startCursor"), AsFieldValue::as_field_value(&self.start_cursor).into_value());
-        map.insert(String::from("endCursor"), AsFieldValue::as_field_value(&self.end_cursor).into_value());
-        map
+        __rt::typed_to_map(self, &["hasNextPage", "hasPreviousPage", "startCursor", "endCursor"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -10270,6 +11141,17 @@ impl AsFieldValue for PageInfo {
     }
 }
 
+impl TakeFieldValue for PageInfo {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            has_next_page: self.has_next_page,
+            has_previous_page: self.has_previous_page,
+            start_cursor: self.start_cursor.take(),
+            end_cursor: self.end_cursor.take(),
+        }))
+    }
+}
+
 impl FromValue for PageInfo {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -10282,6 +11164,10 @@ impl FromValue for PageInfo {
             start_cursor: input_field(object, "PageInfo", "startCursor")?,
             end_cursor: input_field(object, "PageInfo", "endCursor")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -10529,8 +11415,7 @@ impl From<Domain9Entity> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Domain0Entity(v) => v.into_value(),
             Self::Domain10Entity(v) => v.into_value(),
             Self::Domain11Entity(v) => v.into_value(),
@@ -10556,8 +11441,7 @@ impl IntoValue for Node {
             Self::Domain7Entity(v) => v.into_value(),
             Self::Domain8Entity(v) => v.into_value(),
             Self::Domain9Entity(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -10600,7 +11484,7 @@ impl FromValue for Node {
             Some("Domain7Entity") => Domain7Entity::from_value(value).map(Self::Domain7Entity),
             Some("Domain8Entity") => Domain8Entity::from_value(value).map(Self::Domain8Entity),
             Some("Domain9Entity") => Domain9Entity::from_value(value).map(Self::Domain9Entity),
-            other => Err(unknown_abstract_type("Node", other)),
+            other => Err(__rt::unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -10620,10 +11504,19 @@ impl Domain0EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain0Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain0Entity"))
+        Err(__rt::missing_key("Domain0Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain0Entity"))
     }
 }
 
@@ -10638,10 +11531,19 @@ impl Domain10EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain10Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain10Entity"))
+        Err(__rt::missing_key("Domain10Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain10Entity"))
     }
 }
 
@@ -10656,10 +11558,19 @@ impl Domain11EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain11Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain11Entity"))
+        Err(__rt::missing_key("Domain11Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain11Entity"))
     }
 }
 
@@ -10674,10 +11585,19 @@ impl Domain12EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain12Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain12Entity"))
+        Err(__rt::missing_key("Domain12Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain12Entity"))
     }
 }
 
@@ -10692,10 +11612,19 @@ impl Domain13EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain13Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain13Entity"))
+        Err(__rt::missing_key("Domain13Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain13Entity"))
     }
 }
 
@@ -10710,10 +11639,19 @@ impl Domain14EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain14Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain14Entity"))
+        Err(__rt::missing_key("Domain14Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain14Entity"))
     }
 }
 
@@ -10728,10 +11666,19 @@ impl Domain15EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain15Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain15Entity"))
+        Err(__rt::missing_key("Domain15Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain15Entity"))
     }
 }
 
@@ -10746,10 +11693,19 @@ impl Domain16EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain16Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain16Entity"))
+        Err(__rt::missing_key("Domain16Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain16Entity"))
     }
 }
 
@@ -10764,10 +11720,19 @@ impl Domain17EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain17Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain17Entity"))
+        Err(__rt::missing_key("Domain17Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain17Entity"))
     }
 }
 
@@ -10782,10 +11747,19 @@ impl Domain18EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain18Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain18Entity"))
+        Err(__rt::missing_key("Domain18Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain18Entity"))
     }
 }
 
@@ -10800,10 +11774,19 @@ impl Domain19EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain19Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain19Entity"))
+        Err(__rt::missing_key("Domain19Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain19Entity"))
     }
 }
 
@@ -10818,10 +11801,19 @@ impl Domain1EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain1Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain1Entity"))
+        Err(__rt::missing_key("Domain1Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain1Entity"))
     }
 }
 
@@ -10836,10 +11828,19 @@ impl Domain20EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain20Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain20Entity"))
+        Err(__rt::missing_key("Domain20Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain20Entity"))
     }
 }
 
@@ -10854,10 +11855,19 @@ impl Domain21EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain21Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain21Entity"))
+        Err(__rt::missing_key("Domain21Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain21Entity"))
     }
 }
 
@@ -10872,10 +11882,19 @@ impl Domain22EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain22Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain22Entity"))
+        Err(__rt::missing_key("Domain22Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain22Entity"))
     }
 }
 
@@ -10890,10 +11909,19 @@ impl Domain23EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain23Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain23Entity"))
+        Err(__rt::missing_key("Domain23Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain23Entity"))
     }
 }
 
@@ -10908,10 +11936,19 @@ impl Domain24EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain24Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain24Entity"))
+        Err(__rt::missing_key("Domain24Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain24Entity"))
     }
 }
 
@@ -10926,10 +11963,19 @@ impl Domain2EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain2Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain2Entity"))
+        Err(__rt::missing_key("Domain2Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain2Entity"))
     }
 }
 
@@ -10944,10 +11990,19 @@ impl Domain3EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain3Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain3Entity"))
+        Err(__rt::missing_key("Domain3Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain3Entity"))
     }
 }
 
@@ -10962,10 +12017,19 @@ impl Domain4EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain4Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain4Entity"))
+        Err(__rt::missing_key("Domain4Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain4Entity"))
     }
 }
 
@@ -10980,10 +12044,19 @@ impl Domain5EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain5Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain5Entity"))
+        Err(__rt::missing_key("Domain5Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain5Entity"))
     }
 }
 
@@ -10998,10 +12071,19 @@ impl Domain6EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain6Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain6Entity"))
+        Err(__rt::missing_key("Domain6Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain6Entity"))
     }
 }
 
@@ -11016,10 +12098,19 @@ impl Domain7EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain7Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain7Entity"))
+        Err(__rt::missing_key("Domain7Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain7Entity"))
     }
 }
 
@@ -11034,10 +12125,19 @@ impl Domain8EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain8Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain8Entity"))
+        Err(__rt::missing_key("Domain8Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain8Entity"))
     }
 }
 
@@ -11052,10 +12152,19 @@ impl Domain9EntityKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Domain9Entity", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Domain9Entity"))
+        Err(__rt::missing_key("Domain9Entity"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Domain9Entity"))
     }
 }
 
@@ -14694,7 +15803,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain0Entity", move |ctx, representation| {
-            let key = Domain0EntityKey::from_representation(&representation)?;
+            let key = Domain0EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14721,7 +15830,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain10Entity", move |ctx, representation| {
-            let key = Domain10EntityKey::from_representation(&representation)?;
+            let key = Domain10EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14748,7 +15857,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain11Entity", move |ctx, representation| {
-            let key = Domain11EntityKey::from_representation(&representation)?;
+            let key = Domain11EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14775,7 +15884,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain12Entity", move |ctx, representation| {
-            let key = Domain12EntityKey::from_representation(&representation)?;
+            let key = Domain12EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14802,7 +15911,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain13Entity", move |ctx, representation| {
-            let key = Domain13EntityKey::from_representation(&representation)?;
+            let key = Domain13EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14829,7 +15938,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain14Entity", move |ctx, representation| {
-            let key = Domain14EntityKey::from_representation(&representation)?;
+            let key = Domain14EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14856,7 +15965,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain15Entity", move |ctx, representation| {
-            let key = Domain15EntityKey::from_representation(&representation)?;
+            let key = Domain15EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14883,7 +15992,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain16Entity", move |ctx, representation| {
-            let key = Domain16EntityKey::from_representation(&representation)?;
+            let key = Domain16EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14910,7 +16019,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain17Entity", move |ctx, representation| {
-            let key = Domain17EntityKey::from_representation(&representation)?;
+            let key = Domain17EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14937,7 +16046,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain18Entity", move |ctx, representation| {
-            let key = Domain18EntityKey::from_representation(&representation)?;
+            let key = Domain18EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14964,7 +16073,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain19Entity", move |ctx, representation| {
-            let key = Domain19EntityKey::from_representation(&representation)?;
+            let key = Domain19EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -14991,7 +16100,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain1Entity", move |ctx, representation| {
-            let key = Domain1EntityKey::from_representation(&representation)?;
+            let key = Domain1EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15018,7 +16127,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain20Entity", move |ctx, representation| {
-            let key = Domain20EntityKey::from_representation(&representation)?;
+            let key = Domain20EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15045,7 +16154,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain21Entity", move |ctx, representation| {
-            let key = Domain21EntityKey::from_representation(&representation)?;
+            let key = Domain21EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15072,7 +16181,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain22Entity", move |ctx, representation| {
-            let key = Domain22EntityKey::from_representation(&representation)?;
+            let key = Domain22EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15099,7 +16208,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain23Entity", move |ctx, representation| {
-            let key = Domain23EntityKey::from_representation(&representation)?;
+            let key = Domain23EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15126,7 +16235,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain24Entity", move |ctx, representation| {
-            let key = Domain24EntityKey::from_representation(&representation)?;
+            let key = Domain24EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15153,7 +16262,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain2Entity", move |ctx, representation| {
-            let key = Domain2EntityKey::from_representation(&representation)?;
+            let key = Domain2EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15180,7 +16289,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain3Entity", move |ctx, representation| {
-            let key = Domain3EntityKey::from_representation(&representation)?;
+            let key = Domain3EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15207,7 +16316,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain4Entity", move |ctx, representation| {
-            let key = Domain4EntityKey::from_representation(&representation)?;
+            let key = Domain4EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15234,7 +16343,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain5Entity", move |ctx, representation| {
-            let key = Domain5EntityKey::from_representation(&representation)?;
+            let key = Domain5EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15261,7 +16370,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain6Entity", move |ctx, representation| {
-            let key = Domain6EntityKey::from_representation(&representation)?;
+            let key = Domain6EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15288,7 +16397,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain7Entity", move |ctx, representation| {
-            let key = Domain7EntityKey::from_representation(&representation)?;
+            let key = Domain7EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15315,7 +16424,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain8Entity", move |ctx, representation| {
-            let key = Domain8EntityKey::from_representation(&representation)?;
+            let key = Domain8EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15342,7 +16451,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Domain9Entity", move |ctx, representation| {
-            let key = Domain9EntityKey::from_representation(&representation)?;
+            let key = Domain9EntityKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -15620,47 +16729,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_domain9_entity_entity(Arc::clone(&resolvers)))
             .register(register_query(resolvers))
     }
-}
-
-/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
-fn with_typename(value: Value, typename: &str) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.insert("__typename".to_owned(), Value::from(typename));
-            Value::Object(object)
-        }
-        other => other,
-    }
-}
-
-/// The error for an interface or union value whose `__typename` is not a member.
-#[cold]
-fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
-    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
-}
-
-/// The error for a `@oneOf` input object without exactly one field set.
-fn one_of_error(type_name: &str) -> Error {
-    Error::new(format!("exactly one field of {type_name} must be set"))
-        .with_code(codes::BAD_USER_INPUT)
 }
