@@ -34,7 +34,7 @@ TLA+ specifications for the state machines in `artemis-parser`.
 - [`StringScan.tla`](StringScan.tla) models one single-line string literal in
   `Lexer::lex_string_slow`: a `StringScan` value (Clean, or Poisoned holding the
   first error) driven by the pure table `string_scan_transition` over the events
-  Error (bad escape or control character), Close and End (line terminator, `\`
+  Error (bad escape), Close and End (line terminator, `\`
   at end of line, end of input). It checks that a literal is a `String` token
   iff it has no error, that it reports its first error, that at most one error
   is built per literal, and that the scan finishes. Pinned by
@@ -105,8 +105,8 @@ result.
 states). `Nesting.tla`: `MaxLen = 5`, `MaxDepthLimit = 2` (7,973 states). The
 as-is models must list `WorkBoundedByStored`, `FailureIsVisible` and
 `AbortIsVisible` (Diagnostics) and `OneErrorBuilt` (StringScan); the fixed ones
-list only probes. All six probes in `Diagnostics.cfg`, `StringScan.cfg` and
-five in `Nesting.cfg` must appear.
+list only probes. All six probes in `Diagnostics.cfg` and
+five in `StringScan.cfg` and `Nesting.cfg` must appear.
 
 ## Rerun when
 
@@ -146,5 +146,5 @@ five in `Nesting.cfg` must appear.
   `error_unexpected`, the most common one, returns early when the list is full.
 - `parse_string_value`'s decode error is built before the cap check; it cannot
   happen for a token the lexer accepted.
-- The block string scanner (`lex_block_string_error`) already builds only its
-  first error and is not modeled separately.
+- The block string scanner accepts every `SourceCharacter` and can only fail
+  with an unterminated block string at EOF, so it is not modeled separately.
