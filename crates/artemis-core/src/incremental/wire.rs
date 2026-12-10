@@ -322,8 +322,8 @@ impl IncrementalParts {
 
     /// Serialize this payload's incremental keys, each preceded by a comma
     /// unless `first`.
-    pub(crate) fn write_json<O: JsonOut>(&self, sink: &mut JsonSink<O>, mut first: bool) {
-        let mut sep = |sink: &mut JsonSink<O>| {
+    pub(crate) fn write_json<O: JsonOut>(&self, sink: &mut JsonSink<'_, O>, mut first: bool) {
+        let mut sep = |sink: &mut JsonSink<'_, O>| {
             if !first {
                 sink.push_ascii(b',');
             }
@@ -413,7 +413,7 @@ impl IncrementalParts {
     }
 }
 
-fn write_path<O: JsonOut>(sink: &mut JsonSink<O>, path: &[PathSegment]) {
+fn write_path<O: JsonOut>(sink: &mut JsonSink<'_, O>, path: &[PathSegment]) {
     sink.push_ascii(b'[');
     for (i, seg) in path.iter().enumerate() {
         if i > 0 {
@@ -427,7 +427,7 @@ fn write_path<O: JsonOut>(sink: &mut JsonSink<O>, path: &[PathSegment]) {
     sink.push_ascii(b']');
 }
 
-fn write_errors<O: JsonOut>(sink: &mut JsonSink<O>, errors: &[GraphQLError]) {
+fn write_errors<O: JsonOut>(sink: &mut JsonSink<'_, O>, errors: &[GraphQLError]) {
     if errors.is_empty() {
         return;
     }

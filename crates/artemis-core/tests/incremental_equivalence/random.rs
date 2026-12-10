@@ -935,12 +935,12 @@ fn value_reductions(v: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     match v {
         Value::Object(map) => {
-            for (k, _) in map.iter() {
+            for (k, _) in map {
                 let mut m = map.clone();
                 m.shift_remove(k);
                 out.push(Value::Object(m));
             }
-            for (k, child) in map.iter() {
+            for (k, child) in map {
                 for r in value_reductions(child) {
                     let mut m = map.clone();
                     m.insert(k.clone(), r);

@@ -549,7 +549,7 @@ impl Schema {
     /// Look up any named type in the schema (including built-ins and introspection types).
     #[inline]
     pub fn type_def(&self, name: &str) -> Option<&TypeDef> {
-        self.types.get(name)
+        self.types.get_str(name)
     }
 
     /// Look up a named type together with its stable index in `self.types`.
@@ -582,7 +582,7 @@ impl Schema {
     /// Look up a directive definition by name.
     #[inline]
     pub fn directive(&self, name: &str) -> Option<&DirectiveDef> {
-        self.directives.get(name)
+        self.directives.get_str(name)
     }
 
     /// All directive definitions in the schema.
@@ -809,7 +809,7 @@ impl Schema {
                 }
             }
         }
-        parent_type.fields.get(field_name)
+        parent_type.fields.get_str(field_name)
     }
 }
 
