@@ -308,8 +308,8 @@ struct CachedFieldMeta {
     return_type: StrId,
 }
 
-const FIELD_CACHE_BITS: u32 = 6;
-const FIELD_CACHE_SIZE: usize = 1 << FIELD_CACHE_BITS;
+const FIELD_CACHE_SET_BITS: u32 = 4;
+const FIELD_CACHE_SETS: usize = 1 << FIELD_CACHE_SET_BITS;
 
 /// Arena-backed `Trace.Node` tree accumulated during a single traced request.
 struct TraceTree {
@@ -319,9 +319,10 @@ struct TraceTree {
     /// Lazily populated only when a wide parent (>= 16 children) sees a lookup
     /// that misses both `last_child` and sequential-index fast paths.
     child_index: Option<HashMap<(u32, NodeId), u32>>,
-    /// Direct-mapped cache avoiding repeated `StringTable::intern` and
-    /// `TypeRef` formatting for the same schema field across list/entity items.
-    field_cache: [CachedFieldMeta; FIELD_CACHE_SIZE],
+    /// 2-way set-associative cache (16 sets x 2 ways = 32 entries) avoiding
+    /// repeated `StringTable::intern` and `TypeRef` formatting for the same
+    /// schema field across list/entity items without direct-mapped thrashing.
+    field_cache: [[CachedFieldMeta; 2]; FIELD_CACHE_SETS],
     /// Most recently started field node, used as an O(depth) hint in
     /// `end_field` so synchronous fields avoid re-walking from root.
     last_started: u32,
@@ -336,7 +337,7 @@ impl TraceTree {
             strings: StringTable::new(),
             errors: Vec::new(),
             child_index: None,
-            field_cache: [CachedFieldMeta::default(); FIELD_CACHE_SIZE],
+            field_cache: [[CachedFieldMeta::default(); 2]; FIELD_CACHE_SETS],
             last_started: NONE,
         }
     }
@@ -351,24 +352,46 @@ impl TraceTree {
         return_type: &TypeRef,
     ) -> CachedFieldMeta {
         // Fibonacci multiplicative mix spreads aligned `FieldDef`/`ObjectType`
-        // pointers uniformly across all 64 direct-mapped slots.
+        // pointers uniformly across all 16 2-way sets. Within a single request
+        // `&Schema` (and `&'static FieldDef` for introspection fields) is
+        // immovable, so `(parent_ptr, field_ptr)` uniquely identifies the field
+        // and non-zero `field_ptr` distinguishes populated slots from empty.
         #[allow(clippy::cast_possible_truncation)]
         const FIB_MUL: usize = if usize::BITS == 64 {
             0x9E37_79B9_7F4A_7C15_u64 as usize
         } else {
             0x9E37_79B9_u32 as usize
         };
-        let slot_idx = (field_ptr ^ parent_ptr.rotate_left(17)).wrapping_mul(FIB_MUL)
-            >> (usize::BITS - FIELD_CACHE_BITS);
-        let entry = self.field_cache[slot_idx];
-        if entry.field_ptr == field_ptr
-            && entry.parent_ptr == parent_ptr
-            && !entry.field_name.is_empty()
-            && str_eq(self.strings.get(entry.parent_type), parent_type)
-            && str_eq(self.strings.get(entry.field_name), field_name)
-        {
-            return entry;
+        let set_idx = (field_ptr ^ parent_ptr.rotate_left(17)).wrapping_mul(FIB_MUL)
+            >> (usize::BITS - FIELD_CACHE_SET_BITS);
+        let set = &self.field_cache[set_idx];
+        if set[0].field_ptr == field_ptr && set[0].parent_ptr == parent_ptr {
+            return set[0];
         }
+        if set[1].field_ptr == field_ptr && set[1].parent_ptr == parent_ptr {
+            return set[1];
+        }
+        self.resolve_field_meta_miss(
+            set_idx,
+            parent_ptr,
+            field_ptr,
+            parent_type,
+            field_name,
+            return_type,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_field_meta_miss(
+        &mut self,
+        set_idx: usize,
+        parent_ptr: usize,
+        field_ptr: usize,
+        parent_type: &str,
+        field_name: &str,
+        return_type: &TypeRef,
+    ) -> CachedFieldMeta {
         let meta = CachedFieldMeta {
             parent_ptr,
             field_ptr,
@@ -376,7 +399,9 @@ impl TraceTree {
             field_name: self.strings.intern(field_name),
             return_type: self.strings.intern_type_ref(return_type),
         };
-        self.field_cache[slot_idx] = meta;
+        let set = &mut self.field_cache[set_idx];
+        set[1] = set[0];
+        set[0] = meta;
         meta
     }
 
