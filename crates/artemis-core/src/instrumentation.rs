@@ -1905,7 +1905,13 @@ pub struct NextField<'a> {
 
 impl<'a> NextField<'a> {
     /// Invoke the next field wrapper or the underlying field resolver.
+    #[inline]
     pub fn resolve(self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a> {
+        if self.instrumentations.len() <= 64
+            && (self.index >= 64 || (self.field_mask & (!0u64 << self.index)) == 0)
+        {
+            return self.base.resolve(ctx);
+        }
         run_field_layer(
             self.instrumentations,
             self.states,
@@ -2816,6 +2822,43 @@ fn run_field_layer_split<'a>(
     let total = instrumentations.len();
     if idx >= total {
         return (base.resolve(ctx), None);
+    }
+
+    if field_cb_mask == 0 && total <= 64 {
+        let parent_type = ctx.resolve.parent_type;
+        let field_def = ctx.resolve.field_def;
+        let has_custom_resolver = ctx.has_custom_resolver;
+        let depth = field_depth_of_path(ctx.resolve.path);
+        loop {
+            let inst = &instrumentations[idx];
+            if let Some(wrapper) = inst
+                .field_wrapper()
+                .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+            {
+                ctx.request_state = states.get(idx);
+                let next = NextField {
+                    instrumentations,
+                    states,
+                    index: idx + 1,
+                    field_mask,
+                    field_cb_mask: 0,
+                    location,
+                    base,
+                };
+                return (wrapper.wrap_field(ctx, next), None);
+            }
+            let next_idx = next_slot_with_phase(
+                instrumentations,
+                states,
+                field_mask,
+                idx + 1,
+                InstrumentationPhases::FIELD,
+            );
+            if next_idx >= total {
+                return (base.resolve(ctx), None);
+            }
+            idx = next_idx;
+        }
     }
 
     let execution_id = ctx.execution_id;
