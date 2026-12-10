@@ -296,3 +296,126 @@ fn overlapping_field_errors_are_reported_in_document_order() {
     assert!(first[1].contains("\"y\""), "{first:?}");
     assert!(first[2].contains("\"z\""), "{first:?}");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn error_order_is_independent_of_parent_representation() {
+    let sdl = r"
+        type Query {
+            linearObj: Wrapper
+            sharedObj: Wrapper
+            uniqueObj: Wrapper
+            hashedObj: Wrapper
+            linearList: Wrapper
+            sharedList: Wrapper
+        }
+        type Wrapper {
+            child: Child
+            children: [Child]
+        }
+        type Child {
+            id: ID!
+            f0: String
+            f3: [Int]
+        }
+    ";
+
+    let linear_child_json = r#"{"id": null, "f0": "ok"}"#;
+    let linear_wrapper_obj = Value::from_json(&format!(r#"{{"child": {linear_child_json}}}"#))
+        .expect("valid linear wrapper");
+    let shared_child = Value::object([("id", Value::Null), ("f0", Value::from("ok"))]);
+    let shared_wrapper_obj = Arc::new(Value::object([("child", shared_child.clone())]));
+
+    let mut hashed_pairs: Vec<(String, Value)> = (0..14)
+        .map(|i| (format!("extra_{i}"), Value::Int(i)))
+        .collect();
+    hashed_pairs.push(("child".to_owned(), shared_child.clone()));
+    let hashed_wrapper_obj = Arc::new(Value::object(hashed_pairs));
+
+    let linear_wrapper_list =
+        Value::from_json(&format!(r#"{{"children": [{linear_child_json}]}}"#))
+            .expect("valid linear list wrapper");
+    let shared_wrapper_list = Arc::new(Value::object([(
+        "children",
+        Value::List(vec![shared_child]),
+    )]));
+
+    let shared_obj_clone = Arc::clone(&shared_wrapper_obj);
+    let hashed_obj_clone = Arc::clone(&hashed_wrapper_obj);
+    let shared_list_clone = Arc::clone(&shared_wrapper_list);
+
+    let schema = SchemaBuilder::new()
+        .add_sdl(sdl)
+        .sync_resolver("Query", "linearObj", move |_| Ok(linear_wrapper_obj.clone()))
+        .sync_resolver("Query", "sharedObj", move |_| {
+            Ok((*shared_obj_clone).clone())
+        })
+        .sync_resolver("Query", "uniqueObj", |_| {
+            Ok(Value::object([(
+                "child",
+                Value::object([("id", Value::Null), ("f0", Value::from("ok"))]),
+            )]))
+        })
+        .sync_resolver("Query", "hashedObj", move |_| {
+            Ok((*hashed_obj_clone).clone())
+        })
+        .sync_resolver("Query", "linearList", move |_| {
+            Ok(linear_wrapper_list.clone())
+        })
+        .sync_resolver("Query", "sharedList", move |_| {
+            Ok((*shared_list_clone).clone())
+        })
+        // Resolver-backed non-iterable `f3` for `[Int]`.
+        .sync_resolver("Child", "f3", |_| Ok(Value::Int(42)))
+        .build()
+        .unwrap();
+
+    // Nested object under parent: compare Linear, shared SharedSlice, unique SharedSlice, Hashed.
+    let mut obj_baseline = None;
+    for field in ["linearObj", "sharedObj", "uniqueObj", "hashedObj"] {
+        let query = format!("{{ w: {field} {{ child {{ id f0 f3 }} }} }}");
+        let resp = execute(&schema, ExecutionRequest::new(query)).await;
+        assert_eq!(resp.errors.len(), 2, "{field}: {:?}", resp.errors);
+        assert!(
+            resp.errors[0].message.contains("Expected Iterable"),
+            "{field}: expected f3 error first (matching Linear), got {:?}",
+            resp.errors
+        );
+        assert!(
+            resp.errors[1]
+                .message
+                .contains("Cannot return null for non-nullable field Child.id"),
+            "{field}: expected id error second, got {:?}",
+            resp.errors
+        );
+        match &obj_baseline {
+            None => obj_baseline = Some((resp.data, resp.errors)),
+            Some((data, errors)) => {
+                assert_eq!(&resp.data, data, "{field} data mismatch");
+                assert_eq!(&resp.errors, errors, "{field} errors mismatch");
+            }
+        }
+    }
+
+    // Nested list under parent: compare Linear vs shared SharedSlice.
+    let linear_list_resp = execute(
+        &schema,
+        ExecutionRequest::new("{ w: linearList { children { id f0 f3 } } }"),
+    )
+    .await;
+    let shared_list_resp = execute(
+        &schema,
+        ExecutionRequest::new("{ w: sharedList { children { id f0 f3 } } }"),
+    )
+    .await;
+    assert_eq!(linear_list_resp.errors.len(), 2);
+    assert!(
+        linear_list_resp.errors[0]
+            .message
+            .contains("Expected Iterable"),
+        "expected f3 error first, got {:?}",
+        linear_list_resp.errors
+    );
+    assert_eq!(shared_list_resp.data, linear_list_resp.data);
+    assert_eq!(shared_list_resp.errors, linear_list_resp.errors);
+}

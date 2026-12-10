@@ -9,9 +9,10 @@
 //! avoids per-field heap allocations.
 
 use std::borrow::Borrow;
+use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::{Arc, OnceLock};
 
 /// Small-map linear scan threshold before allocating a hash index.
 pub(crate) const INDEX_THRESHOLD: usize = 12;
@@ -68,21 +69,29 @@ impl HashIndex {
 struct HashedMap<K, V> {
     entries: Vec<(K, V)>,
     index: HashIndex,
+    seed: u64,
+    secret: u64,
 }
 
 impl<K: Eq + Hash, V> HashedMap<K, V> {
     fn from_entries(entries: Vec<(K, V)>) -> Self {
+        let [seed, secret] = process_secret();
         let mut index = HashIndex::with_capacity(entries.capacity().max(entries.len()));
         for (i, (k, _)) in entries.iter().enumerate() {
-            index.insert_slot(hash_key(k), i);
+            index.insert_slot(hash_key(k, seed, secret), i);
         }
-        Self { entries, index }
+        Self {
+            entries,
+            index,
+            seed,
+            secret,
+        }
     }
 
     fn rebuild_index(&mut self) {
         let mut table = HashIndex::with_capacity(self.entries.capacity().max(self.entries.len()));
         for (i, (k, _)) in self.entries.iter().enumerate() {
-            table.insert_slot(hash_key(k), i);
+            table.insert_slot(hash_key(k, self.seed, self.secret), i);
         }
         self.index = table;
     }
@@ -94,7 +103,7 @@ impl<K: Eq + Hash, V> HashedMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let h = hash_key(key);
+        let h = hash_key(key, self.seed, self.secret);
         let mut pos = (h as usize) & self.index.mask;
         loop {
             let (slot_h, idx) = self.index.slots[pos];
@@ -241,65 +250,154 @@ fn fast_str_eq_long(ab: &[u8], bb: &[u8]) -> bool {
     ab == bb
 }
 
-/// Deterministic, fast word-at-a-time 64-bit hash used only for the internal
-/// bucket index. Exact equality is always verified against `entries[idx].0`,
-/// so collisions are benign.
+/// Per-process random seed and odd multiplier derived once from `RandomState`.
 #[inline]
-fn hash_key<Q: Hash + ?Sized>(key: &Q) -> u64 {
-    let mut hasher = FastHasher(0);
+fn process_secret() -> [u64; 2] {
+    static SECRET: OnceLock<[u64; 2]> = OnceLock::new();
+    *SECRET.get_or_init(|| {
+        let state = RandomState::new();
+        let s0 = state.hash_one(0x517c_c1b7_2722_0a95_u64);
+        let s1 = state.hash_one(0x94d0_49bb_1331_11eb_u64) | 1;
+        [s0, s1]
+    })
+}
+
+/// Fast, seeded word-at-a-time 64-bit hash used only for the internal bucket
+/// index. Iteration order always follows `entries`, never hash order.
+#[inline]
+fn hash_key<Q: Hash + ?Sized>(key: &Q, seed: u64, secret: u64) -> u64 {
+    let mut hasher = FastHasher {
+        state: seed,
+        secret,
+    };
     key.hash(&mut hasher);
     hasher.finish()
 }
 
-struct FastHasher(u64);
+struct FastHasher {
+    state: u64,
+    secret: u64,
+}
 
-const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+const LEN_MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline]
+const fn folded_mul(a: u64, b: u64) -> u64 {
+    let wide = (a as u128).wrapping_mul(b as u128);
+    #[allow(clippy::cast_possible_truncation)]
+    let lo = wide as u64;
+    let hi = (wide >> 64) as u64;
+    lo ^ hi
+}
 
 impl FastHasher {
     #[inline]
-    fn add_word(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    fn mix_u64(&mut self, word: u64) {
+        self.state = folded_mul(self.state ^ word, self.secret);
     }
 }
 
 impl Hasher for FastHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        self.state
     }
 
     #[inline]
-    fn write(&mut self, mut bytes: &[u8]) {
-        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
-            self.add_word(u64::from_ne_bytes(*chunk));
-            bytes = rest;
-        }
-        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
-            self.add_word(u64::from(u32::from_ne_bytes(*chunk)));
-            bytes = rest;
-        }
-        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
-            self.add_word(u64::from(u16::from_ne_bytes(*chunk)));
-            bytes = rest;
-        }
-        if let Some(&b) = bytes.first() {
-            self.add_word(u64::from(b));
+    fn write(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        self.mix_u64((len as u64).wrapping_mul(LEN_MIX));
+
+        if len >= 8 {
+            let (words, rest) = bytes.as_chunks::<8>();
+            for &word in words {
+                self.mix_u64(u64::from_ne_bytes(word));
+            }
+            if !rest.is_empty() {
+                let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
+                self.mix_u64(tail);
+            }
+        } else if len >= 4 {
+            let head = u32::from_ne_bytes(bytes[..4].try_into().expect("head 4 bytes"));
+            let tail = u32::from_ne_bytes(bytes[len - 4..].try_into().expect("tail 4 bytes"));
+            let word = u64::from(head) | (u64::from(tail) << 32);
+            self.mix_u64(word);
+        } else if len > 0 {
+            let word = u64::from(bytes[0])
+                | (u64::from(bytes[len >> 1]) << 8)
+                | (u64::from(bytes[len - 1]) << 16);
+            self.mix_u64(word);
         }
     }
 
     #[inline]
     fn write_u8(&mut self, i: u8) {
-        self.add_word(u64::from(i));
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix_u64(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix_u64(u64::from(i));
     }
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.add_word(i);
+        self.mix_u64(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        #[allow(clippy::cast_possible_truncation)]
+        let lo = i as u64;
+        let hi = (i >> 64) as u64;
+        self.mix_u64(lo);
+        self.mix_u64(hi);
     }
 
     #[inline]
     fn write_usize(&mut self, i: usize) {
-        self.add_word(i as u64);
+        self.mix_u64(i as u64);
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn write_i8(&mut self, i: i8) {
+        self.mix_u64(u64::from(i as u8));
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn write_i16(&mut self, i: i16) {
+        self.mix_u64(u64::from(i as u16));
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn write_i32(&mut self, i: i32) {
+        self.mix_u64(u64::from(i as u32));
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn write_i64(&mut self, i: i64) {
+        self.mix_u64(i as u64);
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn write_i128(&mut self, i: i128) {
+        self.write_u128(i as u128);
+    }
+
+    #[inline]
+    #[allow(clippy::cast_sign_loss)]
+    fn write_isize(&mut self, i: isize) {
+        self.mix_u64(i as usize as u64);
     }
 }
 
@@ -506,8 +604,17 @@ impl<K, V> OrderedMap<K, V> {
         }
     }
 
+    /// Return `true` if cloning this map is an O(1) `Arc::clone` with zero
+    /// heap allocation (`SharedSlice` or `Projected`).
+    #[inline]
+    pub(crate) const fn is_shared_or_projected(&self) -> bool {
+        matches!(
+            self.repr,
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. }
+        )
+    }
+
     /// Construct a contiguous shared slice view over `data[start..end]`.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn from_shared_slice(data: Arc<[(K, V)]>, start: u32, end: u32) -> Self {
         debug_assert!(start <= end && (end as usize) <= data.len());
@@ -518,7 +625,6 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// Construct an inline zero-copy projection over `data`.
-    #[cfg(test)]
     #[inline]
     pub(crate) fn from_projected(
         data: Arc<[(K, V)]>,
@@ -653,7 +759,9 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
     pub(crate) fn as_mut_slice(&mut self) -> &mut [(K, V)] {
         let needs_materialize = match &self.repr {
             MapRepr::Linear(_) | MapRepr::Hashed(_) => false,
-            MapRepr::SharedSlice { data, .. } => Arc::strong_count(data) > 1,
+            MapRepr::SharedSlice { data, .. } => {
+                Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0
+            }
             MapRepr::Projected { .. } => true,
         };
         if needs_materialize {
@@ -665,7 +773,8 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
             MapRepr::SharedSlice { data, start, end } => {
                 let s = *start as usize;
                 let e = *end as usize;
-                let slice = Arc::get_mut(data).expect("strong_count == 1 checked above");
+                let slice =
+                    Arc::get_mut(data).expect("unique Arc (strong == 1, weak == 0) checked above");
                 &mut slice[s..e]
             }
             MapRepr::Projected { .. } => unreachable!(),
@@ -952,7 +1061,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                 None
             }
             MapRepr::Hashed(h) => {
-                let hash = hash_key(&key);
+                let hash = hash_key(&key, h.seed, h.secret);
                 let mut slot = (hash as usize) & h.index.mask;
                 loop {
                     let (slot_h, idx) = h.index.slots[slot];
@@ -1017,7 +1126,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
             }
             MapRepr::Hashed(h) => {
                 let pos = h.entries.len();
-                let hash = hash_key(&key);
+                let hash = hash_key(&key, h.seed, h.secret);
                 h.entries.push((key, value));
                 if h.index.needs_grow(h.entries.len()) {
                     h.rebuild_index();
@@ -1183,7 +1292,7 @@ impl<V> OrderedMap<String, V> {
                 None
             }
             MapRepr::Hashed(h) => {
-                let hash = hash_key(key);
+                let hash = hash_key(key, h.seed, h.secret);
                 let mut pos = (hash as usize) & h.index.mask;
                 loop {
                     let (slot_h, idx) = h.index.slots[pos];
@@ -1279,7 +1388,7 @@ mod tests {
                     .collect();
                 assert_eq!(occupied.len(), h.entries.len());
                 for (i, (k, _)) in h.entries.iter().enumerate() {
-                    let hash = hash_key(k);
+                    let hash = hash_key(k, h.seed, h.secret);
                     assert!(
                         occupied.contains(&(hash, i)),
                         "entry index {i} missing from hash table"
@@ -1419,5 +1528,640 @@ mod tests {
         assert_eq!(mutated.shift_remove("a"), Some(1));
         assert_eq!(mutated.len(), 2);
         assert_eq!(projected.len(), 3);
+    }
+
+    #[test]
+    fn as_mut_slice_materializes_without_panicking_when_weak_ref_exists() {
+        let data: Arc<[(String, i32)]> = Arc::from([("a".to_owned(), 1), ("b".to_owned(), 2)]);
+        let weak = Arc::downgrade(&data);
+        let mut map = OrderedMap::from_shared_slice(data, 0, 2);
+        assert!(weak.upgrade().is_some());
+
+        let slice = map.as_mut_slice();
+        assert_eq!(slice.len(), 2);
+        slice[0].1 = 99;
+
+        assert_eq!(map.get("a"), Some(&99));
+        assert_eq!(map.get("b"), Some(&2));
+        assert!(matches!(map.repr, MapRepr::Linear(_)));
+        assert!(weak.upgrade().is_none());
+    }
+
+    /// Return `(total_probes, max_probe)` across all entries in `Hashed` mode,
+    /// where a direct hit on the first slot counts as 1 probe.
+    fn hash_probe_stats<K: Eq + Hash, V>(map: &OrderedMap<K, V>) -> Option<(usize, usize)> {
+        let MapRepr::Hashed(h) = &map.repr else {
+            return None;
+        };
+        let mut total = 0usize;
+        let mut max_probe = 0usize;
+        for (expected_idx, (k, _)) in h.entries.iter().enumerate() {
+            let hash = hash_key(k, h.seed, h.secret);
+            #[allow(clippy::cast_possible_truncation)]
+            let mut pos = (hash as usize) & h.index.mask;
+            let mut probes = 0usize;
+            loop {
+                probes += 1;
+                let (slot_h, idx) = h.index.slots[pos];
+                assert_ne!(idx, EMPTY_SLOT, "entry missing from hash index");
+                if slot_h == hash && idx == expected_idx {
+                    break;
+                }
+                pos = (pos + 1) & h.index.mask;
+            }
+            total += probes;
+            max_probe = max_probe.max(probes);
+        }
+        Some((total, max_probe))
+    }
+
+    /// Reproduce the pre-fix unseeded Fx-style hash function for `&str`.
+    fn legacy_unseeded_fx_hash(s: &str) -> u64 {
+        const LEGACY_FX_K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = 0u64;
+        let mut bytes = s.as_bytes();
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*chunk)).wrapping_mul(LEGACY_FX_K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            h = (h.rotate_left(5) ^ u64::from(u32::from_ne_bytes(*chunk)))
+                .wrapping_mul(LEGACY_FX_K);
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            h = (h.rotate_left(5) ^ u64::from(u16::from_ne_bytes(*chunk)))
+                .wrapping_mul(LEGACY_FX_K);
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(LEGACY_FX_K);
+        }
+        // `str::hash` writes a trailing `0xff` discriminator.
+        (h.rotate_left(5) ^ 0xff).wrapping_mul(LEGACY_FX_K)
+    }
+
+    /// Build `count` distinct 16-byte ASCII keys that all collide on all 64 bits
+    /// of [`legacy_unseeded_fx_hash`].
+    fn build_legacy_colliding_keys(count: usize) -> Vec<String> {
+        const LEGACY_FX_K: u64 = 0x517c_c1b7_2722_0a95;
+        const TARGET_XOR: u64 = 0x4142_4344_4546_4748;
+        let mut keys = Vec::with_capacity(count);
+        let mut n = 0u64;
+        while keys.len() < count {
+            // 8 ASCII hex digits in `w0` -> guaranteed printable ASCII, distinct per `n`.
+            let mut b0 = [0u8; 8];
+            let mut tmp = n;
+            for byte in &mut b0 {
+                let nibble = (tmp & 0xf) as u8;
+                *byte = if nibble < 10 {
+                    b'0' + nibble
+                } else {
+                    b'a' + (nibble - 10)
+                };
+                tmp >>= 4;
+            }
+            n += 1;
+            let w0 = u64::from_ne_bytes(b0);
+            let h1 = w0.wrapping_mul(LEGACY_FX_K);
+            let w1 = h1.rotate_left(5) ^ TARGET_XOR;
+            // Accept any 8-byte ASCII `w1` (all bytes < 0x80) so it is valid UTF-8.
+            if (w1 & 0x8080_8080_8080_8080) != 0 {
+                continue;
+            }
+            let b1 = w1.to_ne_bytes();
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&b0);
+            key[8..].copy_from_slice(&b1);
+            keys.push(String::from_utf8(key.to_vec()).expect("pure ASCII"));
+        }
+        keys
+    }
+
+    #[test]
+    fn ordered_map_resists_legacy_unseeded_fx_hash_collisions() {
+        use std::fmt::Write as _;
+
+        const N: usize = 2_000;
+        let keys = build_legacy_colliding_keys(N);
+        let first_legacy = legacy_unseeded_fx_hash(&keys[0]);
+        for k in &keys[1..] {
+            assert_eq!(
+                legacy_unseeded_fx_hash(k),
+                first_legacy,
+                "crafted keys must collide on all 64 bits of the legacy unseeded hasher"
+            );
+        }
+
+        // Encode as a single JSON object and decode through `Value::from_json`.
+        let mut json = String::with_capacity(N * 32);
+        json.push('{');
+        for (i, k) in keys.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push('"');
+            for b in k.bytes() {
+                match b {
+                    b'"' => json.push_str("\\\""),
+                    b'\\' => json.push_str("\\\\"),
+                    0x00..=0x1f => {
+                        let _ = write!(json, "\\u{b:04x}");
+                    }
+                    _ => json.push(char::from(b)),
+                }
+            }
+            json.push_str("\":");
+            let _ = write!(json, "{i}");
+        }
+        json.push('}');
+
+        let decoded = crate::Value::from_json(&json).expect("valid crafted JSON");
+        let map = decoded.as_object().expect("decoded JSON object");
+        assert_eq!(map.len(), N);
+        for (i, (k, v)) in map.iter().enumerate() {
+            assert_eq!(k, &keys[i], "insertion order preserved at index {i}");
+            assert_eq!(v, &crate::Value::Int(i64::try_from(i).unwrap()));
+        }
+
+        // Under the legacy unseeded hasher, total probes would be N*(N+1)/2 (~2,001,000)
+        // and max_probe would be N (2,000). With per-process random seeding + folded
+        // multiply, probe lengths remain near-constant.
+        let (total_probes, max_probe) = hash_probe_stats(map).expect("map must be in Hashed mode");
+        assert!(
+            total_probes < N * 4,
+            "excessive total probes for legacy-colliding keys: {total_probes} for {N} keys"
+        );
+        assert!(
+            max_probe < 64,
+            "excessive max probe length for legacy-colliding keys: {max_probe}"
+        );
+    }
+
+    struct ModelRng(u64);
+    impl ModelRng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % (n as u64)).unwrap()
+        }
+    }
+
+    fn model_key(rng: &mut ModelRng) -> String {
+        let i = rng.below(24);
+        match rng.below(3) {
+            0 => format!("k{i}"),
+            1 => format!("key_number_{i:02}_xx"),
+            _ => "abcdefghijklmnopq"[..i.min(17)].to_owned(),
+        }
+    }
+
+    fn check_against_model(
+        map: &OrderedMap<String, i64>,
+        model: &[(String, i64)],
+        variants: &mut [u64; 4],
+    ) {
+        use std::fmt::Write as _;
+
+        match &map.repr {
+            MapRepr::Linear(_) => variants[0] += 1,
+            MapRepr::Hashed(_) => variants[1] += 1,
+            MapRepr::SharedSlice { .. } => variants[2] += 1,
+            MapRepr::Projected { .. } => variants[3] += 1,
+        }
+        assert_mode_invariant(map);
+        if let MapRepr::Hashed(h) = &map.repr {
+            for (i, (k, _)) in h.entries.iter().enumerate() {
+                assert_eq!(h.find_index(k), Some(i), "hash index stale");
+            }
+        }
+        assert_eq!(map.len(), model.len());
+        assert_eq!(map.is_empty(), model.is_empty());
+        let got: Vec<(String, i64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert_eq!(got.as_slice(), model);
+        assert_eq!(map.iter().len(), model.len());
+        let mut it = map.iter();
+        if it.next().is_some() {
+            assert_eq!(it.len(), model.len() - 1);
+        }
+        assert_eq!(
+            map.keys().cloned().collect::<Vec<_>>(),
+            model.iter().map(|e| e.0.clone()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            map.values().copied().collect::<Vec<_>>(),
+            model.iter().map(|e| e.1).collect::<Vec<_>>()
+        );
+        if let Some(s) = map.try_as_slice() {
+            assert_eq!(s, model);
+        }
+        for i in 0..model.len() + 2 {
+            assert_eq!(
+                map.get_index(i).map(|(k, v)| (k.clone(), *v)),
+                model.get(i).cloned()
+            );
+        }
+        let dbg = format!("{map:?}");
+        let mut want = String::from("{");
+        for (i, (k, v)) in model.iter().enumerate() {
+            if i > 0 {
+                want.push_str(", ");
+            }
+            let _ = write!(want, "{k:?}: {v:?}");
+        }
+        want.push('}');
+        assert_eq!(dbg, want);
+    }
+
+    fn lookup_against_model(
+        map: &OrderedMap<String, i64>,
+        model: &[(String, i64)],
+        rng: &mut ModelRng,
+    ) {
+        for _ in 0..6 {
+            let k = model_key(rng);
+            let want = model.iter().find(|e| e.0 == k).map(|e| e.1);
+            assert_eq!(map.get(k.as_str()).copied(), want, "get {k}");
+            assert_eq!(map.get_str(&k).copied(), want, "get_str {k}");
+            assert_eq!(map.contains_key(k.as_str()), want.is_some());
+            assert_eq!(map.contains_str(&k), want.is_some());
+            let pos = model.iter().position(|e| e.0 == k);
+            assert_eq!(
+                map.get_full(k.as_str()).map(|(i, v)| (i, *v)),
+                pos.map(|i| (i, model[i].1))
+            );
+        }
+        for (k, v) in model {
+            assert_eq!(map.get(k.as_str()), Some(v));
+            assert_eq!(map.get_str(k), Some(v));
+        }
+    }
+
+    type ModelPair = (OrderedMap<String, i64>, Vec<(String, i64)>);
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    fn fresh_model_pair(rng: &mut ModelRng) -> ModelPair {
+        let n = rng.below(20);
+        let mut model: Vec<(String, i64)> = Vec::new();
+        let mut raw: Vec<(String, i64)> = Vec::new();
+        for _ in 0..n {
+            let k = model_key(rng);
+            let v = (rng.next() as i64) % 1000;
+            raw.push((k.clone(), v));
+            if let Some(e) = model.iter_mut().find(|e| e.0 == k) {
+                e.1 = v;
+            } else {
+                model.push((k, v));
+            }
+        }
+        match rng.below(6) {
+            0 => (raw.into_iter().collect(), model),
+            1 => (OrderedMap::from_unique_entries(model.clone()), model),
+            2 if raw.len() <= INDEX_THRESHOLD => {
+                (OrderedMap::from_shared_entries_dedup(Arc::from(raw)), model)
+            }
+            3 if model.len() <= INDEX_THRESHOLD => (
+                OrderedMap::from_shared_unique(Arc::from(model.clone())),
+                model,
+            ),
+            4 if !model.is_empty() => {
+                let data: Arc<[(String, i64)]> = Arc::from(model.clone());
+                let s = rng.below(model.len());
+                let e = (s + rng.below(INDEX_THRESHOLD + 1)).min(model.len());
+                let m = OrderedMap::from_shared_slice(data, s as u32, e as u32);
+                (m, model[s..e].to_vec())
+            }
+            5 if !model.is_empty() => {
+                let data: Arc<[(String, i64)]> = Arc::from(model.clone());
+                let len = rng.below(PROJECTED_INLINE_CAP + 1).min(model.len());
+                let mut idx: Vec<usize> = (0..model.len()).collect();
+                for i in (1..idx.len()).rev() {
+                    idx.swap(i, rng.below(i + 1));
+                }
+                let mut indices = [0u8; PROJECTED_INLINE_CAP];
+                let mut sub = Vec::new();
+                for i in 0..len {
+                    indices[i] = idx[i] as u8;
+                    sub.push(model[idx[i]].clone());
+                }
+                (OrderedMap::from_projected(data, indices, len as u8), sub)
+            }
+            _ => {
+                let mut m = OrderedMap::new();
+                for (k, v) in raw {
+                    m.insert(k, v);
+                }
+                (m, model)
+            }
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::too_many_lines
+    )]
+    fn ordered_map_matches_vec_model() {
+        let seeds: u64 = std::env::var("ARTEMIS_MAP_MODEL_SEEDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60);
+        let mut variants = [0u64; 4];
+        for seed in 0..seeds {
+            let mut rng =
+                ModelRng(0x9E37_79B9_7F4A_7C15 ^ (seed.wrapping_mul(0x2545_F491_4F6C_DD1D)) | 1);
+            let mut pool: Vec<ModelPair> = Vec::new();
+            for _ in 0..3 {
+                pool.push(fresh_model_pair(&mut rng));
+            }
+            for _step in 0..250 {
+                if pool.is_empty() {
+                    pool.push(fresh_model_pair(&mut rng));
+                }
+                let i = rng.below(pool.len());
+                match rng.below(22) {
+                    0 => {
+                        if pool.len() < 8 {
+                            pool.push(fresh_model_pair(&mut rng));
+                        }
+                    }
+                    1 | 2 => {
+                        if pool.len() < 8 {
+                            let c = (pool[i].0.clone(), pool[i].1.clone());
+                            pool.push(c);
+                        } else {
+                            let j = rng.below(pool.len());
+                            pool.swap_remove(j);
+                            continue;
+                        }
+                    }
+                    3..=6 => {
+                        let k = if rng.below(2) == 0 && !pool[i].1.is_empty() {
+                            let j = rng.below(pool[i].1.len());
+                            pool[i].1[j].0.clone()
+                        } else {
+                            model_key(&mut rng)
+                        };
+                        let v = (rng.next() as i64) % 1000;
+                        let (m, model) = &mut pool[i];
+                        let old = m.insert(k.clone(), v);
+                        let want = if let Some(e) = model.iter_mut().find(|e| e.0 == k) {
+                            Some(std::mem::replace(&mut e.1, v))
+                        } else {
+                            model.push((k, v));
+                            None
+                        };
+                        assert_eq!(old, want);
+                    }
+                    7 | 8 => {
+                        let k = if rng.below(3) > 0 && !pool[i].1.is_empty() {
+                            let j = rng.below(pool[i].1.len());
+                            pool[i].1[j].0.clone()
+                        } else {
+                            model_key(&mut rng)
+                        };
+                        let (m, model) = &mut pool[i];
+                        let got = m.shift_remove(k.as_str());
+                        let want = model
+                            .iter()
+                            .position(|e| e.0 == k)
+                            .map(|p| model.remove(p).1);
+                        assert_eq!(got, want);
+                    }
+                    9 => {
+                        if pool[i].1.is_empty() {
+                            continue;
+                        }
+                        let j = rng.below(pool[i].1.len());
+                        let k = pool[i].1[j].0.clone();
+                        let (m, model) = &mut pool[i];
+                        *m.get_mut(k.as_str()).unwrap() += 7;
+                        model[j].1 += 7;
+                        assert!(m.get_mut("definitely-missing").is_none());
+                    }
+                    10 => {
+                        let (m, model) = &mut pool[i];
+                        assert_eq!(m.iter_mut().len(), model.len());
+                        for (_, v) in m.iter_mut() {
+                            *v += 1;
+                        }
+                        for e in model.iter_mut() {
+                            e.1 += 1;
+                        }
+                    }
+                    11 => {
+                        if pool[i].1.is_empty() {
+                            continue;
+                        }
+                        let j = rng.below(pool[i].1.len());
+                        pool[i].0.set_value_at(j, -5);
+                        pool[i].1[j].1 = -5;
+                    }
+                    12 => {
+                        let n = rng.below(pool[i].1.len() + 2);
+                        pool[i].0.truncate(n);
+                        pool[i].1.truncate(n);
+                    }
+                    13 => {
+                        if rng.below(4) != 0 {
+                            continue;
+                        }
+                        pool[i].0.clear();
+                        pool[i].1.clear();
+                    }
+                    14 => {
+                        let (m, model) = pool.swap_remove(i);
+                        let got: Vec<(String, i64)> = match rng.below(3) {
+                            0 => m.into_entries(),
+                            1 => m.into_iter().collect(),
+                            _ => {
+                                let cap = rng.below(20);
+                                let v = m.into_entries_moving(cap, || 0);
+                                assert!(v.capacity() >= cap);
+                                v
+                            }
+                        };
+                        assert_eq!(got, model);
+                        continue;
+                    }
+                    15 => {
+                        let k = format!("uniq{}", rng.below(1000));
+                        let (m, model) = &mut pool[i];
+                        if model.iter().any(|e| e.0 == k) {
+                            continue;
+                        }
+                        let drop_first = rng.below(2) == 0 && !model.is_empty();
+                        m.mutate_entries_unique(|raw| {
+                            if drop_first {
+                                raw.remove(0);
+                            }
+                            raw.push((k.clone(), 1));
+                        });
+                        if drop_first {
+                            model.remove(0);
+                        }
+                        model.push((k, 1));
+                    }
+                    16 => {
+                        let (m, model) = &mut pool[i];
+                        if let Some((_, s, e)) = m.as_shared_slice() {
+                            let ns = s + rng.below(e - s + 1);
+                            let ne = ns + rng.below(e - ns + 1);
+                            m.narrow_shared_slice(ns as u32, ne as u32);
+                            *model = model[ns - s..ne - s].to_vec();
+                        } else {
+                            continue;
+                        }
+                    }
+                    17 => {
+                        let (m, model) = &mut pool[i];
+                        if let Some((_, s, e)) = m.as_shared_slice() {
+                            if e > 256 {
+                                continue;
+                            }
+                            let len = rng.below(PROJECTED_INLINE_CAP + 1).min(e - s);
+                            let mut idx: Vec<usize> = (s..e).collect();
+                            for a in (1..idx.len()).rev() {
+                                idx.swap(a, rng.below(a + 1));
+                            }
+                            let mut indices = [0u8; PROJECTED_INLINE_CAP];
+                            let mut sub = Vec::new();
+                            for a in 0..len {
+                                indices[a] = idx[a] as u8;
+                                sub.push(model[idx[a] - s].clone());
+                            }
+                            m.convert_shared_to_projected(indices, len as u8);
+                            *model = sub;
+                        } else {
+                            continue;
+                        }
+                    }
+                    18 => {
+                        if pool[i].1.is_empty() {
+                            continue;
+                        }
+                        let (mut m, model) = pool.swap_remove(i);
+                        let mut order: Vec<usize> = (0..model.len()).collect();
+                        for a in (1..order.len()).rev() {
+                            order.swap(a, rng.below(a + 1));
+                        }
+                        for &j in &order {
+                            let hint = if rng.below(2) == 0 {
+                                j
+                            } else {
+                                rng.below(model.len() + 2)
+                            };
+                            if model[j].0.is_empty() {
+                                continue;
+                            }
+                            let got = m.take_entry_draining(&model[j].0, hint, 0);
+                            assert_eq!(got, Some(model[j].clone()), "drain {}", model[j].0);
+                        }
+                        continue;
+                    }
+                    19 => {
+                        let (m, model) = &mut pool[i];
+                        match m.leaf_access_mut() {
+                            LeafMapAccess::Owned(v) => assert_eq!(v.as_slice(), model.as_slice()),
+                            LeafMapAccess::UniqueShared { slice, start, end } => {
+                                assert_eq!(&slice[start as usize..*end as usize], model.as_slice());
+                            }
+                            LeafMapAccess::ReadOnlyShared { data, start, end } => {
+                                assert_eq!(&data[start..end], model.as_slice());
+                            }
+                            LeafMapAccess::Other => {}
+                        }
+                        if let Some((slice, start, end)) = m.try_unique_shared_mut() {
+                            assert_eq!(&slice[start as usize..*end as usize], model.as_slice());
+                        }
+                    }
+                    20 => {
+                        let j = rng.below(pool.len());
+                        assert_eq!(pool[i].0 == pool[j].0, pool[i].1 == pool[j].1);
+                        let rebuilt: OrderedMap<String, i64> = pool[i].1.iter().cloned().collect();
+                        assert_eq!(pool[i].0, rebuilt);
+                        assert_eq!(rebuilt, pool[i].0);
+                    }
+                    _ => {
+                        let (m, model) = &mut pool[i];
+                        let s = m.as_mut_slice();
+                        assert_eq!(s.len(), model.len());
+                        if let Some(e) = s.first_mut() {
+                            e.1 = 42;
+                            model[0].1 = 42;
+                        }
+                    }
+                }
+                // Every map in the pool must still match its own model: a write
+                // through one handle must never leak through another.
+                for (m, model) in &pool {
+                    check_against_model(m, model, &mut variants);
+                }
+                let j = rng.below(pool.len());
+                lookup_against_model(&pool[j].0, &pool[j].1, &mut rng);
+            }
+        }
+        assert!(
+            variants.iter().all(|&v| v > 1000),
+            "every OrderedMap variant must be exercised: {variants:?}"
+        );
+    }
+
+    #[test]
+    fn fast_str_eq_and_hashed_lookups_cover_all_lengths() {
+        for len in 0..=40usize {
+            let a: String = (0..len)
+                .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+                .collect();
+            assert!(fast_str_eq(&a, &a.clone()));
+            for pos in 0..len {
+                let mut b = a.clone().into_bytes();
+                b[pos] ^= 1;
+                let b = String::from_utf8(b).unwrap();
+                assert!(!fast_str_eq(&a, &b), "len {len} pos {pos}");
+                assert!(!fast_str_eq(&b, &a));
+            }
+            let longer = format!("{a}x");
+            assert!(!fast_str_eq(&a, &longer));
+            assert!(!fast_str_eq(&longer, &a));
+            if len > 0 {
+                assert!(!fast_str_eq(&a, &a[..len - 1]));
+            }
+        }
+        let mut m: OrderedMap<String, usize> = OrderedMap::new();
+        let mut keys = Vec::new();
+        for len in 0..=17usize {
+            let base: String = (0..len)
+                .map(|i| char::from(b'a' + u8::try_from(i % 26).unwrap()))
+                .collect();
+            keys.push(base.clone());
+            if len > 0 {
+                let mut b = base.clone().into_bytes();
+                b[len - 1] = b'Z';
+                keys.push(String::from_utf8(b).unwrap());
+                let mut b = base.into_bytes();
+                b[0] = b'Z';
+                keys.push(String::from_utf8(b).unwrap());
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(m.insert(k.clone(), i), None);
+        }
+        assert!(matches!(m.repr, MapRepr::Hashed(_)));
+        for (i, k) in keys.iter().enumerate() {
+            assert_eq!(m.get(k.as_str()), Some(&i));
+            assert_eq!(m.get_str(k), Some(&i));
+        }
+        assert_eq!(m.get_str("zzz"), None);
+        assert_eq!(m.len(), keys.len());
     }
 }

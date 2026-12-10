@@ -47,9 +47,28 @@ pub struct World {
     live: Arc<AtomicIsize>,
     /// Resolver calls (field resolvers and list streams).
     calls: Arc<AtomicUsize>,
+    /// When `true`, resolvers rebuild returned objects through [`Value::object`]
+    /// so every resolved value is a fresh uniquely-owned `SharedSlice` (or
+    /// `Hashed` when `> 12` fields).
+    reshape_resolver_outputs: bool,
 }
 
 impl World {
+    pub fn with_reshape(reshape_resolver_outputs: bool) -> Self {
+        Self {
+            reshape_resolver_outputs,
+            ..Self::default()
+        }
+    }
+
+    fn maybe_reshape(&self, v: Value) -> Value {
+        if self.reshape_resolver_outputs {
+            reshape(&v)
+        } else {
+            v
+        }
+    }
+
     fn now(&self) -> usize {
         self.clock.load(Ordering::SeqCst)
     }
@@ -123,6 +142,20 @@ fn obj_get<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
     }
 }
 
+/// Deep-rebuild every object through [`Value::object`] (producing fresh
+/// `SharedSlice` / `Hashed` maps instead of JSON-decoded `Linear` maps).
+pub fn reshape(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let pairs: Vec<(String, Value)> =
+                map.iter().map(|(k, v)| (k.clone(), reshape(v))).collect();
+            Value::object(pairs)
+        }
+        Value::List(items) => Value::List(items.iter().map(reshape).collect()),
+        other => other.clone(),
+    }
+}
+
 /// `{"$err": msg}` as a field error, anything else as the value.
 pub fn interpret(v: Value) -> Result<Value, FieldError> {
     if let Some(msg) = obj_get(&v, "$err").and_then(str_of) {
@@ -182,7 +215,7 @@ impl Stream for GatedItems {
         }
         let entry = self.entries.pop_front().expect("checked");
         let (_, v) = delayed(entry);
-        Poll::Ready(Some(interpret(v)))
+        Poll::Ready(Some(interpret(v).map(|val| self.world.maybe_reshape(val))))
     }
 }
 
@@ -238,16 +271,16 @@ pub fn wire(
             let w = world(&ctx);
             w.calls.fetch_add(1, Ordering::SeqCst);
             let (_, v) = delayed(own_value(&ctx));
-            interpret(v)
+            interpret(v).map(|val| w.maybe_reshape(val))
         }),
         Kind::Async => builder.async_resolver(type_name, field_name, |ctx| {
             let w = world(&ctx);
             w.calls.fetch_add(1, Ordering::SeqCst);
             let (at, v) = delayed(own_value(&ctx));
-            let gate = Gate::new(w, at);
+            let gate = Gate::new(w.clone(), at);
             async move {
                 gate.await;
-                interpret(v)
+                interpret(v).map(|val| w.maybe_reshape(val))
             }
         }),
         Kind::AsyncList => builder.sync_list_stream(type_name, field_name, |ctx| {
@@ -381,7 +414,20 @@ pub fn run(
     mode: Mode,
     stop_after: Option<usize>,
 ) -> (Trace, Arc<IncrementalPathProbe>) {
-    let world = World::default();
+    run_shaped(schema, case, force_general, mode, stop_after, false)
+}
+
+/// Like [`run`], with optional reshaping of resolver outputs through
+/// [`Value::object`].
+pub fn run_shaped(
+    schema: &Schema,
+    case: &Case,
+    force_general: bool,
+    mode: Mode,
+    stop_after: Option<usize>,
+    reshape_resolver_outputs: bool,
+) -> (Trace, Arc<IncrementalPathProbe>) {
+    let world = World::with_reshape(reshape_resolver_outputs);
     if mode == Mode::Lazy {
         world.clock.store(MAX_TICKS / 2, Ordering::SeqCst);
     }

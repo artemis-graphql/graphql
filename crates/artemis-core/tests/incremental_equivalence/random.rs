@@ -1083,3 +1083,77 @@ fn randomised_differential() {
         "too few cases exercised a fast path"
     );
 }
+
+/// Differential test across all four object representations:
+/// - mode 0: JSON-decoded `Linear` root, resolvers clone from root
+/// - mode 1: shared `Value::object` (`SharedSlice`) root, resolvers clone from root
+/// - mode 2: shared `Value::object` root, resolvers rebuild fresh unique `Value::object`s
+/// - mode 3: `Linear` root, resolvers rebuild fresh unique `Value::object`s
+///
+/// Compares both plain `execute` and incremental `Eager`/`Lazy` runs, including
+/// `data` and `errors` in exact order.
+#[test]
+fn object_shape_differential() {
+    let seed = env_u64("ARTEMIS_SHAPE_DIFF_SEED").unwrap_or(0xABCD_0000);
+    let cases = env_u64("ARTEMIS_SHAPE_DIFF_CASES").unwrap_or(200);
+    let mut mismatches = 0u64;
+    for i in 0..cases {
+        let case_seed = seed.wrapping_add(i);
+        let case = random_case(case_seed);
+        let schema = case.schema.build();
+        let mut base: Option<String> = None;
+        for mode in 0u8..=3 {
+            let reshape_root = mode == 1 || mode == 2;
+            let reshape_outputs = mode == 2 || mode == 3;
+            let root = if reshape_root {
+                super::harness::reshape(&case.root)
+            } else {
+                case.root.clone()
+            };
+            let c = case.case(&case.op, &root);
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut out = String::new();
+                let world = super::harness::World::with_reshape(reshape_outputs);
+                world.release_all();
+                let resp = super::harness::block_on(
+                    artemis_core::execute(&schema, c.request(&world)),
+                    &world,
+                );
+                let _ = writeln!(out, "EXEC {}", super::harness::render(&resp));
+                for m in [Mode::Eager, Mode::Lazy] {
+                    let (trace, _) =
+                        super::harness::run_shaped(&schema, &c, false, m, None, reshape_outputs);
+                    let _ = writeln!(out, "INCR {m:?} {:?} calls={}", trace.payloads, trace.calls);
+                }
+                out
+            }))
+            .unwrap_or_else(|p| {
+                format!(
+                    "PANIC {}",
+                    p.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                        .unwrap_or_default()
+                )
+            });
+            match &base {
+                None => base = Some(out),
+                Some(b) => {
+                    if *b != out {
+                        mismatches += 1;
+                        if mismatches <= 5 {
+                            eprintln!(
+                                "SHAPE MISMATCH seed {case_seed:#x} mode {mode}\nSDL:\n{}\nquery: {}\nvars: {:?}\nroot: {}\n--- mode0:\n{b}\n--- mode{mode}:\n{out}",
+                                case.schema.sdl(),
+                                c.query,
+                                c.variables,
+                                case.root.to_json_string()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(mismatches, 0, "{mismatches} object-shape mismatches");
+}
