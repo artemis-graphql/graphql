@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_server::{
-    ApqConfig, OperationManifest, OperationStore, OperationTypes, OrderedMap, Request, Response,
-    Server, ServerBuilder, StoredOperation, TrustedOperationsConfig, Value, codes, sha256_hex,
-    stream,
+    ApqConfig, FederatedTracingOptions, OperationManifest, OperationStore, OperationTypes,
+    OrderedMap, Request, Response, Server, ServerBuilder, StoredOperation, TrustedOperationsConfig,
+    Value, codes, sha256_hex, stream,
 };
 
 const BUMP: &str = "mutation { bump }";
@@ -125,13 +125,13 @@ fn server(bumps: &Arc<AtomicUsize>, p: Persisted, cache: bool, observer: bool) -
     };
     let mut b = builder(bumps);
     b = match p {
-        Persisted::Apq => b.automatic_persisted_queries(ApqConfig::default()),
+        Persisted::Apq => b.apq(ApqConfig::default()),
         Persisted::Permissive => {
             b.trusted_operations(TrustedOperationsConfig::permissive(manifest()))
         }
         Persisted::PermissiveApq => b
             .trusted_operations(TrustedOperationsConfig::permissive(manifest()))
-            .automatic_persisted_queries(ApqConfig::default()),
+            .apq(ApqConfig::default()),
         Persisted::CustomStore => {
             let doc = Arc::new(artemis_parser::parse(BUMP).into_result().unwrap());
             b.trusted_operations(TrustedOperationsConfig::permissive_store(Arc::new(Store(
@@ -264,8 +264,8 @@ async fn streams_refuse_a_mutation_and_run_a_subscription() {
 async fn a_traced_request_is_refused_too() {
     let bumps = Arc::new(AtomicUsize::new(0));
     let server = builder(&bumps)
-        .federated_tracing(true)
-        .automatic_persisted_queries(ApqConfig::default())
+        .federated_tracing(FederatedTracingOptions::new())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     assert_refused(&server.execute(restricted(Request::new(BUMP))).await);

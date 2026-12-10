@@ -22,10 +22,10 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    AsFieldValue, AsyncResolver, AsyncStreamResolver, Ctx, Error, FromValue, IntoEvent, IntoValue,
-    ObjectField, OrderedMap, Registration, ServerBuilder, StreamItem, TakeFieldValue, TypedObject,
-    Value, codes, enum_value, input_field, input_field_or_else, input_object, stream::Stream,
-    unknown_enum_value,
+    AsFieldValue, AsyncFieldResolver, AsyncStreamResolver, Ctx, Error, FromValue, IntoEvent,
+    IntoValue, ObjectField, OrderedMap, Registration, ServerBuilder, StreamItem, TakeFieldValue,
+    TypedObject, Value, codes, enum_value, input_field, input_field_or_else, input_object,
+    stream::Stream, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -1206,7 +1206,7 @@ enum Kind {
   type
 }
 "#)
-        .default_resolver("Person", "greeting")
+        .property_field("Person", "greeting")
 }
 
 /// Register the resolvers of [`MutationResolvers`] with `builder`.
@@ -1257,7 +1257,7 @@ where
         })
         .resolver_impl("Query", "nodes", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = Vec<Node>;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
                     self.0.nodes(ctx).await
@@ -1343,7 +1343,7 @@ where
         })
         .subscription_event_impl("names", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+            impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = String;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
                     let event = <Person as FromValue>::from_value(ctx.parent_value())?;

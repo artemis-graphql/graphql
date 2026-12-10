@@ -52,14 +52,14 @@ impl CodeFirstSchemaBuilder {
     /// Set the root `Query` object type and register its fields and resolvers.
     pub fn query<Q: ObjectType>(mut self, query: Q) -> Self {
         self.registry.set_query_type(Q::type_name());
-        query.register_object(&mut self.registry);
+        query.register_resolvers(&mut self.registry);
         self
     }
 
     /// Set the root `Mutation` object type and register its fields and resolvers.
     pub fn mutation<M: ObjectType>(mut self, mutation: M) -> Self {
         self.registry.set_mutation_type(M::type_name());
-        mutation.register_object(&mut self.registry);
+        mutation.register_resolvers(&mut self.registry);
         self
     }
 
@@ -80,7 +80,7 @@ impl CodeFirstSchemaBuilder {
     /// Register an additional [`ObjectType`] instance (for example a stateful
     /// object resolver or entity-only type).
     pub fn register_object<O: ObjectType>(mut self, object: O) -> Self {
-        object.register_object(&mut self.registry);
+        object.register_resolvers(&mut self.registry);
         self
     }
 
@@ -186,7 +186,7 @@ impl CodeFirstSchema {
 
 impl Registration for CodeFirstSchema {
     fn register(self, mut builder: ServerBuilder) -> ServerBuilder {
-        builder = builder.sdl_ast(self.document);
+        builder = builder.sdl_document(self.document);
         for step in self.registrations {
             builder = step(builder);
         }

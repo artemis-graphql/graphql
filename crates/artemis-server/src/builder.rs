@@ -28,7 +28,7 @@ use artemis_parser::{self as ast, OperationType};
 
 use crate::context::{AppData, Ctx, EntityCtx, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
-use crate::directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+use crate::directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 use crate::entity::{
     BorrowingEntityBatchAsyncFn, EntityBatchFn, EntityKey, FieldKey, LoaderEntity,
 };
@@ -36,17 +36,17 @@ use crate::error::{
     Error, ErrorPolicy, InternalErrorHook, RegisteredMapper, ToFieldError, mapper_for,
 };
 use crate::handler::{
-    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, FieldItem, FieldOutput,
-    IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver,
-    ResolveOutput, StreamOutput, build_entity_async_fn, build_subscription_async_fn,
-    build_subscription_event_async_fn, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
+    FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
+    IntoSubscriptionResolver, SubscriptionOutput, build_entity_async_fn,
+    build_subscription_async_fn, build_subscription_event_async_fn, marker,
 };
 use crate::lifecycle::{
     BuildEvent, Detection, DirectiveKnowledge, Federation, Stage, builtin_directives,
     decide_federation, transition,
 };
 use crate::loaders::{LoaderFactory, LoaderKey, LoaderLookup, LoaderType};
-use crate::local::IntoResolveOutput;
+use crate::local::IntoResolvedValue;
 use crate::pipeline::{
     PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
 };
@@ -73,7 +73,7 @@ pub enum FederationMode {
     /// is a federation v1 subgraph).
     Enabled,
     /// Always a plain GraphQL schema.
-    Disabled,
+    Off,
 }
 
 /// Which fields must have a resolver, checked at startup.
@@ -91,15 +91,15 @@ pub enum FederationMode {
 /// and DGS's root-field checks report them). Federation `@external` fields
 /// are never required — their values come from the representation. Mark a
 /// field that really is served by its parent's property with
-/// [`ServerBuilder::default_resolver`].
+/// [`ServerBuilder::property_field`].
 ///
 /// In a federation subgraph every entity type with a resolvable `@key`
-/// needs an entity resolver ([`ResolverRequirements::entity_resolvers`]);
+/// needs an entity resolver ([`Requirements::entity_resolvers`]);
 /// use [`ServerBuilder::entity_from_representation`] for entities whose
 /// fields all come from the representation or from field resolvers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
-pub struct ResolverRequirements {
+pub struct Requirements {
     /// Every root operation field needs a resolver (default `true`).
     pub root_fields: bool,
     /// Every object field declaring arguments needs a resolver (default
@@ -111,21 +111,21 @@ pub struct ResolverRequirements {
     /// Every custom scalar declared in the SDL needs an implementation
     /// (default `false`: a custom scalar without one passes values through
     /// unchanged, which suits JSON-like scalars).
-    pub scalar_coercers: bool,
+    pub scalars: bool,
 }
 
-impl Default for ResolverRequirements {
+impl Default for Requirements {
     fn default() -> Self {
         Self {
             root_fields: true,
             fields_with_arguments: true,
             entity_resolvers: true,
-            scalar_coercers: false,
+            scalars: false,
         }
     }
 }
 
-impl ResolverRequirements {
+impl Requirements {
     /// No requirements: only registrations that do not match the schema fail
     /// the build.
     pub const fn none() -> Self {
@@ -133,7 +133,7 @@ impl ResolverRequirements {
             root_fields: false,
             fields_with_arguments: false,
             entity_resolvers: false,
-            scalar_coercers: false,
+            scalars: false,
         }
     }
 }
@@ -166,9 +166,9 @@ pub(crate) enum Make {
     ListStream(MakeListStream),
     ListStreamReady(Arc<dyn ListStreamResolver>),
 }
-type MakeSubscriber = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
-pub(crate) enum SubscriberMake {
-    Factory(MakeSubscriber),
+type MakeSubscribeResolver = Box<dyn FnOnce(&Arc<Shared>) -> Arc<dyn SubscriptionResolver>>;
+pub(crate) enum SubscribeResolverMake {
+    Factory(MakeSubscribeResolver),
     Ready(Arc<dyn SubscriptionResolver>),
 }
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
@@ -179,10 +179,10 @@ type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 pub(crate) enum FieldKind {
     /// A field resolver (not allowed on root subscription fields).
     Resolver,
-    /// The per-event step of a root subscription field
+    /// The event resolver of a root subscription field
     /// ([`ServerBuilder::subscription_event`]).
     SubscriptionEvent,
-    /// An async-list resolver (a field returning a `Stream` or registered with
+    /// A list-stream resolver (a field returning a `Stream` or registered with
     /// [`ServerBuilder::list_stream_impl`]): on a list field that is not a
     /// root subscription field.
     ListStream,
@@ -196,10 +196,10 @@ struct FieldRegistration {
 }
 
 /// A subscribe resolver registration.
-struct SubscriberRegistration {
+struct SubscribeRegistration {
     target: Target,
     field: String,
-    make: SubscriberMake,
+    make: SubscribeResolverMake,
 }
 
 pub(crate) enum EntityMake {
@@ -274,7 +274,7 @@ struct LoaderEntityFactory<L, K> {
 impl<L, K> EntityFactory for LoaderEntityFactory<L, K>
 where
     L: BatchLoader + 'static,
-    L::Value: IntoResolveOutput,
+    L::Value: IntoResolvedValue,
     L::Error: Into<Error>,
     K: EntityKey<L::Key> + 'static,
 {
@@ -347,32 +347,33 @@ enum SchemaInput {
 /// Registration methods follow one rule across families:
 ///
 /// - **Bare name** (`resolver`, `query`, `mutation`, `subscription`,
-///   `subscription_event`, `entity`, `entity_batch`, `type_resolver`, `scalar`):
-///   closure form; for non-closure registrations (`loader`, `app_data`,
-///   `instrumentation`, `document_cache`, `directive`), the primary owned or
-///   config form.
+///   `subscription_event`, `entity`, `entity_batch`, `type_resolver`, `scalar`,
+///   `map_error`): closure form; for non-closure registrations (`loader`,
+///   `app_data`, `instrumentation`, `document_cache`, `directive`), the
+///   primary owned or config form.
 /// - **`_async_fn`** (`resolver_async_fn`, `query_async_fn`,
 ///   `mutation_async_fn`, `subscription_async_fn`,
 ///   `subscription_event_async_fn`, `entity_async_fn`,
 ///   `entity_batch_async_fn`): takes a named `async fn` borrowing `&Ctx<'_>`
 ///   (or `&EntityCtx<'_>`) across `.await`, adapting it directly to the
-///   borrowing async resolver path (`AsyncResolver`, `AsyncStreamResolver`,
+///   borrowing async resolver path (`AsyncFieldResolver`, `AsyncStreamResolver`,
 ///   `AsyncEntityResolver`).
-/// - **`_impl`** (`resolver_impl`, `list_stream_impl`, `subscription_impl`,
-///   `subscription_event_impl`, `entity_impl`, `type_resolver_impl`,
-///   `scalar_impl`): takes a trait implementation instead of a closure.
+/// - **`_impl`** (`resolver_impl`, `query_impl`, `mutation_impl`,
+///   `list_stream_impl`, `subscription_impl`, `subscription_event_impl`,
+///   `entity_impl`, `type_resolver_impl`, `scalar_impl`, `map_error_impl`):
+///   takes a trait implementation instead of a closure.
 /// - **`_arc`** (`app_data_arc`): takes an already `Arc`-wrapped typed data
 ///   value (keyed by `TypeId::of::<T>()`, where `T` vs `Arc<T>` cannot be
 ///   disambiguated without annotations). Trait-object setters such as
 ///   [`instrumentation`](ServerBuilder::instrumentation) accept owned values,
 ///   `Arc<T>`, and `Arc<dyn Trait>` directly without a separate `_arc` method.
 /// - **`_factory`** (`loader_factory`, `loader_factory_named`,
-///   `loader_factory_with_context`): takes a per-request factory closure
+///   `loader_factory_with_data`): takes a per-request factory closure
 ///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
 /// - **`_named`** (`sdl_named`, `loader_factory_named`,
 ///   `entity_loader_named`, `entity_loader_named_with_key`): registers under a
 ///   string name.
-/// - **`_with_*`** (`loader_with_config`, `loader_factory_with_context`,
+/// - **`_with_*`** (`loader_with_config`, `loader_factory_with_data`,
 ///   `entity_loader_with_key`, `entity_loader_named_with_key`): takes an extra
 ///   configuration or closure (such as a custom key projection for compound
 ///   keys).
@@ -382,9 +383,9 @@ pub struct ServerBuilder {
     sources: Vec<SchemaInput>,
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
-    requirements: ResolverRequirements,
+    requirements: Requirements,
     fields: Vec<FieldRegistration>,
-    subscribers: Vec<SubscriberRegistration>,
+    subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
     scalars: Vec<(String, InstallScalar)>,
@@ -441,7 +442,7 @@ impl ServerBuilder {
     /// from `artemis-code-first`). Documents added this way are merged with
     /// any SDL strings or files in registration order without printing and
     /// re-parsing.
-    pub fn sdl_ast(mut self, doc: ast::Document) -> Self {
+    pub fn sdl_document(mut self, doc: ast::Document) -> Self {
         self.sources.push(SchemaInput::Ast(doc));
         self
     }
@@ -449,7 +450,7 @@ impl ServerBuilder {
     /// Add an SDL file, or every `.graphql` / `.graphqls` / `.gql` file
     /// under a directory (recursively, in path order). Read errors are
     /// reported by [`ServerBuilder::build`].
-    pub fn sdl_file(mut self, path: impl AsRef<Path>) -> Self {
+    pub fn sdl_path(mut self, path: impl AsRef<Path>) -> Self {
         let mut loaded = Vec::new();
         read_path(path.as_ref(), &mut loaded, &mut self.read_errors);
         self.sources
@@ -458,7 +459,7 @@ impl ServerBuilder {
     }
 
     /// Add several SDL files or directories.
-    pub fn sdl_files<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
+    pub fn sdl_paths<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
         let mut loaded = Vec::new();
         for p in paths {
             read_path(p.as_ref(), &mut loaded, &mut self.read_errors);
@@ -496,8 +497,8 @@ impl ServerBuilder {
     }
 
     /// Choose which fields must have resolvers (see
-    /// [`ResolverRequirements`]).
-    pub fn requirements(mut self, requirements: ResolverRequirements) -> Self {
+    /// [`Requirements`]).
+    pub fn requirements(mut self, requirements: Requirements) -> Self {
         self.requirements = requirements;
         self
     }
@@ -576,7 +577,7 @@ impl ServerBuilder {
     /// - **Fallible-setup async** (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`):
     ///   `?` works at the lookup site, setup errors short-circuit without
     ///   boxing, and valid calls stay on the detached fast path.
-    /// - **Async list** (`|ctx| Ok(stream::iter(...))` or async setup
+    /// - **List stream** (`|ctx| Ok(stream::iter(...))` or async setup
     ///   returning a stream): with `@stream` items are sent as the stream
     ///   produces them; everywhere else the stream is collected into the list.
     ///
@@ -611,14 +612,14 @@ impl ServerBuilder {
 
     /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` for
     /// `type_name.field_name`, where `T` is a GraphQL value
-    /// ([`IntoResolveOutput`]) or (for list fields) a
+    /// ([`IntoResolvedValue`]) or (for list fields) a
     /// [`Stream`](crate::stream::Stream) of items ([`IntoEvent`]).
     ///
     /// Unlike the closure form ([`resolver`](Self::resolver)), the future may
     /// borrow `&Ctx<'_>` (including [`Ctx::parent`], [`Ctx::arg_ref`],
     /// [`Ctx::data`], and [`Ctx::local`]) directly across `.await` without
     /// hoisting lookups into a synchronous setup phase. It adapts directly to
-    /// [`crate::AsyncResolver`] (or [`crate::AsyncStreamResolver`] for list
+    /// [`crate::AsyncFieldResolver`] (or [`crate::AsyncStreamResolver`] for list
     /// streams) with zero extra boxing or dynamic dispatch beyond that path.
     ///
     /// Borrowing `&Ctx<'_>` across `.await` routes through
@@ -628,7 +629,7 @@ impl ServerBuilder {
     /// fields — especially on dynamic `Value::Object` parents (which must be
     /// cloned) or typed parents with non-`Copy` sibling fields — the detached
     /// closure form ([`resolver`](Self::resolver)) or
-    /// [`crate::DetachedAsyncResolver`] remains faster and allocates less.
+    /// [`crate::DetachedFieldResolver`] remains faster and allocates less.
     ///
     /// ```
     /// # use artemis_server::{Ctx, Error, Server};
@@ -664,9 +665,9 @@ impl ServerBuilder {
     }
 
     /// Register a trait-based field resolver for `type_name.field_name`: any
-    /// `artemis-core` [`FieldResolver`], [`crate::AsyncResolver`] (whose
+    /// `artemis-core` [`FieldResolver`], [`crate::AsyncFieldResolver`] (whose
     /// future may borrow `&self` and `&Ctx<'_>` across `.await`), or
-    /// [`crate::DetachedAsyncResolver`] (zero-clone detached fast path).
+    /// [`crate::DetachedFieldResolver`] (zero-clone detached fast path).
     pub fn resolver_impl<R, M>(
         self,
         type_name: impl Into<String>,
@@ -684,7 +685,7 @@ impl ServerBuilder {
         )
     }
 
-    /// Register a trait-based async-list resolver for the list field
+    /// Register a trait-based list-stream resolver for the list field
     /// `type_name.field_name`: any `artemis-core` [`ListStreamResolver`] or
     /// [`crate::AsyncStreamResolver`].
     pub fn list_stream_impl<R, M>(
@@ -767,6 +768,21 @@ impl ServerBuilder {
         )
     }
 
+    /// Register a trait-based field resolver on the query root type (whatever
+    /// it is named): any `artemis-core` [`FieldResolver`],
+    /// [`crate::AsyncFieldResolver`], or [`crate::DetachedFieldResolver`].
+    pub fn query_impl<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
+    where
+        M: marker::Sealed,
+        R: IntoFieldResolver<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Query),
+            field_name,
+            resolver.into_built(false, marker::Token(())),
+        )
+    }
+
     /// Register a resolver on the mutation root type: synchronous, async,
     /// fallible-setup async, or a stream for a list field (see
     /// [`resolver`](Self::resolver)). Mutation root fields run one after
@@ -802,17 +818,32 @@ impl ServerBuilder {
         )
     }
 
+    /// Register a trait-based field resolver on the mutation root type
+    /// (whatever it is named): any `artemis-core` [`FieldResolver`],
+    /// [`crate::AsyncFieldResolver`], or [`crate::DetachedFieldResolver`].
+    pub fn mutation_impl<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
+    where
+        M: marker::Sealed,
+        R: IntoFieldResolver<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Mutation),
+            field_name,
+            resolver.into_built(false, marker::Token(())),
+        )
+    }
+
     // ------------------------------------------------------------------
     // Subscriptions
     // ------------------------------------------------------------------
 
-    fn push_built_subscriber(
+    fn push_built_subscribe_resolver(
         mut self,
         target: Target,
         field: impl Into<String>,
-        built: marker::BuiltSubscriber,
+        built: marker::BuiltSubscribeResolver,
     ) -> Self {
-        self.subscribers.push(SubscriberRegistration {
+        self.subscribe_resolvers.push(SubscribeRegistration {
             target,
             field: field.into(),
             make: built.make,
@@ -828,7 +859,7 @@ impl ServerBuilder {
     /// operation's selection set like a query result (register
     /// [`subscription_event`](Self::subscription_event) to map it first).
     ///
-    /// The stream is any `Stream` whose items are values ([`IntoResolveOutput`],
+    /// The stream is any `Stream` whose items are values ([`IntoResolvedValue`],
     /// including any [`crate::IntoValue`] or [`crate::WithLocal`]) or
     /// `Result<T, E>` with `E: Into<Error>`: an `Err` item ends the
     /// subscription with one response carrying the (mapped) error. An `Err`
@@ -849,7 +880,7 @@ impl ServerBuilder {
     /// with a request error; return `Err` to refuse it).
     ///
     /// Every root subscription field needs one of these (checked at startup
-    /// unless [`ResolverRequirements::root_fields`] is turned off; without
+    /// unless [`Requirements::root_fields`] is turned off; without
     /// one a subscription to the field is a request error); a field resolver
     /// on a root subscription field is a startup error.
     ///
@@ -870,9 +901,9 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
         M: marker::Sealed,
-        Out: StreamOutput<M>,
+        Out: SubscriptionOutput<M>,
     {
-        self.push_built_subscriber(
+        self.push_built_subscribe_resolver(
             Target::Root(OperationType::Subscription),
             field_name,
             Out::into_built(f, marker::Token(())),
@@ -916,34 +947,29 @@ impl ServerBuilder {
         S: Stream + Send + 'static,
         S::Item: IntoEvent,
     {
-        self.push_built_subscriber(
+        self.push_built_subscribe_resolver(
             Target::Root(OperationType::Subscription),
             field_name,
             build_subscription_async_fn(f),
         )
     }
 
-    /// Register a trait-based subscribe resolver for `type_name.field_name`,
-    /// which must be a root subscription field: any `artemis-core`
-    /// [`SubscriptionResolver`] or [`crate::AsyncStreamResolver`].
-    pub fn subscription_impl<R, M>(
-        self,
-        type_name: impl Into<String>,
-        field_name: impl Into<String>,
-        resolver: R,
-    ) -> Self
+    /// Register a trait-based subscribe resolver on the subscription root type
+    /// (whatever it is named): any `artemis-core` [`SubscriptionResolver`] or
+    /// [`crate::AsyncStreamResolver`].
+    pub fn subscription_impl<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
     where
         M: marker::Sealed,
         R: IntoSubscriptionResolver<M>,
     {
-        self.push_built_subscriber(
-            Target::Type(type_name.into()),
+        self.push_built_subscribe_resolver(
+            Target::Root(OperationType::Subscription),
             field_name,
             resolver.into_built(marker::Token(())),
         )
     }
 
-    /// Register the optional per-event step of root subscription field
+    /// Register the optional event resolver of root subscription field
     /// `field_name` (synchronous, async, or fallible-setup async): it maps
     /// each source event (its [`Ctx::parent_value`]) to the field's value, with the
     /// field's arguments and the event's dataloaders. Errors are field errors
@@ -969,7 +995,7 @@ impl ServerBuilder {
     where
         F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
         M: marker::Sealed,
-        Out: ResolveOutput<M>,
+        Out: EventOutput<M>,
     {
         self.push_built_field(
             Target::Root(OperationType::Subscription),
@@ -979,7 +1005,7 @@ impl ServerBuilder {
     }
 
     /// Register a named `async fn(&Ctx<'_>) -> Result<T, Error>` as the
-    /// optional per-event step of root subscription field `field_name` (see
+    /// optional event resolver of root subscription field `field_name` (see
     /// [`subscription_event`](Self::subscription_event)). The future may
     /// borrow `&Ctx<'_>` (including [`Ctx::parent_value`] and arguments)
     /// across `.await`.
@@ -987,7 +1013,7 @@ impl ServerBuilder {
     where
         F: for<'a> AsyncCtxFn<'a>,
         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
-        T: IntoResolveOutput + 'static,
+        T: IntoResolvedValue + 'static,
     {
         self.push_built_field(
             Target::Root(OperationType::Subscription),
@@ -996,9 +1022,9 @@ impl ServerBuilder {
         )
     }
 
-    /// Register a trait-based per-event step for root subscription field
+    /// Register a trait-based event resolver for root subscription field
     /// `field_name`: any `artemis-core` [`FieldResolver`],
-    /// [`crate::AsyncResolver`], or [`crate::DetachedAsyncResolver`].
+    /// [`crate::AsyncFieldResolver`], or [`crate::DetachedFieldResolver`].
     pub fn subscription_event_impl<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
     where
         M: marker::Sealed,
@@ -1012,8 +1038,8 @@ impl ServerBuilder {
     }
 
     /// Declare that `type_name.field_name` is served by the default
-    /// property resolver, satisfying [`ResolverRequirements`] for it.
-    pub fn default_resolver(
+    /// property resolver, satisfying [`Requirements`] for it.
+    pub fn property_field(
         mut self,
         type_name: impl Into<String>,
         field_name: impl Into<String>,
@@ -1214,7 +1240,7 @@ impl ServerBuilder {
     where
         F: for<'a> AsyncEntityCtxFn<'a>,
         for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
-        T: IntoResolveOutput + Send + 'static,
+        T: IntoResolvedValue + Send + 'static,
     {
         self.push_built_entity(type_name, build_entity_async_fn(f))
     }
@@ -1238,7 +1264,7 @@ impl ServerBuilder {
     where
         F: Fn(EntityCtx<'_>, Vec<Representation>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send + 'static,
-        T: IntoResolveOutput + 'static,
+        T: IntoResolvedValue + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(EntityBatchFn {
@@ -1258,7 +1284,7 @@ impl ServerBuilder {
         F: for<'a> AsyncEntityBatchCtxFn<'a>,
         for<'a> <F as AsyncEntityBatchCtxFn<'a>>::Fut:
             Future<Output = Result<Vec<Result<T, Error>>, Error>> + Send,
-        T: IntoResolveOutput + 'static,
+        T: IntoResolvedValue + 'static,
     {
         self.push_plain_entity(type_name, move |shared| {
             Arc::new(BorrowingEntityBatchAsyncFn {
@@ -1318,7 +1344,7 @@ impl ServerBuilder {
     where
         L: BatchLoader + 'static,
         L::Key: FromValue,
-        L::Value: IntoResolveOutput,
+        L::Value: IntoResolvedValue,
         L::Error: Into<Error>,
     {
         self.push_entity(
@@ -1357,7 +1383,7 @@ impl ServerBuilder {
     ) -> Self
     where
         L: BatchLoader + 'static,
-        L::Value: IntoResolveOutput,
+        L::Value: IntoResolvedValue,
         L::Error: Into<Error>,
     {
         self.push_entity(
@@ -1381,7 +1407,7 @@ impl ServerBuilder {
     where
         L: BatchLoader + 'static,
         L::Key: FromValue,
-        L::Value: IntoResolveOutput,
+        L::Value: IntoResolvedValue,
         L::Error: Into<Error>,
     {
         self.push_entity(
@@ -1406,7 +1432,7 @@ impl ServerBuilder {
     ) -> Self
     where
         L: BatchLoader + 'static,
-        L::Value: IntoResolveOutput,
+        L::Value: IntoResolvedValue,
         L::Error: Into<Error>,
     {
         self.push_entity(
@@ -1465,12 +1491,12 @@ impl ServerBuilder {
         L: BatchLoader + 'static,
         F: Fn() -> DataLoader<L> + Send + Sync + 'static,
     {
-        self.loader_factory_with_context(move |_| factory())
+        self.loader_factory_with_data(move |_| factory())
     }
 
     /// Register a [`DataLoader`] whose factory sees the request's data (for
     /// loaders scoped to the caller, e.g. per tenant or per user).
-    pub fn loader_factory_with_context<L, F>(mut self, factory: F) -> Self
+    pub fn loader_factory_with_data<L, F>(mut self, factory: F) -> Self
     where
         L: BatchLoader + 'static,
         F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
@@ -1513,12 +1539,12 @@ impl ServerBuilder {
 
     /// Map error type `E` (anywhere in a returned error's source chain)
     /// with its [`ToFieldError`] implementation.
-    pub fn map_error<E: ToFieldError>(self) -> Self {
-        self.error_mapper(|e: &E| e.to_field_error())
+    pub fn map_error_impl<E: ToFieldError>(self) -> Self {
+        self.map_error(|e: &E| e.to_field_error())
     }
 
     /// Map error type `E` with `f` (for error types you do not own).
-    pub fn error_mapper<E, F>(mut self, f: F) -> Self
+    pub fn map_error<E, F>(mut self, f: F) -> Self
     where
         E: StdError + 'static,
         F: Fn(&E) -> artemis_core::FieldError + Send + Sync + 'static,
@@ -1642,8 +1668,10 @@ impl ServerBuilder {
         self
     }
 
-    /// Enable or disable Apollo federated inline tracing (`ftv1`, default
-    /// `false`).
+    /// Enable Apollo federated inline tracing (`ftv1`, off by default) with
+    /// the given [`FederatedTracingOptions`] (use
+    /// [`FederatedTracingOptions::new`] for defaults, or configure error
+    /// masking / a custom activation predicate).
     ///
     /// When enabled, requests carrying [`artemis_federation::FederatedTracingRequest::Ftv1`]
     /// in their request context return a base64-encoded protobuf `Trace` in
@@ -1651,20 +1679,7 @@ impl ServerBuilder {
     /// translates the `apollo-federation-include-trace: ftv1` HTTP header into
     /// that context value whenever federated tracing is enabled here. Requests
     /// without it skip tracing with zero allocation and zero per-field work.
-    pub fn federated_tracing(mut self, enabled: bool) -> Self {
-        if enabled {
-            self.federated_tracing
-                .get_or_insert_with(FederatedTracingOptions::default);
-        } else {
-            self.federated_tracing = None;
-        }
-        self
-    }
-
-    /// Enable Apollo federated inline tracing (`ftv1`) with custom
-    /// [`FederatedTracingOptions`] (for example error masking or a custom
-    /// activation predicate).
-    pub fn federated_tracing_options(mut self, options: FederatedTracingOptions) -> Self {
+    pub fn federated_tracing(mut self, options: FederatedTracingOptions) -> Self {
         self.federated_tracing = Some(options);
         self
     }
@@ -1681,7 +1696,7 @@ impl ServerBuilder {
     /// Cannot be combined with strict allow-list mode
     /// ([`TrustedOperationsConfig::allow_list`]): doing so is reported by
     /// [`ServerBuilder::build`].
-    pub fn automatic_persisted_queries(mut self, config: ApqConfig) -> Self {
+    pub fn apq(mut self, config: ApqConfig) -> Self {
         self.apq = Some(config);
         self
     }
@@ -1702,7 +1717,7 @@ impl ServerBuilder {
     /// example [`PersistedOperations::apq_not_supported`] or a handle shared
     /// to inspect [`PersistedOperations::apq_cache`] statistics).
     ///
-    /// Do not combine with [`ServerBuilder::automatic_persisted_queries`] or
+    /// Do not combine with [`ServerBuilder::apq`] or
     /// [`ServerBuilder::trusted_operations`], and do not share one instance
     /// across servers with different schemas.
     pub fn persisted_operations(mut self, persisted: Arc<PersistedOperations>) -> Self {
@@ -1723,7 +1738,7 @@ impl ServerBuilder {
         if self.sources.is_empty() && diags.is_empty() {
             diags.push(Diagnostic::new(
                 DiagnosticCode::NoSchema,
-                "no SDL was added (use ServerBuilder::sdl or ServerBuilder::sdl_file)",
+                "no SDL was added (use ServerBuilder::sdl or ServerBuilder::sdl_path)",
             ));
         }
 
@@ -1849,12 +1864,12 @@ impl ServerBuilder {
         }
 
         // Subscribe resolvers: on root subscription fields only, one each.
-        let mut keep_subscribers = Vec::with_capacity(self.subscribers.len());
+        let mut keep_subscribe_resolvers = Vec::with_capacity(self.subscribe_resolvers.len());
         let mut subscribed: FastHashMap<(&str, &str), bool> =
-            FastHashMap::with_capacity_and_hasher(self.subscribers.len(), FnvBuildHasher);
-        for reg in &self.subscribers {
+            FastHashMap::with_capacity_and_hasher(self.subscribe_resolvers.len(), FnvBuildHasher);
+        for reg in &self.subscribe_resolvers {
             let Some(type_name) = v.resolve_target(&reg.target, &reg.field) else {
-                keep_subscribers.push(false);
+                keep_subscribe_resolvers.push(false);
                 continue;
             };
             let first = match subscribed.entry((type_name, reg.field.as_str())) {
@@ -1877,7 +1892,7 @@ impl ServerBuilder {
                     false
                 }
             };
-            keep_subscribers.push(
+            keep_subscribe_resolvers.push(
                 first
                     && v.check_field(type_name, &reg.field)
                     && v.check_subscription_root(type_name, &reg.field),
@@ -1931,11 +1946,11 @@ impl ServerBuilder {
         }
         if schema_known {
             let has_resolver = |t: &str, f: &str| seen.contains_key(&(t, f));
-            let has_subscriber = |t: &str, f: &str| subscribed.contains_key(&(t, f));
+            let has_subscribe_resolver = |t: &str, f: &str| subscribed.contains_key(&(t, f));
             v.check_required(
                 self.requirements,
                 &has_resolver,
-                &has_subscriber,
+                &has_subscribe_resolver,
                 &defaulted,
             );
         }
@@ -1981,7 +1996,7 @@ impl ServerBuilder {
                 }
                 keep_scalars.push(v.check_scalar(name));
             }
-            if schema_known && self.requirements.scalar_coercers {
+            if schema_known && self.requirements.scalars {
                 v.check_scalars_implemented(&seen_scalars);
             }
         }
@@ -2146,7 +2161,11 @@ impl ServerBuilder {
                 }
             }
         }
-        for (reg, kept) in self.subscribers.into_iter().zip(keep_subscribers) {
+        for (reg, kept) in self
+            .subscribe_resolvers
+            .into_iter()
+            .zip(keep_subscribe_resolvers)
+        {
             if !kept {
                 continue;
             }
@@ -2158,8 +2177,8 @@ impl ServerBuilder {
                     .to_owned(),
             };
             let resolver = match reg.make {
-                SubscriberMake::Factory(make) => make(&shared),
-                SubscriberMake::Ready(r) => r,
+                SubscribeResolverMake::Factory(make) => make(&shared),
+                SubscribeResolverMake::Ready(r) => r,
             };
             registry.register_subscription_impl(type_name, reg.field, resolver);
         }
@@ -2345,7 +2364,7 @@ impl ServerBuilder {
                 diags.push(Diagnostic::new(
                     DiagnosticCode::InvalidPersistedOperations,
                     "ServerBuilder::persisted_operations cannot be combined with \
-                         automatic_persisted_queries or trusted_operations",
+                         apq or trusted_operations",
                 ));
                 None
             }
@@ -2520,12 +2539,12 @@ fn apply_wirings(
             let sites = field
                 .directives
                 .iter()
-                .map(|d| (d, DirectiveLocation::FieldDefinition))
+                .map(|d| (d, DirectiveTarget::FieldDefinition))
                 .chain(
                     object
                         .directives
                         .iter()
-                        .map(|d| (d, DirectiveLocation::Object)),
+                        .map(|d| (d, DirectiveTarget::Object)),
                 )
                 .filter_map(|(d, loc)| wiring_for(&d.name).map(|w| (d, loc, w)));
             let mut resolver: Option<Arc<dyn FieldResolver>> = None;
@@ -2578,9 +2597,9 @@ fn apply_wirings(
     }
 }
 
-/// The per-event step a root subscription field has without an event
-/// resolver: the event (the parent value) is the field's value. Directive
-/// wirings on root subscription fields wrap it.
+/// The default event resolver a root subscription field has without a
+/// registered event resolver: the event (the parent value) is the field's
+/// value. Directive wirings on root subscription fields wrap it.
 struct EventValue;
 
 impl FieldResolver for EventValue {
@@ -2708,7 +2727,7 @@ impl<'a> Verifier<'a> {
         let on_subscription_root = self.index.root(OperationType::Subscription) == Some(type_name);
         let (code, message) = match (kind, on_subscription_root) {
             (FieldKind::Resolver | FieldKind::ListStream, true) => (
-                DiagnosticCode::SubscriptionFieldResolver,
+                DiagnosticCode::ResolverOnSubscriptionField,
                 "this is a root subscription field, whose values come from a source stream: \
                  register a subscribe resolver with ServerBuilder::subscription (and, to map each \
                  event, ServerBuilder::subscription_event) instead of a field resolver",
@@ -2739,7 +2758,7 @@ impl<'a> Verifier<'a> {
             self.diags.push(
                 Diagnostic::new(
                     DiagnosticCode::NotAListField,
-                    "async-list resolvers produce the items of a list field; this field's type \
+                    "list-stream resolvers produce the items of a list field; this field's type \
                      is not a list (register a field resolver instead)",
                 )
                 .at(format!("{type_name}.{field}")),
@@ -2782,9 +2801,9 @@ impl<'a> Verifier<'a> {
 
     fn check_required(
         &mut self,
-        req: ResolverRequirements,
+        req: Requirements,
         has_resolver: &dyn Fn(&str, &str) -> bool,
-        has_subscriber: &dyn Fn(&str, &str) -> bool,
+        has_subscribe_resolver: &dyn Fn(&str, &str) -> bool,
         defaulted: &FastHashSet<(&str, &str)>,
     ) {
         let subscription_root = self.index.root(OperationType::Subscription);
@@ -2801,7 +2820,7 @@ impl<'a> Verifier<'a> {
                 }
                 for f in self.index.type_fields(t) {
                     let fname = self.index.field_name(f);
-                    if !has_subscriber(type_name, fname) {
+                    if !has_subscribe_resolver(type_name, fname) {
                         self.diags.push(
                             Diagnostic::new(
                                 DiagnosticCode::MissingSubscribeResolver,
@@ -2838,7 +2857,7 @@ impl<'a> Verifier<'a> {
                         DiagnosticCode::MissingResolver,
                         format!(
                             "no resolver is registered: {reason} (register one, or declare the \
-                             field with ServerBuilder::default_resolver)"
+                             field with ServerBuilder::property_field)"
                         ),
                     )
                     .at(format!("{type_name}.{fname}")),

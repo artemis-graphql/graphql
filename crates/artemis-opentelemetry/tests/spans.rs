@@ -13,7 +13,7 @@ use artemis_opentelemetry::{
 use artemis_opentelemetry::{
     RequestTraceContext, current_context, current_span_context, inject_current_context,
 };
-use artemis_server::{Error, FieldError, Request, Server, Value, stream};
+use artemis_server::{Error, FederatedTracingOptions, FieldError, Request, Server, Value, stream};
 #[cfg(feature = "http")]
 use axum::Router;
 #[cfg(feature = "http")]
@@ -684,7 +684,7 @@ async fn resolvers_fast_path_preserves_nested_custom_resolvers_and_ftv1() {
                 .unwrap_or("");
             Ok(format!("computed:{label}"))
         })
-        .federated_tracing(true)
+        .federated_tracing(FederatedTracingOptions::new())
         .instrumentation(
             OpenTelemetryInstrumentation::new(provider.tracer("test"))
                 .field_spans(FieldSpans::Resolvers),

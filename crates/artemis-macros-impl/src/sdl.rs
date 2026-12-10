@@ -924,7 +924,7 @@ pub fn parse_crate_config(toml: &str) -> Result<Option<Vec<String>>, String> {
 
 /// Files of `path`: itself, or every `.graphql` / `.graphqls` / `.gql`
 /// file under a directory (recursively, in path order), like
-/// `ServerBuilder::sdl_file`, collecting each file's `(mtime, size)` stamp
+/// `ServerBuilder::sdl_path`, collecting each file's `(mtime, size)` stamp
 /// from the same `metadata` call.
 fn collect_files(
     path: &Path,

@@ -22,8 +22,8 @@ use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
-    AsFieldValue, AsyncEntityResolver, AsyncResolver, AsyncStreamResolver, Ctx, EntityCtx, Error,
-    FromValue, IntoEvent, IntoValue, ObjectField, OrderedMap, Registration, Representation,
+    AsFieldValue, AsyncEntityResolver, AsyncFieldResolver, AsyncStreamResolver, Ctx, EntityCtx,
+    Error, FromValue, IntoEvent, IntoValue, ObjectField, OrderedMap, Registration, Representation,
     ServerBuilder, StreamItem, TakeFieldValue, TypedObject, Value, codes, enum_value, input_field,
     input_field_or_else, input_object, stream::Stream, unknown_enum_value,
 };
@@ -726,7 +726,7 @@ where
         })
         .resolver_impl("Listing", "author", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: ListingResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+            impl<__R: ListingResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = Author;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
                     let parent = ctx.parent::<Listing>()?;
@@ -749,7 +749,7 @@ where
         })
         .resolver_impl("Product", "author", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: ProductResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+            impl<__R: ProductResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = Author;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
                     let parent = ctx.parent::<Product>()?;
@@ -804,7 +804,7 @@ where
     builder
         .resolver_impl("Query", "product", {
             struct __Handler<__R>(Arc<__R>);
-            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncResolver for __Handler<__R> {
+            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = Option<Product>;
                 async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
                     let args = QueryProductArgs::from_ctx(ctx)?;

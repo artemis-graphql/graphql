@@ -142,13 +142,14 @@ when auto-detection is not what you want.
 
 Apollo Router and Gateway request subgraph field-level traces by sending the
 HTTP header `apollo-federation-include-trace: ftv1`. Enable inline tracing on
-a server with a single builder call, `ServerBuilder::federated_tracing(true)`
-(or `federated_tracing_options` for error masking or a custom activation
-predicate):
+a server with a single builder call,
+`ServerBuilder::federated_tracing(FederatedTracingOptions::new())` (configure
+`FederatedTracingOptions` for error masking or a custom activation predicate):
 
 ```rust
 use artemis_server::{
-    FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingRequest, Request, Server, Value,
+    FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions, FederatedTracingRequest, Request,
+    Server, Value,
 };
 
 const SDL: &str = r#"
@@ -167,7 +168,7 @@ let server = Server::builder()
             ("name", Value::from(format!("Widget {upc}"))),
         ]))
     })
-    .federated_tracing(true)
+    .federated_tracing(FederatedTracingOptions::new())
     .build()
     .unwrap();
 

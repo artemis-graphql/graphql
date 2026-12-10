@@ -8,7 +8,7 @@
 //! error mappers. [`ServerBuilder::build`] checks every registration
 //! against the schema and fails at startup — listing every problem at once
 //! — when a resolver names a type or field that does not exist, when a
-//! field that needs a resolver has none (see [`ResolverRequirements`]),
+//! field that needs a resolver has none (see [`Requirements`]),
 //! when something is registered twice, or when a federation entity has no
 //! entity resolver.
 //!
@@ -50,7 +50,8 @@
 //!   [`ServerBuilder::resolver`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
-//!   [`ServerBuilder::error_mapper`]) or explicitly exposed.
+//!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]) or
+//!   explicitly exposed.
 //!
 //! Everything is plain method calls — no macros are needed. Front-end
 //! crates such as `artemis-schema-first` (proc macros with compile-time
@@ -158,24 +159,24 @@ pub use artemis_federation::{
     FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,
     FederatedTracingRequest, Representation,
 };
-pub use builder::{FederationMode, ResolverRequirements, ServerBuilder};
+pub use builder::{FederationMode, Requirements, ServerBuilder};
 pub use context::{Ctx, EntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
-pub use directive::{DirectiveLocation, DirectiveSite, DirectiveWiring};
+pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 pub use entity::AsyncEntityResolver;
 pub use error::{
     Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
 };
 pub use handler::{
-    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, FieldItem, FieldOutput,
-    IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver, IntoSubscriptionResolver,
-    ResolveOutput, StreamOutput, marker,
+    AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
+    FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
+    IntoSubscriptionResolver, SubscriptionOutput, marker,
 };
 pub use id::Id;
-pub use local::{IntoResolveOutput, WithLocal};
+pub use local::{IntoResolvedValue, WithLocal};
 pub use registration::Registration;
 pub use resolver::{
-    AsyncResolver, DetachedAsyncResolver, MapResult, PropertyResolver, map_future_err,
+    AsyncFieldResolver, DetachedFieldResolver, MapResult, PropertyResolver, map_future_err,
     map_future_ok,
 };
 pub use server::{Request, Response, Server};

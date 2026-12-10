@@ -54,7 +54,7 @@ non-root async field calls) for both dynamic `Value::Object` parents and
 - **Detached closures** (`resolver("Type", "field", |ctx| { ... Ok(async move { ... }) })`)
   are the default and lowest-cost form: inputs are extracted synchronously
   before boxing a small future on `FieldResolver::resolve_detached_borrowed`.
-- **Borrowing `async fn` (`resolver_async_fn`) and `AsyncResolver`
+- **Borrowing `async fn` (`resolver_async_fn`) and `AsyncFieldResolver`
   (`resolver_impl`)** route through `FieldResolver::resolve_owned`
   (`OwnedResolveContext`) so the future can borrow `&Ctx<'_>` across
   `.await`. Both forms allocate the same number of blocks (with

@@ -43,7 +43,7 @@ let logged = Arc::new(Mutex::new(Vec::new()));
 let log = Arc::clone(&logged);
 let server = Server::builder()
     .sdl("type Query { product(sku: ID!): String secret: String denied: String }")
-    .map_error::<NotFound>()
+    .map_error_impl::<NotFound>()
     .on_internal_error(move |e| log.lock().unwrap().push(e.to_string()))
     .query("product", |ctx| -> Result<String, Error> {
         Err(NotFound(ctx.arg("sku")?).into())
@@ -68,8 +68,8 @@ assert!(!r.json().contains("hunter2"));
 assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
 ```
 
-- `map_error::<E>()` registers a mapper for a type that implements
-  `ToFieldError`. `error_mapper(|e: &E| ...)` does the same for types you do
+- `map_error_impl::<E>()` registers a mapper for a type that implements
+  `ToFieldError`. `map_error(|e: &E| ...)` does the same for types you do
   not own.
 - `expose_internal_errors(true)` sends internal errors' `Display` text
   instead of masking it. Use it in development only.
@@ -77,8 +77,8 @@ assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
   `NOT_FOUND`, `UNAUTHENTICATED`, `FORBIDDEN`, `INTERNAL_SERVER_ERROR`).
 - Errors in deferred and streamed fields, entity resolvers, subscription
   events and scalar coercions go through the same policy.
-- `Server::map_error` maps an error the same way outside a resolver, for
-  example in a transport.
+- `server.error_policy().map(...)` maps an error the same way outside a
+  resolver, for example in a transport.
 
 Field errors follow GraphQL null propagation. A failed non-null field
 nulls its nearest nullable ancestor. Request errors (parse, validation,

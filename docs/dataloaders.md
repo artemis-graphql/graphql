@@ -63,7 +63,7 @@ assert_eq!(batches.load(Ordering::SeqCst), 1);
 
 - `loader` registers a cloneable batch loader. `loader_with_config`
   also sets a `LoaderConfig` (maximum batch size, caching). `loader_factory` and
-  `loader_factory_named` take a factory. `loader_factory_with_context` builds the loader
+  `loader_factory_named` take a factory. `loader_factory_with_data` builds the loader
   from request data, for example the caller's credentials.
 - `ctx.loader::<L>()` gets this request scope's loader.
 - `entity_loader::<L>("Product", "sku")` serves federation `_entities`

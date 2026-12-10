@@ -268,14 +268,14 @@ fn premark_paths(plan: &Plan<'_>) {
                                 p.mark(Rt::AsyncStreamResolver);
                                 p.mark(Rt::IntoEvent);
                             } else {
-                                p.mark(Rt::AsyncResolver);
+                                p.mark(Rt::AsyncFieldResolver);
                             }
                         }
                         if let Some(e) = m.kind.event() {
                             p.mark(Rt::FromValue);
                             if e.is_async {
                                 p.mark(Rt::Future);
-                                p.mark(Rt::AsyncResolver);
+                                p.mark(Rt::AsyncFieldResolver);
                             }
                         }
                     }
@@ -2696,7 +2696,7 @@ impl Emitter<'_> {
             }
             for &(t, f) in &self.plan.properties {
                 c.begin_line();
-                c.push(".default_resolver(");
+                c.push(".property_field(");
                 c.push_lit(t);
                 c.push(", ");
                 c.push_lit(f);
@@ -2736,7 +2736,7 @@ impl Emitter<'_> {
                 + parse.len()
                 + ")".len()
         } else if let Some(&(t, f)) = self.plan.properties.first() {
-            "builder.default_resolver(".len() + lit_len(t) + ", ".len() + lit_len(f) + ")".len()
+            "builder.property_field(".len() + lit_len(t) + ", ".len() + lit_len(f) + ")".len()
         } else {
             return false;
         };
@@ -2755,7 +2755,7 @@ impl Emitter<'_> {
             c.push(parse);
             c.push_char(')');
         } else if let Some(&(t, f)) = self.plan.properties.first() {
-            c.push(".default_resolver(");
+            c.push(".property_field(");
             c.push_lit(t);
             c.push(", ");
             c.push_lit(f);
@@ -2990,7 +2990,7 @@ impl Emitter<'_> {
             let err_rt = self.rt(Rt::Error);
             let send = self.rt(Rt::Send);
             let sync = self.rt(Rt::Sync);
-            let handler_trait = self.rt(Rt::AsyncResolver);
+            let handler_trait = self.rt(Rt::AsyncFieldResolver);
             c.begin_line();
             c.push(".subscription_event_impl(");
             c.push_lit(m.field);
@@ -3226,15 +3226,17 @@ impl Emitter<'_> {
                 ("subscription_impl", self.rt(Rt::AsyncStreamResolver))
             }
             MethodKind::ListStream { .. } => ("list_stream_impl", self.rt(Rt::AsyncStreamResolver)),
-            MethodKind::Plain => ("resolver_impl", self.rt(Rt::AsyncResolver)),
+            MethodKind::Plain => ("resolver_impl", self.rt(Rt::AsyncFieldResolver)),
         };
 
         c.begin_line();
         c.push(receiver);
         c.push(call);
         c.push_char('(');
-        c.push_lit(type_name);
-        c.push(", ");
+        if !matches!(m.kind, MethodKind::Subscription { .. }) {
+            c.push_lit(type_name);
+            c.push(", ");
+        }
         c.push_lit(m.field);
         c.push(", {");
         c.end_open();

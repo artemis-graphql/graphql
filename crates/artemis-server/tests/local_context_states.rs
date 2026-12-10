@@ -107,11 +107,11 @@ fn nested_with_local_matches_list_with_local_precedence_and_clear_semantics() {
 
 #[test]
 fn with_local_empty_with_noop_update_stays_none() {
-    use artemis_server::IntoResolveOutput;
+    use artemis_server::IntoResolvedValue;
 
     let rv = WithLocal::empty(Value::Null)
         .with_update(LocalContextUpdate::ExtendMany(OrderedMap::new()))
-        .into_resolve_output();
+        .into_resolved_value();
     assert!(rv.local_updates.is_none());
 }
 
@@ -121,7 +121,7 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
     use std::sync::Arc;
 
     use artemis_core::{LocalContext, LocalContextTree, ResolvedValue};
-    use artemis_server::IntoResolveOutput;
+    use artemis_server::IntoResolvedValue;
 
     let noop = LocalContextTree::Scoped {
         update: LocalContextUpdate::ExtendMany(OrderedMap::new()),
@@ -136,7 +136,7 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
             Some(Box::new(noop.clone())),
         )),
     ]
-    .into_resolve_output();
+    .into_resolved_value();
     assert_eq!(
         all_noop.value,
         Value::List(vec![Value::Int(0), Value::Int(1)])
@@ -168,7 +168,7 @@ fn collect_list_outputs_canonicalizes_noop_and_single_entry_trees() {
             RowNote("three"),
         )),
     ]
-    .into_resolve_output();
+    .into_resolved_value();
     assert_eq!(
         mixed.value,
         Value::List(vec![

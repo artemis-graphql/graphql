@@ -32,7 +32,7 @@ pub enum DiagnosticCode {
     /// Two resolvers are registered for the same field.
     DuplicateResolver,
     /// A field that needs a resolver (see
-    /// [`crate::ResolverRequirements`]) has none.
+    /// [`crate::Requirements`]) has none.
     MissingResolver,
     /// A type resolver is registered on a type that is not an interface or
     /// union.
@@ -44,7 +44,7 @@ pub enum DiagnosticCode {
     /// Two implementations are registered for the same scalar.
     DuplicateScalar,
     /// A custom scalar has no implementation while
-    /// [`crate::ResolverRequirements::scalar_coercers`] is on.
+    /// [`crate::Requirements::scalars`] is on.
     MissingScalar,
     /// A directive wiring names a directive the schema does not declare.
     UnknownDirective,
@@ -73,17 +73,18 @@ pub enum DiagnosticCode {
     DuplicateAppData,
     /// Two error mappers are registered for the same error type.
     DuplicateErrorMapper,
-    /// A field resolver (or `default_resolver`) is registered on a root
-    /// subscription field, whose values come from its source stream.
-    SubscriptionFieldResolver,
+    /// A field resolver (or [`crate::ServerBuilder::property_field`]) is
+    /// registered on a root subscription field, whose values come from its
+    /// source stream.
+    ResolverOnSubscriptionField,
     /// A subscribe resolver or event resolver is registered on a field that
     /// is not a root subscription field.
     NotASubscriptionField,
     /// A root subscription field has no subscribe resolver (it is required
-    /// with [`crate::ResolverRequirements::root_fields`], and always when an
+    /// with [`crate::Requirements::root_fields`], and always when an
     /// event resolver is registered for it).
     MissingSubscribeResolver,
-    /// An async-list resolver (a field returning a `Stream` or registered via
+    /// A list-stream resolver (a field returning a `Stream` or registered via
     /// [`crate::ServerBuilder::list_stream_impl`]) is registered on a
     /// field whose type is not a list.
     NotAListField,
@@ -124,7 +125,7 @@ impl DiagnosticCode {
             Self::MissingLoader => "MISSING_LOADER",
             Self::DuplicateAppData => "DUPLICATE_APP_DATA",
             Self::DuplicateErrorMapper => "DUPLICATE_ERROR_MAPPER",
-            Self::SubscriptionFieldResolver => "SUBSCRIPTION_FIELD_RESOLVER",
+            Self::ResolverOnSubscriptionField => "RESOLVER_ON_SUBSCRIPTION_FIELD",
             Self::NotASubscriptionField => "NOT_A_SUBSCRIPTION_FIELD",
             Self::MissingSubscribeResolver => "MISSING_SUBSCRIBE_RESOLVER",
             Self::NotAListField => "NOT_A_LIST_FIELD",
@@ -193,7 +194,7 @@ impl BuildError {
     }
 
     /// Diagnostics with `code`.
-    pub fn with_code(&self, code: DiagnosticCode) -> impl Iterator<Item = &Diagnostic> {
+    pub fn diagnostics_with_code(&self, code: DiagnosticCode) -> impl Iterator<Item = &Diagnostic> {
         self.diagnostics.iter().filter(move |d| d.code == code)
     }
 }

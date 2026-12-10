@@ -2,7 +2,7 @@ error[E0277]: `NotGraphQL` cannot be returned from a field resolver
   --> tests/ui/async_fn_bad_return_type.rs:27:10
    |
 27 |         .query_async_fn("a", bad_item)
-   |          ^^^^^^^^^^^^^^ expected a GraphQL value (`IntoResolveOutput` / `IntoValue`) or a `Stream` of list items (`Stream<Item: IntoEvent> + Send + 'static`)
+   |          ^^^^^^^^^^^^^^ expected a GraphQL value (`IntoResolvedValue` / `IntoValue`) or a `Stream` of list items (`Stream<Item: IntoEvent> + Send + 'static`)
    |
 help: the trait `FieldItem<_>` is not implemented for `NotGraphQL`
   --> tests/ui/async_fn_bad_return_type.rs:3:1

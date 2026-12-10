@@ -266,7 +266,7 @@ fn list_stream_registrations_are_verified() {
                 Some("Subscription.s".to_owned())
             ),
             (
-                DiagnosticCode::SubscriptionFieldResolver,
+                DiagnosticCode::ResolverOnSubscriptionField,
                 Some("Subscription.s".to_owned())
             ),
             (

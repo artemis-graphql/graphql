@@ -347,7 +347,7 @@ fn configuration_maps_types_scalars_and_fields() {
     );
     assert!(code.contains("pub links: Vec<WebPage>,"));
     assert!(
-        code.contains(r#".default_resolver("Page", "links")"#),
+        code.contains(r#".property_field("Page", "links")"#),
         "{code}"
     );
     // The split layout: one submodule per section.
@@ -576,7 +576,7 @@ fn map_type_uses_typed_parent_fast_path() {
         code.contains("-> impl Future<Output = Result<String, Error>> + Send;"),
         "{code}"
     );
-    assert!(!code.contains("DetachedAsyncResolver"), "{code}");
+    assert!(!code.contains("DetachedFieldResolver"), "{code}");
     assert!(!code.contains("use<'a"), "{code}");
     assert!(
         code.contains(

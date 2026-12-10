@@ -529,7 +529,7 @@ async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_secs(30)))
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .query("slow", move |_| {
             r.store(true, Ordering::SeqCst);
             async {

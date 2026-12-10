@@ -19,7 +19,7 @@ subscriptions).
 
 ## Automatic Persisted Queries (APQ)
 
-Enable APQ on `ServerBuilder` with `automatic_persisted_queries(ApqConfig)`:
+Enable APQ on `ServerBuilder` with `apq(ApqConfig)`:
 
 ```rust
 use artemis_server::{
@@ -32,7 +32,7 @@ let server = Server::builder()
         let name: String = ctx.arg("name")?;
         Ok(format!("Hello, {name}!"))
     })
-    .automatic_persisted_queries(
+    .apq(
         ApqConfig::new()
             .max_entries(1_024)
             .max_bytes(4 * 1024 * 1024)
@@ -190,7 +190,7 @@ Allow-list mode cannot be combined with APQ; `ServerBuilder::build` rejects
 that combination at startup with `DiagnosticCode::InvalidPersistedOperations`.
 If you want pre-registered operations *and* dynamic APQ during a migration, use
 `TrustedOperationsConfig::permissive` together with
-`automatic_persisted_queries`.
+`apq`.
 
 ## Security properties
 

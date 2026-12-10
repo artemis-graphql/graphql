@@ -207,10 +207,7 @@ async fn the_extractor_refuses_an_apq_mutation_over_get() {
         request.execute(&server).await
     }
     let bumps = Arc::new(AtomicUsize::new(0));
-    let server = builder(&bumps)
-        .automatic_persisted_queries(ApqConfig::default())
-        .build()
-        .unwrap();
+    let server = builder(&bumps).apq(ApqConfig::default()).build().unwrap();
     let app: Router = Router::new()
         .route("/graphql", get(handler).post(handler))
         .with_state(server);
@@ -250,10 +247,7 @@ async fn the_extractor_refuses_an_apq_mutation_over_get() {
 #[tokio::test]
 async fn a_mutation_registered_between_the_check_and_execution_is_not_run_over_get() {
     let bumps = Arc::new(AtomicUsize::new(0));
-    let server = builder(&bumps)
-        .automatic_persisted_queries(ApqConfig::default())
-        .build()
-        .unwrap();
+    let server = builder(&bumps).apq(ApqConfig::default()).build().unwrap();
     let ext = format!(
         r#"{{"persistedQuery":{{"version":1,"sha256Hash":"{}"}}}}"#,
         sha256_hex(BUMP.as_bytes())
@@ -459,7 +453,7 @@ async fn an_apq_retry_under_multipart_is_labelled_graphql_response_json() {
     let bumps = Arc::new(AtomicUsize::new(0));
     let server = builder(&bumps)
         .incremental_delivery(true)
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     let service = GraphQL::new(server).multipart(true);

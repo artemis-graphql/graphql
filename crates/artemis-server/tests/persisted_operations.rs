@@ -154,7 +154,7 @@ fn base_builder() -> artemis_server::ServerBuilder {
 async fn apq_full_exchange_skips_parse_and_validate_on_hit() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_builder()
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .instrumentation(counter.clone())
         .build()
         .expect("valid server");
@@ -244,7 +244,7 @@ async fn apq_full_exchange_skips_parse_and_validate_on_hit() {
 async fn apq_hash_mismatch_and_bad_version_are_rejected_and_not_registered() {
     let counter = Arc::new(PhaseCounter::default());
     let server = base_builder()
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .instrumentation(counter.clone())
         .build()
         .unwrap();
@@ -304,7 +304,7 @@ async fn apq_registers_only_after_validation_and_depth_guards_succeed() {
     let auth_guard = Arc::new(RequireAdminForIntrospection::default());
     let server = base_builder()
         .max_depth(Some(3))
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .instrumentation(MaxDepthInstrumentation::new(4))
         .instrumentation(MaxComplexityInstrumentation::new(20))
         .instrumentation(auth_guard)
@@ -401,7 +401,7 @@ async fn apq_registers_only_after_validation_and_depth_guards_succeed() {
 async fn apq_works_with_document_cache_disabled_and_with_subscriptions() {
     let server = base_builder()
         .document_cache(None)
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .unwrap();
     assert!(server.document_cache().is_none());
@@ -452,7 +452,7 @@ async fn apq_works_with_document_cache_disabled_and_with_subscriptions() {
 #[tokio::test]
 async fn apq_bounds_and_flood_resistance_protect_hot_entries() {
     let server = base_builder()
-        .automatic_persisted_queries(
+        .apq(
             ApqConfig::new()
                 .max_entries(8)
                 .max_bytes(8 * 1024)
@@ -542,7 +542,7 @@ async fn apq_shared_cache_shares_bounds_with_document_cache() {
     ));
     let server = base_builder()
         .shared_document_cache(Arc::clone(&shared))
-        .automatic_persisted_queries(ApqConfig::new().shared_cache(Arc::clone(&shared)))
+        .apq(ApqConfig::new().shared_cache(Arc::clone(&shared)))
         .build()
         .unwrap();
 
@@ -733,7 +733,7 @@ async fn allow_list_cannot_be_combined_with_apq() {
     let manifest = OperationManifest::new().hashed_operation("{ hello }");
     let err = base_builder()
         .trusted_operations(TrustedOperationsConfig::allow_list(manifest))
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .build()
         .expect_err("allow-list + APQ must be rejected at build time");
     assert!(
@@ -753,7 +753,7 @@ async fn permissive_trusted_store_never_evicted_by_apq_or_freeform_floods() {
     let server = base_builder()
         .document_cache(Some(DocumentCacheConfig::new().max_entries(4)))
         .trusted_operations(TrustedOperationsConfig::permissive(manifest))
-        .automatic_persisted_queries(ApqConfig::new().max_entries(4))
+        .apq(ApqConfig::new().max_entries(4))
         .instrumentation(counter.clone())
         .build()
         .unwrap();
@@ -893,7 +893,7 @@ async fn per_request_validation_and_max_depth_still_reject_on_apq_and_trusted_hi
     // A) APQ: authenticated caller registers introspection; unauthenticated APQ hit MUST be rejected.
     let guard_apq = Arc::new(RequireAdminForIntrospection::default());
     let apq_server = base_builder()
-        .automatic_persisted_queries(ApqConfig::default())
+        .apq(ApqConfig::default())
         .instrumentation(guard_apq.clone())
         .build()
         .unwrap();

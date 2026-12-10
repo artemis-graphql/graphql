@@ -24,8 +24,8 @@ use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_federation::{RepresentationEntityResolver, SubgraphBuilder};
 use artemis_schema_first::SimpleObject;
 use artemis_server::{
-    AsyncResolver, Ctx, Error, IntoValue, Request, Response, ResponseStream, Server, ServerBuilder,
-    ToFieldError, stream,
+    AsyncFieldResolver, Ctx, Error, IntoValue, Request, Response, ResponseStream, Server,
+    ServerBuilder, ToFieldError, stream,
 };
 
 // ---------------------------------------------------------------------------
@@ -555,11 +555,11 @@ fn dataloader_async_fn() -> Workload {
     }
 }
 
-/// Same N+1 dataloader workload registered via `AsyncResolver` (`resolver_impl`)
+/// Same N+1 dataloader workload registered via `AsyncFieldResolver` (`resolver_impl`)
 /// to verify `resolver_async_fn` adds zero overhead over the borrowing trait path.
 fn dataloader_async_resolver() -> Workload {
     struct PostAuthor;
-    impl AsyncResolver for PostAuthor {
+    impl AsyncFieldResolver for PostAuthor {
         type Output = Option<Value>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent_field::<i64>("id")?;
@@ -568,7 +568,7 @@ fn dataloader_async_resolver() -> Workload {
     }
 
     struct AuthorOrg;
-    impl AsyncResolver for AuthorOrg {
+    impl AsyncFieldResolver for AuthorOrg {
         type Output = Option<Value>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent_field::<i64>("id")?;
@@ -598,7 +598,7 @@ fn dataloader_async_resolver() -> Workload {
     let core = core_loaders(core).build().unwrap();
 
     Workload {
-        name: "dataloader N+1 (AsyncResolver, 100 posts)",
+        name: "dataloader N+1 (AsyncFieldResolver, 100 posts)",
         fields: 1 + 100 * 5,
         server,
         server_request: Box::new(|| Request::new(LOADER_QUERY)),
@@ -799,11 +799,11 @@ fn dataloader_typed_async_fn() -> Workload {
     typed_core_workload("dataloader N+1 (typed async_fn, 100 posts)", server)
 }
 
-/// Same N+1 dataloader workload with typed parents and `AsyncResolver`
+/// Same N+1 dataloader workload with typed parents and `AsyncFieldResolver`
 /// (`resolver_impl`).
 fn dataloader_typed_async_resolver() -> Workload {
     struct TypedPostAuthor;
-    impl AsyncResolver for TypedPostAuthor {
+    impl AsyncFieldResolver for TypedPostAuthor {
         type Output = Option<TypedAuthor>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent::<TypedPost>()?.id;
@@ -812,7 +812,7 @@ fn dataloader_typed_async_resolver() -> Workload {
     }
 
     struct TypedAuthorOrg;
-    impl AsyncResolver for TypedAuthorOrg {
+    impl AsyncFieldResolver for TypedAuthorOrg {
         type Output = Option<TypedOrg>;
         async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Self::Output, Error> {
             let id = ctx.parent::<TypedAuthor>()?.id;
@@ -829,7 +829,10 @@ fn dataloader_typed_async_resolver() -> Workload {
         .resolver_impl("Author", "org", TypedAuthorOrg)
         .build()
         .unwrap();
-    typed_core_workload("dataloader N+1 (typed AsyncResolver, 100 posts)", server)
+    typed_core_workload(
+        "dataloader N+1 (typed AsyncFieldResolver, 100 posts)",
+        server,
+    )
 }
 
 /// The server's loader-backed `Post.author` / `Author.org` resolvers.
@@ -1016,7 +1019,7 @@ const ERROR_QUERY: &str = "{ items(n: 50) { id stock } }";
 fn errors() -> Workload {
     let server = Server::builder()
         .sdl(ERROR_SDL)
-        .map_error::<OutOfStock>()
+        .map_error_impl::<OutOfStock>()
         .query("items", |ctx| Ok(items(ctx.arg::<i64>("n")?)))
         .resolver("Item", "stock", |ctx| -> Result<i64, Error> {
             Err(OutOfStock(ctx.parent_field("id")?))?
@@ -1602,7 +1605,7 @@ fn persisted_small() -> PersistedWorkload {
     PersistedWorkload {
         name: "small query (6 fields)",
         apq_server: make_base()
-            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .apq(artemis_server::ApqConfig::default())
             .build()
             .unwrap(),
         trusted_server: make_base()
@@ -1671,7 +1674,7 @@ fn persisted_complex() -> PersistedWorkload {
     PersistedWorkload {
         name: "complex query (3 fragments)",
         apq_server: make_base()
-            .automatic_persisted_queries(artemis_server::ApqConfig::default())
+            .apq(artemis_server::ApqConfig::default())
             .build()
             .unwrap(),
         trusted_server: make_base()
