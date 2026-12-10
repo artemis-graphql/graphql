@@ -1,10 +1,33 @@
-//! OpenTelemetry semantic convention constants for GraphQL server spans.
+//! OpenTelemetry semantic convention and Artemis extension constants for
+//! GraphQL tracing spans.
 //!
-//! Attribute keys and span-naming rules follow the OpenTelemetry GraphQL
-//! semantic conventions (`open-telemetry/semantic-conventions`,
-//! `docs/graphql/graphql-spans.md`, `docs/registry/attributes/graphql.md`, and
-//! `docs/general/recording-errors.md`, commit
-//! `17ef7b6fa65f6a07a6014f170ddbf86d12d2920e`, fetched 2026-12-06).
+//! # OpenTelemetry semantic conventions
+//!
+//! The following constants come from the OpenTelemetry semantic conventions
+//! (`open-telemetry/semantic-conventions`, `docs/graphql/graphql-spans.md`,
+//! `docs/registry/attributes/graphql.md`, `docs/general/recording-errors.md`,
+//! and exception attributes, commit
+//! `17ef7b6fa65f6a07a6014f170ddbf86d12d2920e`, fetched 2026-12-06):
+//!
+//! - Request span attributes: [`GRAPHQL_OPERATION_TYPE`],
+//!   [`GRAPHQL_OPERATION_NAME`], [`GRAPHQL_DOCUMENT`]
+//! - Fallback request span name: [`SPAN_REQUEST_FALLBACK`]
+//! - Error attributes: [`ERROR_TYPE`], [`EXCEPTION_MESSAGE`]
+//!
+//! # Artemis extensions
+//!
+//! The remaining constants are Artemis-specific extensions not defined by the
+//! OpenTelemetry specification:
+//!
+//! - Phase and subscription child span names: [`SPAN_PARSE`],
+//!   [`SPAN_VALIDATE`], [`SPAN_SUBSCRIBE`], [`SPAN_EXECUTE`],
+//!   [`SPAN_SUBSCRIPTION_EVENT`]
+//! - Opt-in field span attributes: [`GRAPHQL_FIELD_NAME`],
+//!   [`GRAPHQL_FIELD_PARENT_TYPE`], [`GRAPHQL_FIELD_RETURN_TYPE`],
+//!   [`GRAPHQL_FIELD_PATH`]
+//! - Error event name and attributes: [`EVENT_GRAPHQL_ERROR`],
+//!   [`GRAPHQL_ERROR_PATH`], [`GRAPHQL_ERROR_CODE`]
+//! - Cancellation attribute: [`GRAPHQL_CANCELLED`]
 
 /// The type of GraphQL operation being executed (`"query"`, `"mutation"`,
 /// `"subscription"`).
@@ -45,9 +68,9 @@ pub const ERROR_TYPE_FIELD: &str = "graphql.field";
 /// `error.type` value recorded on failed root request spans.
 pub const ERROR_TYPE_REQUEST: &str = "graphql.error";
 
-/// Fallback span name when `graphql.operation.type` is not available (for
-/// example on a parse failure).
-pub const DEFAULT_OPERATION_SPAN_NAME: &str = "GraphQL Operation";
+/// Fallback request span name when `graphql.operation.type` is not available
+/// (for example on a parse failure).
+pub const SPAN_REQUEST_FALLBACK: &str = "GraphQL Operation";
 
 /// Child span name for the GraphQL parse phase.
 pub const SPAN_PARSE: &str = "graphql.parse";
