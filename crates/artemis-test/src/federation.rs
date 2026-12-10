@@ -10,9 +10,9 @@ use crate::tester::{TestRequest, Tester};
 /// router sends them to `_entities`.
 ///
 /// ```
-/// use artemis_test::Rep;
+/// use artemis_test::EntityRepresentation;
 ///
-/// let rep = Rep::new("Product").field("sku", "apollo-1");
+/// let rep = EntityRepresentation::new("Product").field("sku", "apollo-1");
 /// assert_eq!(
 ///     rep.into_value().to_json_string(),
 ///     r#"{"__typename":"Product","sku":"apollo-1"}"#
@@ -20,13 +20,13 @@ use crate::tester::{TestRequest, Tester};
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 #[must_use]
-pub struct Rep {
+pub struct EntityRepresentation {
     /// In the order added, repeats included (`Debug` and `==` show them;
     /// `into_value` keeps a repeated key's first position and last value).
     fields: Vec<(String, Value)>,
 }
 
-impl Rep {
+impl EntityRepresentation {
     /// A representation of the entity type `typename`.
     pub fn new(typename: &str) -> Self {
         Self {
@@ -47,8 +47,8 @@ impl Rep {
     }
 }
 
-impl From<Rep> for Value {
-    fn from(rep: Rep) -> Self {
+impl From<EntityRepresentation> for Value {
+    fn from(rep: EntityRepresentation) -> Self {
         rep.into_value()
     }
 }
@@ -64,7 +64,7 @@ impl Tester {
     ///
     /// ```
     /// use artemis_server::{Server, Value};
-    /// use artemis_test::{Rep, Tester};
+    /// use artemis_test::{EntityRepresentation, Tester};
     ///
     /// let server = Server::builder()
     ///     .sdl(r#"
@@ -82,16 +82,22 @@ impl Tester {
     /// let tester = Tester::new(server);
     ///
     /// let response = tester
-    ///     .entities([Rep::new("Product").field("sku", "apollo-1")], "... on Product { name }")
+    ///     .entities(
+    ///         [EntityRepresentation::new("Product").field("sku", "apollo-1")],
+    ///         "... on Product { name }",
+    ///     )
     ///     .execute_blocking();
     /// response.assert_ok().assert_data(r#"{"_entities":[{"name":"Lunar Module"}]}"#);
     /// ```
     pub fn entities(
         &self,
-        representations: impl IntoIterator<Item = Rep>,
+        representations: impl IntoIterator<Item = EntityRepresentation>,
         selection: &str,
     ) -> TestRequest<'_> {
-        let reps: Vec<Value> = representations.into_iter().map(Rep::into_value).collect();
+        let reps: Vec<Value> = representations
+            .into_iter()
+            .map(EntityRepresentation::into_value)
+            .collect();
         self.query(format!(
             "query($representations: [_Any!]!) {{ _entities(representations: $representations) {{ {selection} }} }}"
         ))
@@ -230,6 +236,6 @@ impl TestResponse {
     /// If there is no `_entities` list in `data`.
     #[track_caller]
     pub fn entities(&self) -> &[Value] {
-        self.list_at("_entities")
+        self.get_ref("_entities")
     }
 }

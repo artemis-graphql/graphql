@@ -36,7 +36,7 @@ jobs:
           cargo clippy -p artemis-axum --all-targets --features ws -- -D warnings
           cargo clippy -p artemis-axum --all-targets --all-features -- -D warnings
           cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
-          cargo clippy -p artemis-test --all-targets --features axum -- -D warnings
+          cargo clippy -p artemis-test --all-targets --features http -- -D warnings
           cargo clippy -p artemis-test --all-targets --features ws -- -D warnings
 
       # The workspace build unifies `artemis-axum/ws` on (the examples
@@ -73,7 +73,7 @@ jobs:
           cargo test -p artemis-axum --all-features
           cargo test -p artemis-code-first --no-default-features
           cargo test -p artemis-test
-          cargo test -p artemis-test --features axum
+          cargo test -p artemis-test --features http
           cargo test -p artemis-test --features ws
 
       - name: Build documentation

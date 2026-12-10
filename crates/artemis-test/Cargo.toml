@@ -11,7 +11,7 @@ categories = ["development-tools::testing"]
 # The benches need the unpublished `artemis-bench` crate.
 exclude = ["benches/"]
 
-# Document the optional modules (`ws`, `graphiql`, `http`, the macros).
+# Document the optional modules (`http`, `ws`).
 [package.metadata.docs.rs]
 all-features = true
 
@@ -23,7 +23,7 @@ default = []
 # In-process HTTP helpers for `artemis-axum` services (POST, GET, SSE,
 # multipart): `artemis_test::http`. Drives any `tower::Service` (a
 # `GraphQL` service or an axum `Router`) without a socket.
-axum = [
+http = [
     "dep:artemis-axum",
     "dep:axum",
     "dep:bytes",
@@ -34,7 +34,7 @@ axum = [
 # An in-memory `graphql-transport-ws` client for `artemis_axum::ws::GraphQLWs`:
 # `artemis_test::ws`. Needs a tokio runtime (the connection is spawned).
 ws = [
-    "axum",
+    "http",
     "artemis-axum/ws",
     "axum/ws",
     "dep:futures-core",

@@ -72,7 +72,7 @@ tester
     );
 tester
     .execute_blocking("{ count }")
-    .assert_error(ExpectedError::containing(
+    .assert_error(ExpectedError::message_containing(
         "Int cannot represent non 32-bit signed integer value: 2147483648",
     ));
 ```
@@ -116,7 +116,7 @@ tester.execute_blocking(r#"{ double(amount: "1.25") }"#).assert_data(r#"{"double
 tester
     .execute_blocking(r#"{ double(amount: "lots") }"#)
     .assert_request_error()
-    .assert_error(ExpectedError::containing("Money needs two decimals"));
+    .assert_error(ExpectedError::message_containing("Money needs two decimals"));
 ```
 
 `scalar_impl` takes an `artemis_core::ScalarCoercer` implementation instead. The

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use artemis_example_subgraph::{Inventory, SCHEMA, USER_HEADER, app, serve};
 use artemis_server::Value;
 use artemis_test::http::HttpTester;
-use artemis_test::{ExpectedError, Rep, Tester};
+use artemis_test::{EntityRepresentation, ExpectedError, Tester};
 use axum::Router;
 use axum::body::Body;
 use http_body_util::{BodyExt, Full};
@@ -38,8 +38,8 @@ async fn query_with_dataloader_and_custom_scalar() {
     r.assert_status(200);
     assert_eq!(r.content_type(), GQL);
     let r = r.graphql();
-    assert_eq!(r.list_at("products").len(), 4);
-    r.assert_at(
+    assert_eq!(r.get_ref::<&[Value]>("products").len(), 4);
+    r.assert_data_at(
         "products.0",
         r#"{"sku":"apollo-1","name":"Lunar Module","stock":3,"updatedAt":"2024-01-01T00:00:00Z","warehouse":{"code":"HOU","city":"Houston"}}"#,
     );
@@ -58,7 +58,7 @@ async fn query_with_dataloader_and_custom_scalar() {
     r.assert_status(400);
     r.graphql()
         .assert_request_error()
-        .assert_error(ExpectedError::containing("RFC 3339"));
+        .assert_error(ExpectedError::message_containing("RFC 3339"));
 }
 
 #[tokio::test]
@@ -146,7 +146,8 @@ async fn federation_service_and_entities() {
     let before = inventory.product_batches();
     let r = tester
         .entities(
-            ["gemini-7", "missing", "apollo-1"].map(|sku| Rep::new("Product").field("sku", sku)),
+            ["gemini-7", "missing", "apollo-1"]
+                .map(|sku| EntityRepresentation::new("Product").field("sku", sku)),
             "... on Product { sku name warehouse { city } }",
         )
         .execute()
@@ -162,14 +163,21 @@ async fn federation_service_and_entities() {
         .post("query($r: [_Any!]!) { _entities(representations: $r) { ... on Product { sku } } }")
         .variable(
             "r",
-            Value::List(vec![Rep::new("Product").field("sku", "apollo-1").into()]),
+            Value::List(vec![
+                EntityRepresentation::new("Product")
+                    .field("sku", "apollo-1")
+                    .into(),
+            ]),
         )
         .send()
         .await;
     assert_eq!(r.text(), r#"{"data":{"_entities":[{"sku":"apollo-1"}]}}"#);
 
     tester
-        .entities([Rep::new("Product")], "... on Product { sku }")
+        .entities(
+            [EntityRepresentation::new("Product")],
+            "... on Product { sku }",
+        )
         .execute()
         .await
         .assert_error(ExpectedError::any().code("BAD_USER_INPUT"));
@@ -218,7 +226,7 @@ async fn both_response_media_types() {
         if let Some(accept) = accept {
             request = request.accept(accept);
         }
-        let mut built = request.build();
+        let mut built = request.into_request();
         if accept.is_none() {
             built.headers_mut().remove("accept");
         }

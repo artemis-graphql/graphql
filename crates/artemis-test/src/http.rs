@@ -1,4 +1,4 @@
-//! In-process HTTP against an `artemis-axum` service (feature `axum`).
+//! In-process HTTP against an `artemis-axum` service (feature `http`).
 //!
 //! [`HttpTester`] calls any `tower::Service` taking `http::Request<Body>` —
 //! an [`artemis_axum::GraphQL`] service or an axum `Router` with it mounted
@@ -43,6 +43,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 
+use artemis_axum::GRAPHQL_RESPONSE_JSON;
 use artemis_core::{OrderedMap, Value};
 use axum::body::Body;
 use bytes::Bytes;
@@ -55,9 +56,6 @@ use crate::incremental::Incremental;
 use crate::path::truncate;
 use crate::response::TestResponse;
 use crate::stream::incremental_or_panic;
-
-/// `application/graphql-response+json`.
-pub const GRAPHQL_RESPONSE_JSON: &str = "application/graphql-response+json";
 
 /// Sends GraphQL-over-HTTP requests to a `tower::Service` in process.
 #[derive(Debug, Clone)]
@@ -241,16 +239,16 @@ where
 
     /// The `http::Request` this sends.
     #[track_caller]
-    pub fn build(&self) -> http::Request<Body> {
-        let mut params: Vec<(&str, Value)> = vec![("query", Value::from(self.query.as_str()))];
-        if let Some(name) = &self.operation_name {
-            params.push(("operationName", Value::from(name.as_str())));
+    pub fn into_request(self) -> http::Request<Body> {
+        let mut params: Vec<(&str, Value)> = vec![("query", Value::from(self.query))];
+        if let Some(name) = self.operation_name {
+            params.push(("operationName", Value::from(name)));
         }
-        if let Some(v) = &self.variables {
-            params.push(("variables", Value::Object(v.clone())));
+        if let Some(v) = self.variables {
+            params.push(("variables", Value::Object(v)));
         }
-        if let Some(e) = &self.extensions {
-            params.push(("extensions", Value::Object(e.clone())));
+        if let Some(e) = self.extensions {
+            params.push(("extensions", Value::Object(e)));
         }
         let mut builder = http::Request::builder().method(self.method.clone());
         let body = if self.method == Method::GET {
@@ -276,11 +274,10 @@ where
                 .header(http::header::CONTENT_TYPE, "application/json");
             let json = self
                 .body
-                .clone()
                 .unwrap_or_else(|| Value::object(params).to_json_string());
             Body::from(json)
         };
-        for (name, value) in &self.headers {
+        for (name, value) in self.headers {
             builder = builder.header(name, value);
         }
         builder.body(body).expect("a valid request")
@@ -288,14 +285,15 @@ where
 
     /// Send the request and read the whole response.
     pub async fn send(self) -> HttpResponse {
-        self.tester.send(self.build()).await
+        let tester = self.tester;
+        tester.send(self.into_request()).await
     }
 
     /// Send with `Accept: text/event-stream` and read the event stream as
     /// it arrives (for subscriptions that do not end by themselves).
     pub async fn sse(self) -> SseStream {
         let tester = self.tester;
-        let request = self.accept("text/event-stream").build();
+        let request = self.accept("text/event-stream").into_request();
         SseStream::new(tester.call(request).await)
     }
 
@@ -724,7 +722,7 @@ pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseStat
     }
 }
 
-/// Explicit lifecycle of [`SseStream`] across both `next_event()` / `rest()`
+/// Explicit lifecycle of [`SseStream`] across both `next_event()` / `collect()`
 /// and `next_response()` (spec/SseReader.tla).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseStreamState {
@@ -1058,7 +1056,7 @@ impl SseStream {
     ///
     /// As [`next_event`](Self::next_event).
     #[track_caller]
-    pub fn rest(mut self) -> impl Future<Output = Vec<SseEvent>> {
+    pub fn collect(mut self) -> impl Future<Output = Vec<SseEvent>> {
         let location = std::panic::Location::caller();
         async move {
             let mut out = Vec::new();

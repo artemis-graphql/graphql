@@ -270,7 +270,7 @@ fn a_child_announced_with_its_parents_data_is_accepted() {
 // ---------------------------------------------------------------------------
 // HTTP readers (spec/SseReader.tla, spec/MultipartReader.tla)
 
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 mod http_readers {
     use super::panic_message;
     use artemis_test::http::HttpTester;
@@ -572,7 +572,7 @@ mod ws_client {
         let mut client = WsClient::connect(&ws());
         assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
         client.subscribe("1", "{ ok }");
-        let responses = client.operation("1").await.unwrap();
+        let responses = client.collect_for("1").await.unwrap();
         assert_eq!(responses.len(), 1);
         let r = tokio::time::timeout(
             Duration::from_secs(2),

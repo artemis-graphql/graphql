@@ -119,7 +119,7 @@ async fn stock_changes_in_process() {
         .await
         .unwrap_err()
         .assert_request_error()
-        .assert_error(ExpectedError::containing("ID cannot represent"));
+        .assert_error(ExpectedError::message_containing("ID cannot represent"));
 
     // Over WebSocket, with the caller from `connection_init`.
     let ws = GraphQLWs::new(server).on_connection_init(viewer_from_init);
@@ -129,7 +129,7 @@ async fn stock_changes_in_process() {
         r#"{"type":"connection_ack"}"#
     );
     client.subscribe("me", "{ me { id } }");
-    client.operation("me").await.unwrap()[0].assert_data(r#"{"me":{"id":"ada"}}"#);
+    client.collect_for("me").await.unwrap()[0].assert_data(r#"{"me":{"id":"ada"}}"#);
     client.subscribe(
         "s",
         r#"subscription { stockChanged(sku: "apollo-1") { stock } }"#,

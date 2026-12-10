@@ -43,7 +43,7 @@ block_on(async {
         .unwrap()
         .collect_incremental()
         .await;
-    let payloads = incremental.payloads_json();
+    let payloads = incremental.payloads_to_json_strings();
     assert_eq!(
         payloads[0],
         r#"{"data":{"fast":"now","items":[1]},"pending":[{"id":"0","path":[]},{"id":"1","path":["items"]}],"hasNext":true}"#

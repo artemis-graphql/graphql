@@ -4,7 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use artemis_server::{Server, Value};
-use artemis_test::{ExpectedError, Rep, Tester, block_on};
+use artemis_test::{EntityRepresentation, ExpectedError, Tester, block_on};
 
 const SDL: &str = r#"
 extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@shareable"])
@@ -61,9 +61,9 @@ fn entities_by_representation() {
     let r = t
         .entities(
             [
-                Rep::new("Product").field("sku", "apollo-1"),
-                Rep::new("Product").field("sku", "missing"),
-                Rep::new("Product").field("upc", "0042"),
+                EntityRepresentation::new("Product").field("sku", "apollo-1"),
+                EntityRepresentation::new("Product").field("sku", "missing"),
+                EntityRepresentation::new("Product").field("upc", "0042"),
             ],
             "... on Product { sku upc name }",
         )
@@ -71,12 +71,15 @@ fn entities_by_representation() {
     r.assert_ok();
     assert_eq!(r.entities().len(), 3);
     assert_eq!(r.get::<String>("_entities.2.upc"), "0042");
-    assert_eq!(r.value_at("_entities.1"), &Value::Null);
+    assert_eq!(r.get_value("_entities.1"), &Value::Null);
 
     // An unknown type is a per-representation error.
-    t.entities([Rep::new("Nope").field("id", 1)], "__typename")
-        .execute_blocking()
-        .assert_error(ExpectedError::any().path("_entities.0"));
+    t.entities(
+        [EntityRepresentation::new("Nope").field("id", 1)],
+        "__typename",
+    )
+    .execute_blocking()
+    .assert_error(ExpectedError::any().path("_entities.0"));
 }
 
 #[test]
