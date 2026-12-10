@@ -1,5 +1,6 @@
 //! GraphQL AST printer supporting pretty and compact round-trip formatting.
 
+use std::cell::RefCell;
 use std::fmt;
 
 use crate::ast::{
@@ -17,7 +18,11 @@ use crate::compact_str::{CompactStr, INLINE_CAP};
 
 const NEWLINE_SPACES: &str = "\n                                                                ";
 const MAX_FAST_INDENT: usize = (NEWLINE_SPACES.len() - 1) / 2;
-const STAGE_CAP: usize = 1536;
+const STAGE_CAP: usize = 4096;
+
+thread_local! {
+    static PRINT_STAGE: RefCell<[u8; STAGE_CAP]> = const { RefCell::new([0u8; STAGE_CAP]) };
+}
 
 /// Return a bitmask with bit 7 set in each byte lane that is `< 0x20` or `'"'`.
 /// Non-ASCII UTF-8 bytes (`>= 0x80`) have bit 7 clear (always safe in block strings).
@@ -127,20 +132,34 @@ pub fn print_document_with_options(doc: &Document, options: PrintOptions) -> Str
         }
     };
 
-    let sink = BufferedSink::new(estimated_cap);
-    if options.compact {
-        let mut printer = Printer::<_, true, false>::new(sink, options.indent);
-        printer.print_document(doc);
-        printer.into_sink().into_string()
-    } else if options.indent == "  " {
-        let mut printer = Printer::<_, false, true>::new(sink, "  ");
-        printer.print_document(doc);
-        printer.into_sink().into_string()
-    } else {
-        let mut printer = Printer::<_, false, false>::new(sink, options.indent);
-        printer.print_document(doc);
-        printer.into_sink().into_string()
-    }
+    with_stage(|stage| {
+        let sink = BufferedSink::new(stage, estimated_cap);
+        if options.compact {
+            let mut printer = Printer::<_, true, false>::new(sink, options.indent);
+            printer.print_document(doc);
+            printer.into_sink().into_string()
+        } else if options.indent == "  " {
+            let mut printer = Printer::<_, false, true>::new(sink, "  ");
+            printer.print_document(doc);
+            printer.into_sink().into_string()
+        } else {
+            let mut printer = Printer::<_, false, false>::new(sink, options.indent);
+            printer.print_document(doc);
+            printer.into_sink().into_string()
+        }
+    })
+}
+
+#[inline]
+fn with_stage<R>(f: impl FnOnce(&mut [u8; STAGE_CAP]) -> R) -> R {
+    PRINT_STAGE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut fallback = [0u8; STAGE_CAP];
+            f(&mut fallback)
+        }
+    })
 }
 
 /// Format a single [`Value`] into GraphQL syntax.
@@ -260,54 +279,101 @@ trait Sink {
     fn write_unicode_escape(&mut self, code: u32);
 
     #[inline]
-    fn write_prefixed_compact(&mut self, prefix: &[u8], s: &CompactStr) {
+    fn write_wrapped_utf8<const P: usize, const S: usize>(
+        &mut self,
+        prefix: &[u8; P],
+        bytes: &[u8],
+        suffix: &[u8; S],
+    ) {
+        self.write_utf8_bytes(prefix);
+        self.write_utf8_bytes(bytes);
+        self.write_utf8_bytes(suffix);
+    }
+
+    #[inline]
+    fn write_prefixed_compact<const P: usize>(&mut self, prefix: &[u8; P], s: &CompactStr) {
         self.write_utf8_bytes(prefix);
         self.write_compact(s);
     }
 
     #[inline]
-    fn write_simple_typed_field(
+    fn write_indented_typed_field(
         &mut self,
-        prefix: &str,
         name: &CompactStr,
-        sep: &str,
         ty_name: &CompactStr,
         non_null: bool,
     ) {
-        self.write_str(prefix);
+        self.write_str("\n  ");
         self.write_compact(name);
-        self.write_str(sep);
+        self.write_str(": ");
         if non_null {
             self.write_compact_and_byte(ty_name, b'!');
         } else {
             self.write_compact(ty_name);
         }
     }
+
+    #[inline]
+    fn write_inline_typed_field(
+        &mut self,
+        name: &CompactStr,
+        ty_name: &CompactStr,
+        non_null: bool,
+        compact: bool,
+    ) {
+        self.write_compact(name);
+        self.write_str(if compact { ":" } else { ": " });
+        if non_null {
+            self.write_compact_and_byte(ty_name, b'!');
+        } else {
+            self.write_compact(ty_name);
+        }
+    }
+
+    #[inline]
+    fn write_list_named_type(
+        &mut self,
+        name: &CompactStr,
+        item_non_null: bool,
+        list_non_null: bool,
+    ) {
+        self.write_ascii(b'[');
+        if item_non_null {
+            self.write_compact_and_byte(name, b'!');
+        } else {
+            self.write_compact(name);
+        }
+        if list_non_null {
+            self.write_str("]!");
+        } else {
+            self.write_ascii(b']');
+        }
+    }
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Fixed-size stack-staged byte sink that coalesces tiny writes (identifiers,
+/// Fixed-size staged byte sink that coalesces tiny writes (identifiers,
 /// punctuators, indentation) in L1 cache and avoids per-token `memcpy` calls
 /// and `Vec` capacity checks.
 ///
 /// Documents that fit inside [`STAGE_CAP`] never flush and allocate their exact
 /// final byte length once in [`Self::into_string`]; larger documents reserve
 /// `estimated_cap` once on the first flush.
-struct BufferedSink {
+struct BufferedSink<'a> {
     out: Vec<u8>,
     estimated_cap: usize,
-    stage: [u8; STAGE_CAP],
+    stage: &'a mut [u8; STAGE_CAP],
     pos: usize,
 }
 
-impl BufferedSink {
+impl<'a> BufferedSink<'a> {
     #[inline]
-    fn new(estimated_cap: usize) -> Self {
+    fn new(stage: &'a mut [u8; STAGE_CAP], estimated_cap: usize) -> Self {
         Self {
             out: Vec::new(),
             estimated_cap,
-            stage: [0u8; STAGE_CAP],
+            stage,
             pos: 0,
         }
     }
@@ -344,6 +410,78 @@ impl BufferedSink {
 
     #[cold]
     #[inline(never)]
+    fn write_indented_typed_field_slow(
+        &mut self,
+        name: &CompactStr,
+        ty_name: &CompactStr,
+        non_null: bool,
+    ) {
+        self.write_str("\n  ");
+        self.write_compact(name);
+        self.write_str(": ");
+        if non_null {
+            self.write_compact_and_byte(ty_name, b'!');
+        } else {
+            self.write_compact(ty_name);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_inline_typed_field_slow(
+        &mut self,
+        name: &CompactStr,
+        ty_name: &CompactStr,
+        non_null: bool,
+        compact: bool,
+    ) {
+        self.write_compact(name);
+        self.write_str(if compact { ":" } else { ": " });
+        if non_null {
+            self.write_compact_and_byte(ty_name, b'!');
+        } else {
+            self.write_compact(ty_name);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_list_named_type_slow(
+        &mut self,
+        name: &CompactStr,
+        item_non_null: bool,
+        list_non_null: bool,
+    ) {
+        self.write_ascii(b'[');
+        if item_non_null {
+            self.write_compact_and_byte(name, b'!');
+        } else {
+            self.write_compact(name);
+        }
+        if list_non_null {
+            self.write_str("]!");
+        } else {
+            self.write_ascii(b']');
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_wrapped_utf8_slow(&mut self, prefix: &[u8], bytes: &[u8], suffix: &[u8]) {
+        self.write_utf8_bytes(prefix);
+        self.write_utf8_bytes(bytes);
+        self.write_utf8_bytes(suffix);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_prefixed_compact_slow(&mut self, prefix: &[u8], s: &CompactStr) {
+        self.write_utf8_bytes(prefix);
+        self.write_compact(s);
+    }
+
+    #[cold]
+    #[inline(never)]
     fn write_compact_heap(&mut self, s: &CompactStr) {
         self.write_utf8_bytes(s.as_bytes());
     }
@@ -372,7 +510,7 @@ impl BufferedSink {
     }
 }
 
-impl Sink for BufferedSink {
+impl Sink for BufferedSink<'_> {
     #[inline]
     fn write_str(&mut self, s: &str) {
         let bytes = s.as_bytes();
@@ -419,9 +557,34 @@ impl Sink for BufferedSink {
     }
 
     #[inline]
-    fn write_prefixed_compact(&mut self, prefix: &[u8], s: &CompactStr) {
-        let plen = prefix.len();
-        let max_needed = plen + INLINE_CAP;
+    fn write_wrapped_utf8<const P: usize, const S: usize>(
+        &mut self,
+        prefix: &[u8; P],
+        bytes: &[u8],
+        suffix: &[u8; S],
+    ) {
+        let len = bytes.len();
+        let total = P + len + S;
+        let mut pos = self.pos;
+        if total <= STAGE_CAP {
+            if pos > STAGE_CAP - total {
+                self.flush();
+                pos = 0;
+            }
+            self.stage[pos..pos + P].copy_from_slice(prefix);
+            pos += P;
+            self.stage[pos..pos + len].copy_from_slice(bytes);
+            pos += len;
+            self.stage[pos..pos + S].copy_from_slice(suffix);
+            self.pos = pos + S;
+        } else {
+            self.write_wrapped_utf8_slow(prefix, bytes, suffix);
+        }
+    }
+
+    #[inline]
+    fn write_prefixed_compact<const P: usize>(&mut self, prefix: &[u8; P], s: &CompactStr) {
+        let max_needed = P + INLINE_CAP;
         if let Some((slen, sbuf)) = s.as_inline()
             && max_needed <= STAGE_CAP
         {
@@ -430,42 +593,38 @@ impl Sink for BufferedSink {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos..pos + plen].copy_from_slice(prefix);
-            pos += plen;
+            self.stage[pos..pos + P].copy_from_slice(prefix);
+            pos += P;
             self.stage[pos..pos + INLINE_CAP].copy_from_slice(sbuf);
             self.pos = pos + slen.min(INLINE_CAP);
-            return;
+        } else {
+            self.write_prefixed_compact_slow(prefix, s);
         }
-        self.write_utf8_bytes(prefix);
-        self.write_compact(s);
     }
 
     #[inline]
-    fn write_simple_typed_field(
+    fn write_indented_typed_field(
         &mut self,
-        prefix: &str,
         name: &CompactStr,
-        sep: &str,
         ty_name: &CompactStr,
         non_null: bool,
     ) {
-        let pbytes = prefix.as_bytes();
-        let sbytes = sep.as_bytes();
-        let max_needed = pbytes.len() + INLINE_CAP + sbytes.len() + INLINE_CAP + 1;
-        if let (Some((nlen, nbuf)), Some((tlen, tbuf))) = (name.as_inline(), ty_name.as_inline())
-            && max_needed <= STAGE_CAP
-        {
+        const MAX_NEEDED: usize = 3 + INLINE_CAP + 2 + INLINE_CAP + 1;
+        if let (Some((nlen, nbuf)), Some((tlen, tbuf))) = (name.as_inline(), ty_name.as_inline()) {
             let mut pos = self.pos;
-            if pos > STAGE_CAP - max_needed {
+            if pos > STAGE_CAP - MAX_NEEDED {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos..pos + pbytes.len()].copy_from_slice(pbytes);
-            pos += pbytes.len();
+            self.stage[pos] = b'\n';
+            self.stage[pos + 1] = b' ';
+            self.stage[pos + 2] = b' ';
+            pos += 3;
             self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
             pos += nlen.min(INLINE_CAP);
-            self.stage[pos..pos + sbytes.len()].copy_from_slice(sbytes);
-            pos += sbytes.len();
+            self.stage[pos] = b':';
+            self.stage[pos + 1] = b' ';
+            pos += 2;
             self.stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
             pos += tlen.min(INLINE_CAP);
             if non_null {
@@ -473,15 +632,77 @@ impl Sink for BufferedSink {
                 pos += 1;
             }
             self.pos = pos;
-            return;
-        }
-        self.write_str(prefix);
-        self.write_compact(name);
-        self.write_str(sep);
-        if non_null {
-            self.write_compact_and_byte(ty_name, b'!');
         } else {
-            self.write_compact(ty_name);
+            self.write_indented_typed_field_slow(name, ty_name, non_null);
+        }
+    }
+
+    #[inline]
+    fn write_inline_typed_field(
+        &mut self,
+        name: &CompactStr,
+        ty_name: &CompactStr,
+        non_null: bool,
+        compact: bool,
+    ) {
+        const MAX_NEEDED: usize = INLINE_CAP + 2 + INLINE_CAP + 1;
+        if let (Some((nlen, nbuf)), Some((tlen, tbuf))) = (name.as_inline(), ty_name.as_inline()) {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - MAX_NEEDED {
+                self.flush();
+                pos = 0;
+            }
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
+            pos += nlen.min(INLINE_CAP);
+            self.stage[pos] = b':';
+            pos += 1;
+            if !compact {
+                self.stage[pos] = b' ';
+                pos += 1;
+            }
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
+            pos += tlen.min(INLINE_CAP);
+            if non_null {
+                self.stage[pos] = b'!';
+                pos += 1;
+            }
+            self.pos = pos;
+        } else {
+            self.write_inline_typed_field_slow(name, ty_name, non_null, compact);
+        }
+    }
+
+    #[inline]
+    fn write_list_named_type(
+        &mut self,
+        name: &CompactStr,
+        item_non_null: bool,
+        list_non_null: bool,
+    ) {
+        const MAX_NEEDED: usize = 1 + INLINE_CAP + 3;
+        if let Some((nlen, nbuf)) = name.as_inline() {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - MAX_NEEDED {
+                self.flush();
+                pos = 0;
+            }
+            self.stage[pos] = b'[';
+            pos += 1;
+            self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
+            pos += nlen.min(INLINE_CAP);
+            if item_non_null {
+                self.stage[pos] = b'!';
+                pos += 1;
+            }
+            self.stage[pos] = b']';
+            pos += 1;
+            if list_non_null {
+                self.stage[pos] = b'!';
+                pos += 1;
+            }
+            self.pos = pos;
+        } else {
+            self.write_list_named_type_slow(name, item_non_null, list_non_null);
         }
     }
 
@@ -989,20 +1210,31 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_type(&mut self, ty: &Type) {
         match ty {
             Type::Named(name) => self.write_compact(&name.value),
-            Type::NonNull { inner, .. } => match inner.as_ref() {
-                Type::Named(name) => {
-                    self.write_compact_and_byte(&name.value, b'!');
+            Type::NonNullNamed { name, .. } => {
+                self.write_compact_and_byte(&name.value, b'!');
+            }
+            Type::List { inner, .. } => match inner.as_ref() {
+                Type::Named(name) => self.out.write_list_named_type(&name.value, false, false),
+                Type::NonNullNamed { name, .. } => {
+                    self.out.write_list_named_type(&name.value, true, false);
                 }
                 other => {
+                    self.write_ascii(b'[');
                     self.print_type_recursive(other);
-                    self.write_ascii(b'!');
+                    self.write_ascii(b']');
                 }
             },
-            Type::List { inner, .. } => {
-                self.write_ascii(b'[');
-                self.print_type_recursive(inner);
-                self.write_ascii(b']');
-            }
+            Type::NonNullList { inner, .. } => match inner.as_ref() {
+                Type::Named(name) => self.out.write_list_named_type(&name.value, false, true),
+                Type::NonNullNamed { name, .. } => {
+                    self.out.write_list_named_type(&name.value, true, true);
+                }
+                other => {
+                    self.write_ascii(b'[');
+                    self.print_type_recursive(other);
+                    self.write_str("]!");
+                }
+            },
         }
     }
 
@@ -1010,14 +1242,18 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_type_recursive(&mut self, ty: &Type) {
         match ty {
             Type::Named(name) => self.write_compact(&name.value),
+            Type::NonNullNamed { name, .. } => {
+                self.write_compact_and_byte(&name.value, b'!');
+            }
             Type::List { inner, .. } => {
                 self.write_ascii(b'[');
                 self.print_type_recursive(inner);
                 self.write_ascii(b']');
             }
-            Type::NonNull { inner, .. } => {
+            Type::NonNullList { inner, .. } => {
+                self.write_ascii(b'[');
                 self.print_type_recursive(inner);
-                self.write_ascii(b'!');
+                self.write_str("]!");
             }
         }
     }
@@ -1025,8 +1261,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     #[inline]
     fn print_directives(&mut self, directives: &[Directive]) {
         for dir in directives {
-            self.write_str(" @");
-            self.write_compact(&dir.name.value);
+            self.out.write_prefixed_compact(b" @", &dir.name.value);
             if !dir.arguments.is_empty() {
                 self.print_arguments(&dir.arguments);
             }
@@ -1084,9 +1319,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                 }
                 if !special {
                     if DEFAULT_INDENT && self.indent_level == 0 {
-                        self.write_str("\"\"\"\n");
-                        self.out.write_utf8_bytes(bytes);
-                        self.write_str("\n\"\"\"");
+                        self.out.write_wrapped_utf8(b"\"\"\"\n", bytes, b"\n\"\"\"");
                     } else {
                         self.write_str("\"\"\"");
                         self.write_newline_indent();
@@ -1153,7 +1386,6 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     }
 
     fn write_quoted_bytes(&mut self, bytes: &[u8]) {
-        self.write_ascii(b'"');
         let len = bytes.len();
         let mut i = 0usize;
         while let Some(chunk_slice) = bytes.get(i..i + 8) {
@@ -1178,11 +1410,11 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             i += 1;
         }
         if i == len {
-            self.out.write_utf8_bytes(bytes);
-            self.write_ascii(b'"');
+            self.out.write_wrapped_utf8(b"\"", bytes, b"\"");
             return;
         }
 
+        self.write_ascii(b'"');
         let mut chunk_start = 0usize;
         while i < len {
             if QUOTED_SAFE[bytes[i] as usize] {
@@ -1325,8 +1557,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_object_definition(&mut self, obj: &ObjectTypeDefinition) {
         self.print_description(obj.description.as_ref());
-        self.write_str("type ");
-        self.write_compact(&obj.name.value);
+        self.out.write_prefixed_compact(b"type ", &obj.name.value);
         if !obj.implements.is_empty() {
             self.print_implements(&obj.implements);
         }
@@ -1340,8 +1571,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_interface_definition(&mut self, iface: &InterfaceTypeDefinition) {
         self.print_description(iface.description.as_ref());
-        self.write_str("interface ");
-        self.write_compact(&iface.name.value);
+        self.out
+            .write_prefixed_compact(b"interface ", &iface.name.value);
         if !iface.implements.is_empty() {
             self.print_implements(&iface.implements);
         }
@@ -1382,28 +1613,22 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             {
                 match &field.ty {
                     Type::Named(ty_name) => {
-                        self.out.write_simple_typed_field(
-                            "\n  ",
+                        self.out.write_indented_typed_field(
                             &field.name.value,
-                            ": ",
                             &ty_name.value,
                             false,
                         );
                         continue;
                     }
-                    Type::NonNull { inner, .. } => {
-                        if let Type::Named(ty_name) = inner.as_ref() {
-                            self.out.write_simple_typed_field(
-                                "\n  ",
-                                &field.name.value,
-                                ": ",
-                                &ty_name.value,
-                                true,
-                            );
-                            continue;
-                        }
+                    Type::NonNullNamed { name: ty_name, .. } => {
+                        self.out.write_indented_typed_field(
+                            &field.name.value,
+                            &ty_name.value,
+                            true,
+                        );
+                        continue;
                     }
-                    Type::List { .. } => {}
+                    Type::List { .. } | Type::NonNullList { .. } => {}
                 }
             }
             if COMPACT {
@@ -1464,9 +1689,21 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_input_value_definition(&mut self, arg: &InputValueDefinition) {
         self.print_description(arg.description.as_ref());
-        self.write_compact(&arg.name.value);
-        self.write_str(if COMPACT { ":" } else { ": " });
-        self.print_type(&arg.ty);
+        match &arg.ty {
+            Type::Named(ty_name) => {
+                self.out
+                    .write_inline_typed_field(&arg.name.value, &ty_name.value, false, COMPACT);
+            }
+            Type::NonNullNamed { name: ty_name, .. } => {
+                self.out
+                    .write_inline_typed_field(&arg.name.value, &ty_name.value, true, COMPACT);
+            }
+            other => {
+                self.write_compact(&arg.name.value);
+                self.write_str(if COMPACT { ":" } else { ": " });
+                self.print_type(other);
+            }
+        }
         if let Some(default) = &arg.default_value {
             self.write_str(if COMPACT { "=" } else { " = " });
             self.print_value(default);
@@ -1499,8 +1736,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_enum_definition(&mut self, enum_def: &EnumTypeDefinition) {
         self.print_description(enum_def.description.as_ref());
-        self.write_str("enum ");
-        self.write_compact(&enum_def.name.value);
+        self.out
+            .write_prefixed_compact(b"enum ", &enum_def.name.value);
         self.print_directives(&enum_def.directives);
         self.print_enum_values(&enum_def.values);
     }
@@ -1543,8 +1780,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_input_object_definition(&mut self, input: &InputObjectTypeDefinition) {
         self.print_description(input.description.as_ref());
-        self.write_str("input ");
-        self.write_compact(&input.name.value);
+        self.out
+            .write_prefixed_compact(b"input ", &input.name.value);
         if !input.directives.is_empty() {
             self.print_directives(&input.directives);
         }
@@ -1569,28 +1806,22 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             {
                 match &field.ty {
                     Type::Named(ty_name) => {
-                        self.out.write_simple_typed_field(
-                            "\n  ",
+                        self.out.write_indented_typed_field(
                             &field.name.value,
-                            ": ",
                             &ty_name.value,
                             false,
                         );
                         continue;
                     }
-                    Type::NonNull { inner, .. } => {
-                        if let Type::Named(ty_name) = inner.as_ref() {
-                            self.out.write_simple_typed_field(
-                                "\n  ",
-                                &field.name.value,
-                                ": ",
-                                &ty_name.value,
-                                true,
-                            );
-                            continue;
-                        }
+                    Type::NonNullNamed { name: ty_name, .. } => {
+                        self.out.write_indented_typed_field(
+                            &field.name.value,
+                            &ty_name.value,
+                            true,
+                        );
+                        continue;
                     }
-                    Type::List { .. } => {}
+                    Type::List { .. } | Type::NonNullList { .. } => {}
                 }
             }
             if COMPACT {
@@ -1664,8 +1895,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     }
 
     fn print_object_extension(&mut self, ext: &ObjectTypeExtension) {
-        self.write_str("extend type ");
-        self.write_compact(&ext.name.value);
+        self.out
+            .write_prefixed_compact(b"extend type ", &ext.name.value);
         if !ext.implements.is_empty() {
             self.print_implements(&ext.implements);
         }

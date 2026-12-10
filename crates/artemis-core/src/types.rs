@@ -41,8 +41,13 @@ impl TypeRef {
     pub fn from_ast(ty: &ast::Type) -> Self {
         match ty {
             ast::Type::Named(n) => Self::Named(n.as_str().to_owned()),
+            ast::Type::NonNullNamed { name, .. } => {
+                Self::NonNull(Box::new(Self::Named(name.as_str().to_owned())))
+            }
             ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast(inner))),
-            ast::Type::NonNull { inner, .. } => Self::NonNull(Box::new(Self::from_ast(inner))),
+            ast::Type::NonNullList { inner, .. } => {
+                Self::NonNull(Box::new(Self::List(Box::new(Self::from_ast(inner)))))
+            }
         }
     }
 
@@ -50,9 +55,12 @@ impl TypeRef {
     pub(crate) fn from_ast_owned(ty: ast::Type) -> Self {
         match ty {
             ast::Type::Named(n) => Self::Named(String::from(n.value)),
+            ast::Type::NonNullNamed { name, .. } => {
+                Self::NonNull(Box::new(Self::Named(String::from(name.value))))
+            }
             ast::Type::List { inner, .. } => Self::List(Box::new(Self::from_ast_owned(*inner))),
-            ast::Type::NonNull { inner, .. } => {
-                Self::NonNull(Box::new(Self::from_ast_owned(*inner)))
+            ast::Type::NonNullList { inner, .. } => {
+                Self::NonNull(Box::new(Self::List(Box::new(Self::from_ast_owned(*inner)))))
             }
         }
     }

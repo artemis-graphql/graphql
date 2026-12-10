@@ -356,33 +356,67 @@ pub struct ObjectField {
     pub span: Span,
 }
 
-/// A GraphQL type reference (`Named`, `[Type]`, `Type!`).
+/// A GraphQL type reference (`Named`, `Named!`, `[Type]`, `[Type]!`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
-    /// A named type (`String`, `User`).
+    /// A nullable named type (`String`, `User`).
     Named(Name),
-    /// A list type (`[T]`).
+    /// A non-null named type (`String!`, `User!`), stored inline without heap allocation.
+    NonNullNamed {
+        /// Underlying named type.
+        name: Name,
+        /// Source span through `!`.
+        span: Span,
+    },
+    /// A nullable list type (`[T]`).
     List {
         /// Element type.
         inner: Box<Type>,
         /// Source span from `[` through `]`.
         span: Span,
     },
-    /// A non-null type (`T!`). The inner type is always `Named` or `List`.
-    NonNull {
-        /// Underlying nullable type.
+    /// A non-null list type (`[T]!`).
+    NonNullList {
+        /// Element type inside `[...]`.
         inner: Box<Type>,
-        /// Source span through `!`.
+        /// Source span from `[` through `!`.
         span: Span,
     },
 }
 
+const _: () = assert!(
+    std::mem::size_of::<Type>() <= std::mem::size_of::<Name>() + std::mem::size_of::<Span>()
+);
+
 impl Type {
+    /// Wrap a nullable type in a non-null wrapper (`T!`).
+    ///
+    /// If `inner` is already non-null, its span is updated to `span`.
+    #[inline]
+    pub fn non_null(inner: Self, span: Span) -> Self {
+        match inner {
+            Self::Named(name) | Self::NonNullNamed { name, .. } => {
+                Self::NonNullNamed { name, span }
+            }
+            Self::List { inner, .. } | Self::NonNullList { inner, .. } => {
+                Self::NonNullList { inner, span }
+            }
+        }
+    }
+
+    /// Return `true` if this type is non-null at the top level.
+    #[inline]
+    pub const fn is_non_null(&self) -> bool {
+        matches!(self, Self::NonNullNamed { .. } | Self::NonNullList { .. })
+    }
+
     /// Return the source span of this type reference.
     pub const fn span(&self) -> Span {
         match self {
             Self::Named(n) => n.span,
-            Self::List { span, .. } | Self::NonNull { span, .. } => *span,
+            Self::NonNullNamed { span, .. }
+            | Self::List { span, .. }
+            | Self::NonNullList { span, .. } => *span,
         }
     }
 }

@@ -548,11 +548,7 @@ impl SchemaIndex {
                 dirs_start,
                 dirs_len,
                 has_arguments: !f.arguments.is_empty(),
-                is_list: match &f.ty {
-                    ast::Type::List { .. } => true,
-                    ast::Type::NonNull { inner, .. } => matches!(**inner, ast::Type::List { .. }),
-                    ast::Type::Named(_) => false,
-                },
+                is_list: matches!(f.ty, ast::Type::List { .. } | ast::Type::NonNullList { .. }),
             });
         }
         let len = u32::try_from(ast_fields.len()).expect("field count fits in u32");

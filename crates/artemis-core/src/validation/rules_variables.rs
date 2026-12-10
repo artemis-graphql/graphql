@@ -26,8 +26,8 @@ pub(crate) struct VarUsage<'a> {
 
 fn ast_named_type_node(ty: &ast::Type) -> &ast::Name {
     match ty {
-        ast::Type::Named(n) => n,
-        ast::Type::List { inner, .. } | ast::Type::NonNull { inner, .. } => {
+        ast::Type::Named(n) | ast::Type::NonNullNamed { name: n, .. } => n,
+        ast::Type::List { inner, .. } | ast::Type::NonNullList { inner, .. } => {
             ast_named_type_node(inner)
         }
     }

@@ -695,7 +695,7 @@ fn graphql_js_parse_value_const_value_type_and_schema_coordinate() {
     assert!(matches!(parse_type("[MyType]").unwrap(), Type::List { .. }));
     assert!(matches!(
         parse_type("MyType!").unwrap(),
-        Type::NonNull { .. }
+        Type::NonNullNamed { .. }
     ));
     assert_eq!(parse_type("[MyType!]").unwrap().to_string(), "[MyType!]");
 

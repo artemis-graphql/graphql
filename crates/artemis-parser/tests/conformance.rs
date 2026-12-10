@@ -605,11 +605,11 @@ fn parse_standalone_type_and_value_helpers() {
     let ty = parse_type("[[String!]!]!").expect("valid nested type");
     assert_eq!(ty.to_string(), "[[String!]!]!");
     match ty {
-        Type::NonNull { inner, .. } => match *inner {
-            Type::List { .. } => {}
-            other => panic!("expected List inside NonNull, got {other:?}"),
+        Type::NonNullList { inner, .. } => match *inner {
+            Type::NonNullList { .. } => {}
+            other => panic!("expected NonNullList inside NonNullList, got {other:?}"),
         },
-        other => panic!("expected NonNull, got {other:?}"),
+        other => panic!("expected NonNullList, got {other:?}"),
     }
     assert!(parse_type("String! extra").is_err());
 

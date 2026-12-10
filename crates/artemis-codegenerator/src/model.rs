@@ -43,24 +43,19 @@ impl TypeRef {
     fn from_ast(ty: ast::Type, arena: &mut StrArena) -> Self {
         match ty {
             ast::Type::Named(n) => Self::Named(arena.push(n.value.as_str())),
+            ast::Type::NonNullNamed { name, .. } => {
+                Self::NonNullNamed(arena.push(name.value.as_str()))
+            }
             ast::Type::List { inner, .. } => match Self::from_ast(*inner, arena) {
                 Self::Named(s) => Self::ListNamed(s),
                 Self::NonNullNamed(s) => Self::ListNonNullNamed(s),
                 other => Self::List(Box::new(other)),
             },
-            ast::Type::NonNull { inner, .. } => Self::from_ast_non_null(*inner, arena),
-        }
-    }
-
-    fn from_ast_non_null(inner: ast::Type, arena: &mut StrArena) -> Self {
-        match inner {
-            ast::Type::Named(n) => Self::NonNullNamed(arena.push(n.value.as_str())),
-            ast::Type::List { inner, .. } => match Self::from_ast(*inner, arena) {
+            ast::Type::NonNullList { inner, .. } => match Self::from_ast(*inner, arena) {
                 Self::Named(s) => Self::NonNullListNamed(s),
                 Self::NonNullNamed(s) => Self::NonNullListNonNullNamed(s),
                 other => Self::NonNullList(Box::new(other)),
             },
-            ast::Type::NonNull { inner, .. } => Self::from_ast_non_null(*inner, arena),
         }
     }
 

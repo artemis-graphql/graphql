@@ -190,14 +190,19 @@ fn write_value(out: &mut String, val: &ast::Value) {
 fn write_type(out: &mut String, ty: &ast::Type) {
     match ty {
         ast::Type::Named(name) => out.push_str(name.as_str()),
+        ast::Type::NonNullNamed { name, .. } => {
+            out.push_str(name.as_str());
+            out.push('!');
+        }
         ast::Type::List { inner, .. } => {
             out.push('[');
             write_type(out, inner);
             out.push(']');
         }
-        ast::Type::NonNull { inner, .. } => {
+        ast::Type::NonNullList { inner, .. } => {
+            out.push('[');
             write_type(out, inner);
-            out.push('!');
+            out.push_str("]!");
         }
     }
 }

@@ -162,7 +162,11 @@ fn normalize_value(val: &mut Value, ignore_block: bool) {
 fn normalize_type(ty: &mut Type) {
     match ty {
         Type::Named(n) => normalize_name(n),
-        Type::List { inner, span } | Type::NonNull { inner, span } => {
+        Type::NonNullNamed { name, span } => {
+            *span = ZERO_SPAN;
+            normalize_name(name);
+        }
+        Type::List { inner, span } | Type::NonNullList { inner, span } => {
             *span = ZERO_SPAN;
             normalize_type(inner);
         }

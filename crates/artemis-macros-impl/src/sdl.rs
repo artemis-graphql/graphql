@@ -70,7 +70,7 @@ impl TypeRef {
 
     /// Whether the type is non-null at the top level.
     pub const fn is_non_null(&self) -> bool {
-        matches!(self.0, ast::Type::NonNull { .. })
+        self.0.is_non_null()
     }
 
     /// The item type of a list type (`[T]`, `[T]!`), `None` if it is not a
@@ -82,16 +82,17 @@ impl TypeRef {
 
 fn ast_type_named(ty: &ast::Type) -> &str {
     match ty {
-        ast::Type::Named(n) => n.as_str(),
-        ast::Type::List { inner, .. } | ast::Type::NonNull { inner, .. } => ast_type_named(inner),
+        ast::Type::Named(n) | ast::Type::NonNullNamed { name: n, .. } => n.as_str(),
+        ast::Type::List { inner, .. } | ast::Type::NonNullList { inner, .. } => {
+            ast_type_named(inner)
+        }
     }
 }
 
 pub(crate) fn ast_type_list_item(ty: &ast::Type) -> Option<&ast::Type> {
     match ty {
-        ast::Type::NonNull { inner, .. } => ast_type_list_item(inner),
-        ast::Type::List { inner, .. } => Some(inner),
-        ast::Type::Named(_) => None,
+        ast::Type::List { inner, .. } | ast::Type::NonNullList { inner, .. } => Some(inner),
+        ast::Type::Named(_) | ast::Type::NonNullNamed { .. } => None,
     }
 }
 
@@ -102,8 +103,9 @@ impl fmt::Display for DisplayAstType<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             ast::Type::Named(n) => f.write_str(n.as_str()),
+            ast::Type::NonNullNamed { name, .. } => write!(f, "{}!", name.as_str()),
             ast::Type::List { inner, .. } => write!(f, "[{}]", DisplayAstType(inner)),
-            ast::Type::NonNull { inner, .. } => write!(f, "{}!", DisplayAstType(inner)),
+            ast::Type::NonNullList { inner, .. } => write!(f, "[{}]!", DisplayAstType(inner)),
         }
     }
 }

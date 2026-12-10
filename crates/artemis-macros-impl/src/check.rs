@@ -25,12 +25,16 @@ pub(crate) fn output(index: &SchemaIndex, ty: &TypeRef, shape: &Shape) -> Result
 pub(crate) fn output_ast(index: &SchemaIndex, ty: &ast::Type, shape: &Shape) -> Result<(), String> {
     match (ty, shape) {
         (_, Shape::Any | Shape::Unknown) => Ok(()),
-        (ast::Type::NonNull { .. }, Shape::Option(_)) => Err(format!(
-            "the field is non-null (`{}`) and the Rust type is an `Option`: return the \
-             value itself, or make the field nullable in the SDL",
-            DisplayAstType(ty)
-        )),
-        (ast::Type::NonNull { inner, .. }, _) => output_ast(index, inner, shape),
+        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, Shape::Option(_)) => {
+            Err(format!(
+                "the field is non-null (`{}`) and the Rust type is an `Option`: return the \
+                 value itself, or make the field nullable in the SDL",
+                DisplayAstType(ty)
+            ))
+        }
+        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, _) => {
+            base(index, ty, shape, Direction::Output)
+        }
         (_, Shape::Option(inner)) => base(index, ty, inner, Direction::Output),
         _ => base(index, ty, shape, Direction::Output),
     }
@@ -57,10 +61,12 @@ fn input_ast(
     match (ty, shape) {
         (_, Shape::Any | Shape::Unknown) => Ok(()),
         // An `Option` for a non-null argument is pointless but harmless.
-        (ast::Type::NonNull { inner, .. }, Shape::Option(s)) => {
-            base(index, inner, s, Direction::Input)
+        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, Shape::Option(s)) => {
+            base(index, ty, s, Direction::Input)
         }
-        (ast::Type::NonNull { inner, .. }, _) => base(index, inner, shape, Direction::Input),
+        (ast::Type::NonNullNamed { .. } | ast::Type::NonNullList { .. }, _) => {
+            base(index, ty, shape, Direction::Input)
+        }
         (_, Shape::Option(s)) => base(index, ty, s, Direction::Input),
         _ if has_default => base(index, ty, shape, Direction::Input),
         _ => Err(format!(
@@ -75,22 +81,28 @@ fn input_ast(
 /// `Option`.
 fn base(index: &SchemaIndex, ty: &ast::Type, shape: &Shape, dir: Direction) -> Result<(), String> {
     match (ty, shape) {
-        (_, Shape::Any | Shape::Unknown) | (ast::Type::Named(_), Shape::Option(_)) => Ok(()),
-        (ast::Type::NonNull { inner, .. }, _) => base(index, inner, shape, dir),
-        (ast::Type::List { inner: item, .. }, Shape::List(s)) => match dir {
+        (_, Shape::Any | Shape::Unknown)
+        | (ast::Type::Named(_) | ast::Type::NonNullNamed { .. }, Shape::Option(_)) => Ok(()),
+        (
+            ast::Type::List { inner: item, .. } | ast::Type::NonNullList { inner: item, .. },
+            Shape::List(s),
+        ) => match dir {
             Direction::Output => output_ast(index, item, s),
             Direction::Input => input_ast(index, item, s, false),
         }
         .map_err(|e| format!("list item: {e}")),
-        (ast::Type::List { .. }, _) => Err(format!(
-            "the SDL type `{}` is a list and the Rust type is not a `Vec`",
-            DisplayAstType(ty)
-        )),
-        (ast::Type::Named(_), Shape::List(_)) => Err(format!(
-            "the SDL type `{}` is not a list and the Rust type is a `Vec`",
-            DisplayAstType(ty)
-        )),
-        (ast::Type::Named(name), Shape::Scalar(kind)) => scalar(index, name.as_str(), *kind, dir),
+        (ast::Type::List { inner: item, .. } | ast::Type::NonNullList { inner: item, .. }, _) => {
+            Err(format!(
+                "the SDL type `[{}]` is a list and the Rust type is not a `Vec`",
+                DisplayAstType(item)
+            ))
+        }
+        (ast::Type::Named(name) | ast::Type::NonNullNamed { name, .. }, Shape::List(_)) => Err(
+            format!("the SDL type `{name}` is not a list and the Rust type is a `Vec`"),
+        ),
+        (ast::Type::Named(name) | ast::Type::NonNullNamed { name, .. }, Shape::Scalar(kind)) => {
+            scalar(index, name.as_str(), *kind, dir)
+        }
     }
 }
 
