@@ -169,7 +169,6 @@ fn lex_invalid_strings() {
             ParseErrorKind::InvalidEscape,
         ),
         ("\"unpaired low \\uDE00\"", ParseErrorKind::InvalidEscape),
-        ("\"ctrl \u{0001}\"", ParseErrorKind::UnexpectedCharacter),
     ];
 
     for (src, expected_kind) in invalid {
@@ -179,6 +178,169 @@ fn lex_invalid_strings() {
             "wrong error kind for {src:?}: {err}"
         );
     }
+}
+
+fn parse_string_const(src: &str) -> artemis_parser::StringValue {
+    let val = parse_const_value(src).unwrap_or_else(|e| panic!("failed on {src:?}: {e:?}"));
+    match val.kind {
+        ValueKind::String(sv) => sv,
+        other => panic!("expected String for {src:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn lex_and_parse_september_2025_source_characters() {
+    // §2.1 SourceCharacter is any Unicode scalar value. Control characters
+    // U+0000..=U+001F (other than LineTerminator in comments and single-line
+    // strings), U+007F, C1 controls, and supplementary code points are accepted
+    // inside comments, single-line strings, and block strings.
+    let mut non_newline_controls: Vec<char> = (0x00u32..=0x1F)
+        .filter(|&cp| cp != 0x0A && cp != 0x0D)
+        .map(|cp| char::from_u32(cp).unwrap())
+        .collect();
+    non_newline_controls.extend([
+        '\u{007F}',
+        '\u{0085}',
+        '\u{009F}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{10FFFF}',
+    ]);
+
+    for ch in non_newline_controls {
+        let code = u32::from(ch);
+        // Inside comments (terminated by LF, CR, CRLF, and EOF).
+        for term in ["\n", "\r", "\r\n"] {
+            let doc_src = format!("{{a #{ch}{term}b}}");
+            assert!(
+                parse_executable(&doc_src).is_ok(),
+                "comment with U+{code:04X} before {term:?} should parse",
+            );
+        }
+        assert!(
+            parse_executable(&format!("{{a}} #{ch}")).is_ok(),
+            "trailing comment with U+{code:04X} at EOF should parse",
+        );
+
+        // Inside single-line strings (short, >8-byte SWAR handoff, and combined with escapes).
+        let short = parse_string_const(&format!("\"{ch}\""));
+        assert!(!short.block);
+        assert_eq!(short.value.as_str(), ch.to_string());
+
+        let long = parse_string_const(&format!("\"0123456789{ch}abcdefgh\""));
+        assert_eq!(long.value.as_str(), format!("0123456789{ch}abcdefgh"));
+
+        let mixed = parse_string_const(&format!("\"prefix{ch}\\n{ch}suffix\""));
+        assert_eq!(mixed.value.as_str(), format!("prefix{ch}\n{ch}suffix"));
+
+        // Inside block strings (single-line and multiline).
+        let block = parse_string_const(&format!("\"\"\"{ch}\"\"\""));
+        assert!(block.block);
+        let expected_single = if ch == '\t' {
+            String::new()
+        } else {
+            ch.to_string()
+        };
+        assert_eq!(block.value.as_str(), expected_single);
+
+        let multiline = parse_string_const(&format!("\"\"\"\n  {ch}line1\n  \\\"\"\"{ch}\n\"\"\""));
+        assert!(multiline.block);
+        assert_eq!(multiline.value.as_str(), format!("{ch}line1\n\"\"\"{ch}"));
+    }
+
+    // Round-trip a document containing raw control characters in string and block string literals.
+    let doc_with_raw_controls = "{ a(s: \"\u{0000}\u{0001}\u{0008}\u{000B}\u{000C}\u{001F}\", b: \"\"\"\u{0000}\u{000B}\u{000C}\u{001F}\"\"\") }";
+    let parsed = parse_executable(doc_with_raw_controls)
+        .into_result()
+        .expect("document with raw control chars in strings should parse");
+    let printed = artemis_parser::print_document(&parsed);
+    let reparsed = parse_executable(&printed)
+        .into_result()
+        .expect("printed document should reparse cleanly");
+    assert_eq!(parsed.definitions.len(), reparsed.definitions.len());
+
+    // Control characters inside comments do NOT act as line terminators.
+    let loc_src = "#\u{000B}\u{000C}x\n{ a(b: @) }";
+    let loc_out = parse_executable(loc_src);
+    assert_eq!(loc_out.errors.len(), 1);
+    assert_eq!(loc_out.errors[0].location, SourceLocation::new(2, 8));
+}
+
+#[test]
+fn reject_control_characters_outside_comments_and_strings() {
+    // Control characters (other than Whitespace U+0009/U+0020 and
+    // LineTerminator U+000A/U+000D) remain rejected outside comments and strings.
+    for ch in [
+        '\u{0000}', '\u{0001}', '\u{0008}', '\u{000B}', '\u{000C}', '\u{001F}', '\u{007F}',
+        '\u{0085}', '\u{00A0}', '\u{2028}', '\u{2029}',
+    ] {
+        let code = u32::from(ch);
+        for src in [
+            format!("{ch}{{ a }}"),
+            format!("{{ a{ch}b }}"),
+            format!("{{ a(x: {ch}) }}"),
+        ] {
+            let out = parse_executable(&src);
+            assert!(
+                out.has_errors(),
+                "control char U+{code:04X} outside comment/string must fail: {src:?}",
+            );
+            assert!(
+                out.errors
+                    .iter()
+                    .any(|e| e.kind == ParseErrorKind::UnexpectedCharacter),
+                "expected UnexpectedCharacter for U+{code:04X} in {src:?}, got {:?}",
+                out.errors
+            );
+        }
+    }
+
+    // Neighbouring invalid string cases that must remain rejected:
+    // - unescaped line terminators after a raw control character
+    // - backslash followed by a raw control character (not a valid EscapedCharacter)
+    // - unterminated strings / block strings containing raw control characters
+    // - invalid escapes combined with raw control characters
+    let invalid_cases = [
+        ("\"a\u{0000}\nb\"", ParseErrorKind::UnterminatedString),
+        ("\"a\u{0000}\rb\"", ParseErrorKind::UnterminatedString),
+        ("\"a\u{0000}\r\nb\"", ParseErrorKind::UnterminatedString),
+        ("\"\\\u{0000}\"", ParseErrorKind::InvalidEscape),
+        ("\"\\\u{000B}\"", ParseErrorKind::InvalidEscape),
+        ("\"\\\u{000C}\"", ParseErrorKind::InvalidEscape),
+        ("\"\\\u{001F}\"", ParseErrorKind::InvalidEscape),
+        ("\"\u{0000}\\q\"", ParseErrorKind::InvalidEscape),
+        ("\"\\q\u{0000}\"", ParseErrorKind::InvalidEscape),
+        ("\"a\u{0000}", ParseErrorKind::UnterminatedString),
+        ("\"\"\"a\u{0000}", ParseErrorKind::UnterminatedString),
+        (
+            "\"\"\"a\u{0000}\\\"\"\"",
+            ParseErrorKind::UnterminatedString,
+        ),
+    ];
+    for (src, expected_kind) in invalid_cases {
+        let err = lex_all(src).expect_err(&format!("expected error for {src:?}"));
+        assert_eq!(
+            err.kind, expected_kind,
+            "wrong error kind for {src:?}: {err}"
+        );
+    }
+
+    // Comment limits still apply to comments containing raw control characters.
+    let limited = parse_with_options(
+        "#\u{0000}\n#\u{0001}\n{ a }",
+        ParseOptions {
+            max_comments: Some(1),
+            ..ParseOptions::default()
+        },
+    );
+    assert!(
+        limited
+            .errors
+            .iter()
+            .any(|e| e.kind == ParseErrorKind::CommentLimitExceeded),
+        "expected CommentLimitExceeded, got {:?}",
+        limited.errors
+    );
 }
 
 #[test]

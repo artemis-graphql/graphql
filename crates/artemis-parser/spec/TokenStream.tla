@@ -120,7 +120,7 @@ LexCmt ==
     /\ UNCHANGED <<src, tokenLimit, commentLimit, tc, limitErrs, cur, pk, pulling,
                    consumed, ended, endKind>>
 
-\* skip_comment (CommentError::Limit) + next_parser_token records it: pos := len, EOF.
+\* skip_comment (CommentLimitError) + next_parser_token records it: pos := len, EOF.
 LexCmtAbort ==
     /\ pulling # "idle" /\ ~AtEnd /\ src[pos] = "cmt"
     /\ cc >= commentLimit
