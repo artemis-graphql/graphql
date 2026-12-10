@@ -1,4 +1,4 @@
-//! Async-list resolvers (`stream` on `#[query]`, `#[mutation]`,
+//! List-stream resolvers (`stream` on `#[query]`, `#[mutation]`,
 //! `#[resolver]`): sync and async setup, `&self`, every parameter role a
 //! resolver takes (`#[parent]` included), `Result` error mapping at setup
 //! and per item, the free-function form, all checked against the SDL at
@@ -245,4 +245,44 @@ fn setup_and_item_errors_are_field_errors() {
     // An async setup error.
     let out = execute(&server, "{ shelves { books(first: -1) { title } } }");
     assert!(out.contains(r#""message":"negative""#), "{out}");
+}
+
+struct ShelfStreamRenames;
+
+#[resolvers(Shelf)]
+impl ShelfStreamRenames {
+    #[resolver("books", stream)]
+    fn list_after() -> impl Stream<Item = Value> + Send + 'static {
+        iter([Value::object([("title", Value::from("After"))])])
+    }
+
+    #[resolver(stream, "otherBooks")]
+    fn list_before() -> impl Stream<Item = Value> + Send + 'static {
+        iter([Value::object([("title", Value::from("Before"))])])
+    }
+}
+
+#[test]
+fn default_type_resolver_positional_rename_with_stream_in_either_order() {
+    let server = Server::builder()
+        .sdl(
+            "
+            type Query { shelf: Shelf! }
+            type Shelf { books: [Book!]! otherBooks: [Book!]! }
+            type Book { title: String! }
+            ",
+        )
+        .query("shelf", |_| {
+            Ok(Value::Object(artemis_server::OrderedMap::new()))
+        })
+        .register(ShelfStreamRenames)
+        .build()
+        .unwrap();
+    assert_eq!(
+        execute(
+            &server,
+            "{ shelf { books { title } otherBooks { title } } }"
+        ),
+        r#"{"data":{"shelf":{"books":[{"title":"After"}],"otherBooks":[{"title":"Before"}]}}}"#
+    );
 }

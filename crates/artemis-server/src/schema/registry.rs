@@ -815,7 +815,7 @@ pub struct TypeRegistry {
     definitions: Vec<ast::Definition>,
     /// Deferred `ServerBuilder` registration callbacks.
     registrations: Vec<BuilderStep>,
-    /// Root operation type names (set by `CodeFirstSchemaBuilder`).
+    /// Root operation type names (set by `artemis_code_first::SchemaBuilder`).
     query_type: Option<String>,
     mutation_type: Option<String>,
     subscription_type: Option<String>,

@@ -7,7 +7,7 @@ subscriptions and resolvers in Rust, and register them into
 and `artemis-schema-first` in a hybrid subgraph.
 
 Like every layer of Artemis, the runtime API (`GraphQLType`, `OutputType`,
-`InputType`, `TypeRegistry`, `CodeFirstSchema`, with shared schema metadata
+`InputType`, `TypeRegistry`, `Schema`, with shared schema metadata
 living in `artemis_server::schema`) comes first: under the default `macros`
 feature, this crate re-exports `#[object]`, `Union` and `Interface` alongside
 the unified `SimpleObject`, `InputObject`, `Enum` and `Scalar` derives from

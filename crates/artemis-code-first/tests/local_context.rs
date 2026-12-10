@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use artemis_code_first::{
-    CodeFirstSchema, FederationVersion, Id, LocalContext, SimpleObject, WithLocal, object,
+    FederationVersion, Id, LocalContext, Schema, SimpleObject, WithLocal, object,
 };
 use artemis_server::stream::{Stream, iter};
 use artemis_server::{Error, OrderedMap, Request, Server, Value};
@@ -174,7 +174,7 @@ impl Subscription {
 
 #[test]
 fn code_first_local_context_sdl_and_execution() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .federation(FederationVersion::V2_7)
         .query(Query)
         .subscription(Subscription)

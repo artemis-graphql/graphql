@@ -61,7 +61,7 @@ impl BadSub {
     }
 }
 
-// 4. Method `#[entity]` parse error still strips `#[graphql]`, `#[data]`, `#[key]`
+// 4. Method `#[entity]` parse error still strips `#[graphql]`, `#[data]`, `#[field]`
 //    so rustc adds zero secondary "cannot find attribute" errors.
 struct BrokenEntity;
 
@@ -69,7 +69,7 @@ struct BrokenEntity;
 impl BrokenEntity {
     #[entity(loader = ProductLoader)]
     #[graphql(desc = "ignored")]
-    fn broken_entity(#[data] db: &Db, #[key("sku")] sku: String) -> Product {
+    fn broken_entity(#[data] db: &Db, #[field("sku")] sku: String) -> Product {
         let _ = db;
         Product { sku }
     }

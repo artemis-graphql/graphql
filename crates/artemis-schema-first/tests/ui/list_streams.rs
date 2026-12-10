@@ -1,6 +1,6 @@
-//! Async-list resolvers (`stream`): checked against the SDL (the field is a
+//! List-stream resolvers (`stream`): checked against the SDL (the field is a
 //! list, its items match, the arguments match) and their own rules (a
-//! stream is returned, `stream` is a keyword given once, last); a field
+//! stream is returned, `stream` is a keyword given once); a field
 //! resolver returning a stream is told what its field can do.
 #![allow(unused)]
 

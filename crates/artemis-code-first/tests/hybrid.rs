@@ -4,8 +4,7 @@
 //! `InputObject`, `Enum`, `Scalar`) with zero macro collisions.
 
 use artemis_code_first::{
-    CodeFirstSchema, Enum, External, Id, InputObject, Scalar, SimpleObject, define_external_type,
-    object,
+    Enum, External, Id, InputObject, Scalar, Schema, SimpleObject, define_external_type, object,
 };
 use artemis_schema_first::resolvers;
 use artemis_server::{Error, Server, Value};
@@ -168,7 +167,7 @@ impl LegacyUserExt {
 
 #[tokio::test]
 async fn hybrid_schema_first_and_code_first_subgraph() {
-    let code_first = CodeFirstSchema::builder()
+    let code_first = Schema::builder()
         // SDL already carries the federation @link directive.
         .disable_federation_link()
         .extend_object(QueryExt)
@@ -390,7 +389,7 @@ impl CatalogQueryExt {
 
 #[tokio::test]
 async fn hybrid_shared_struct_between_sdl_resolvers_and_code_first() {
-    let code_first = CodeFirstSchema::builder()
+    let code_first = Schema::builder()
         .disable_federation_link()
         // `Book` is defined in `CATALOG_SDL`; mark it external so code-first
         // references `Book` directly without emitting a duplicate `type Book`.
@@ -482,7 +481,7 @@ async fn hybrid_shared_struct_between_sdl_resolvers_and_code_first() {
 fn duplicate_type_in_sdl_and_code_first_is_rejected() {
     // Without `.external_type::<Book>()`, `BookReview` causes `Book` to be
     // emitted by code-first in addition to `CATALOG_SDL`.
-    let code_first = CodeFirstSchema::builder()
+    let code_first = Schema::builder()
         .disable_federation_link()
         .extend_object(BookCodeFirstExt)
         .extend_object(CatalogQueryExt)

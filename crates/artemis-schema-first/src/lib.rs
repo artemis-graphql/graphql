@@ -38,8 +38,8 @@
 //! | `#[query]`, `#[query("name")]` | a field of the query root type | `query` |
 //! | `#[mutation]`, `#[mutation("name")]` | a field of the mutation root type | `mutation` |
 //! | `#[subscription]`, `#[subscription("name")]` | the subscribe resolver of a field of the subscription root type | `subscription` |
-//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver(Type, name = "field")]` | `Type.field` | `resolver` |
-//! | `stream` last on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]` | the async-list resolver of a list field | `query` / `mutation` / `resolver` |
+//! | `#[resolver(Type)]`, `#[resolver(Type.field)]`, `#[resolver("field")]` (inside `#[resolvers(Type)]`) | `Type.field` | `resolver` |
+//! | `stream` on any of `#[query]`, `#[mutation]`, `#[resolver]`: `#[query(stream)]`, `#[resolver(Type.field, stream)]`, `#[resolver("field", stream)]` / `#[resolver(stream, "field")]` (inside `#[resolvers(Type)]`) | the list-stream resolver of a list field | `query` / `mutation` / `resolver` |
 //! | `#[entity(Type)]` | a per-representation reference resolver | `entity` |
 //! | `#[entity(Type, batch)]` | a batch reference resolver | `entity_batch` |
 //! | `#[entity(Type, key = "field", loader = L)]` (or `key = ["a", "b"]`) on `#[resolvers]` impl or unit struct | a dataloader-backed reference resolver reading key field(s) directly (no function needed) | `entity_loader` / `entity_loader_named` (single key), or `entity_loader_with_key` / `entity_loader_named_with_key` (compound key) |
@@ -50,9 +50,9 @@
 //! (`fn updated_at` → `updatedAt`); `#[resolvers(Product)]` gives
 //! `#[resolver]`, `#[entity]` and `#[entity_key]` a default type (so
 //! `#[entity(key = "sku", loader = L)]`, `#[entity(from_representation)]`,
-//! `#[entity(batch)]` and `#[entity_key(loader = L)]` there mean that type). Each
-//! argument is given once, and a name either positionally or with
-//! `name = "..."`, not both. The block implements
+//! `#[entity(batch)]` and `#[entity_key(loader = L)]` there mean that type,
+//! and `#[resolver("fieldName")]` renames a field on that type). Each
+//! argument is given once. The block implements
 //! [`Registration`], so the whole block registers in one call:
 //! `builder.register(MyResolvers)`. Methods may take `&self` (the value is
 //! moved into an `Arc` shared by every request) and unmarked methods are
@@ -67,15 +67,16 @@
 //! `std::error::Error`, or `artemis_server::Error`), anything else is
 //! returned as `Ok`. The success type converts with `IntoValue`.
 //!
-//! # Async lists
+//! # List streams
 //!
-//! A list field can return its items as a stream (an *async-list
+//! A list field can return its items as a stream (a *list-stream
 //! resolver*): with `@stream` (incremental delivery) the first
 //! `initialCount` items go in the initial result and every later item in
 //! its own payload as the stream produces it; everywhere else the stream is
-//! collected into the list. Add `stream`, last, to the marker:
+//! collected into the list. Add `stream` to the marker attribute:
 //! `#[query(stream)]`, `#[query("name", stream)]`, `#[mutation(stream)]`,
-//! `#[resolver(Product.reviews, stream)]` (`#[resolver(stream)]` in
+//! `#[resolver(Product.reviews, stream)]` (`#[resolver(stream)]`,
+//! `#[resolver("reviews", stream)]`, or `#[resolver(stream, "reviews")]` in
 //! `#[resolvers(Product)]`: `stream` is a keyword, never a type name). The
 //! function takes the same parameters as any resolver (arguments, data,
 //! loaders, `#[parent]`, the context) and returns any `Stream + Send +
@@ -198,10 +199,10 @@
 //! | `ctx: &Ctx<'_>` / `Ctx<'_>` | the context itself (sync resolvers) |
 //!
 //! In `#[entity]` and `#[entity_key]` functions, plain parameters are fields
-//! of the representation (`#[key("field")]` renames them), and
+//! of the representation (`#[field("field")]` renames them), and
 //! `EntityCtx<'_>`, `Representation` (single) or `Vec<Representation>` (batch)
 //! give raw access. A batch function takes its keys as `Vec<K>`:
-//! `#[key("sku")] skus: Vec<String>` (or `#[key] sku: Vec<String>`) reads one
+//! `#[field("sku")] skus: Vec<String>` (or `#[field] sku: Vec<String>`) reads one
 //! field of each representation, while an unannotated `keys: Vec<K>` converts
 //! each whole representation with `K: FromValue` (e.g. a
 //! `#[derive(InputObject)]` struct for compound keys). When a dataloader's key
@@ -226,7 +227,7 @@
 //! the `artemis-server` value conversions and `artemis_server::schema`
 //! metadata (`GraphQLType`, `OutputType`, `InputType`), so a type derived once
 //! works in runtime closures, `#[resolvers]`, `artemis-codegenerator`
-//! (`Config::map_type`), and `CodeFirstSchema` without needing a dependency on
+//! (`Config::map_type`), and `artemis_code_first::Schema` without needing a dependency on
 //! `artemis-code-first`.
 //!
 //! - [`SimpleObject`] (structs with named fields): `TypedObject`, `IntoValue`,
@@ -300,7 +301,7 @@
 //!   [`artemis-server`'s built-in scalar mapping][scalar-mapping]); for a
 //!   `#[subscription]`, the events (the `Item` of `impl Stream<Item = T>`,
 //!   `Box<dyn Stream<Item = T>>`, `BoxStream<'_, T>`, unwrapping
-//!   `Result<T, E>`) against the field's type, and for an async-list
+//!   `Result<T, E>`) against the field's type, and for a list-stream
 //!   resolver the items against the list's item type;
 //! - derive mismatches: an output object (`SimpleObject`) field missing from
 //!   the SDL, matching an SDL field that takes arguments, having the wrong
@@ -320,7 +321,7 @@
 //! `CARGO_MANIFEST_DIR` (set by Cargo) to resolve its paths.
 //!
 //! When a macro reports an error, the item is still emitted (without the
-//! helper attributes) together with its `register_*` function, its
+//! parameter attributes) together with its `register_*` function, its
 //! `Registration` impl or a placeholder `FromValue` / `IntoValue` impl, so
 //! that the macro's own errors are the only ones.
 //!
@@ -450,7 +451,7 @@ pub fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// on a free function this also defines `register_<name>`. With `stream`
 /// (`#[query(stream)]`, `#[query("name", stream)]`) the function returns a
 /// stream of a list field's items (see the [crate
-/// documentation](crate#async-lists)).
+/// documentation](crate#list-streams)).
 ///
 /// ```
 /// use artemis_schema_first::query;
@@ -549,11 +550,11 @@ pub fn subscription(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Register a function as the resolver of `Type.field`:
 /// `#[resolver(Type.field)]`, `#[resolver(Type)]` (field named after the
-/// function) or `#[resolver(Type, name = "field")]`; on a free function
-/// this also defines `register_<name>`. With `stream` last
-/// (`#[resolver(Shelf.books, stream)]`) it is the async-list resolver of a
+/// function), or `#[resolver("field")]` inside `#[resolvers(Type)]`; on a free
+/// function this also defines `register_<name>`. With `stream`
+/// (`#[resolver(Shelf.books, stream)]`) it is the list-stream resolver of a
 /// list field: the function returns a stream of its items (see the [crate
-/// documentation](crate#async-lists)).
+/// documentation](crate#list-streams)).
 ///
 /// ```
 /// use artemis_schema_first::{query, resolver};
@@ -576,7 +577,7 @@ pub fn subscription(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     .unwrap();
 /// ```
 ///
-/// An async-list resolver of a field with a parent, set up asynchronously:
+/// A list-stream resolver of a field with a parent, set up asynchronously:
 ///
 /// ```
 /// use std::sync::Arc;

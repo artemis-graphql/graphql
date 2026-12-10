@@ -18,10 +18,10 @@
 \*   planErr      a function that must return a stream returns nothing
 \*                (`plan_registration`: `#[subscription]`, or `stream`)
 \* for each marker of a function: a field resolver (`#[query]`, ...), a
-\* subscribe resolver (`#[subscription]`) or an async-list resolver
+\* subscribe resolver (`#[subscription]`) or a list-stream resolver
 \* (`stream`), which all go through `function` / `resolvers`.
 \* The outcome is the set of problems reported, whether the emitted item
-\* still carries helper attributes (`#[data]`, `#[arg]`, ...: rustc then
+\* still carries parameter attributes (`#[data]`, `#[arg]`, ...: rustc then
 \* adds "cannot find attribute" errors), and whether the generated
 \* `register_*` function / `Registration` / `FromValue` impl is emitted
 \* (without it every use of the item is a second, unrelated error).
@@ -52,7 +52,7 @@ If(c, x) == IF c THEN {x} ELSE {}
 \* `function` and, per method, `resolvers`: a target is computed only from
 \* arguments that parsed; parameters are always parsed (a fallback site
 \* when the target is unknown), which reports their errors and strips
-\* their helper attributes; the SDL is checked when target and schema are
+\* their parameter attributes; the SDL is checked when target and schema are
 \* known; the registration is planned when the target is known.
 TargetKnown == ~argsSyntax /\ ~argsKey /\ ~targetErr
 FnOutcome ==

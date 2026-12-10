@@ -22,7 +22,7 @@ error: representation field `Book.id`: `ID` is a built-in scalar and the Rust ty
 24 |     fn book(isbn: String, id: i64) -> Value {
    |                               ^^^
 
-error: a batch #[entity] function takes its keys as `Vec<K>`: `#[key("field")] ids: Vec<String>` for one field, or `Vec<K>` with `K: FromValue` built from each whole representation
+error: a batch #[entity] function takes its keys as `Vec<K>`: `#[field("field")] ids: Vec<String>` for one field, or `Vec<K>` with `K: FromValue` built from each whole representation
   --> tests/ui/entities.rs:29:26
    |
 29 |     async fn authors(id: String) -> Vec<Value> {
@@ -46,7 +46,7 @@ error: `from_representation` needs no function: put `#[entity(Type, from_represe
 38 |     #[entity(Author, from_representation)]
    |                      ^^^^^^^^^^^^^^^^^^^
 
-error: a representation is an object, so `Vec<String>` cannot deserialize whole representations: add `#[key("field")]` to extract one field, or use `Vec<KeyStruct>` with `#[derive(InputObject)]`
+error: a representation is an object, so `Vec<String>` cannot deserialize whole representations: add `#[field("field")]` to extract one field, or use `Vec<KeyStruct>` with `#[derive(InputObject)]`
   --> tests/ui/entities.rs:49:21
    |
 49 |     fn authors(ids: Vec<String>) -> Vec<Value> {

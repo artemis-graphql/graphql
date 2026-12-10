@@ -30,7 +30,7 @@ fn generic<T>(value: T) -> i32 {
 }
 
 #[query]
-fn key_in_resolver(#[key] id: String) -> i32 {
+fn field_in_resolver(#[field] id: String) -> i32 {
     0
 }
 

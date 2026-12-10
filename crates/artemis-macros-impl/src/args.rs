@@ -63,7 +63,7 @@ impl Value {
     }
 }
 
-/// A `key = value` argument, or a bare `key` flag (`value` is `None`).
+/// A `key = value` argument.
 #[derive(Clone)]
 pub(crate) struct Named {
     pub(crate) key: Ident,
@@ -224,7 +224,7 @@ impl Args {
         syn::parse2(tokens)
     }
 
-    /// Parse the arguments of a helper attribute (`#[arg("x")]`, `#[data]`).
+    /// Parse the arguments of a parameter or marker attribute (`#[arg("x")]`, `#[data]`).
     pub(crate) fn from_attr(attr: &syn::Attribute) -> syn::Result<Self> {
         match &attr.meta {
             syn::Meta::Path(_) => Ok(Self::default()),
@@ -405,23 +405,17 @@ impl Args {
             .map(Ident::span)
     }
 
-    /// The `name` of a helper attribute: `#[arg("x")]` or `#[arg(name = "x")]`.
+    /// The positional name of a parameter attribute: `#[arg("x")]`.
     pub(crate) fn name(&self, what: &str) -> syn::Result<Option<LitStr>> {
-        use crate::forms::{NameRule, Naming, NamingError, Pos1, decide_naming};
-        self.check(what, &["name"], 1)?;
-        let key = self.str("name")?;
+        use crate::forms::{NameRule, Naming, Pos1, decide_naming};
+        self.check(what, &[], 1)?;
         let first = self.positional.first();
-        match decide_naming(NameRule::Helper, Pos1::of(first), key.is_some()) {
+        match decide_naming(NameRule::Helper, Pos1::of(first)) {
             Naming::Positional => match first {
                 Some(Positional::Str(s)) => Ok(Some(s.clone())),
                 _ => unreachable!("decided from a positional string"),
             },
-            Naming::Key => Ok(key),
             Naming::Default => Ok(None),
-            Naming::Error(NamingError::Twice) => Err(syn::Error::new(
-                key.map_or_else(Span::call_site, |k| k.span()),
-                format!("{what} is named twice: keep either the string or `name = \"...\"`"),
-            )),
             Naming::Error(_) => Err(syn::Error::new(
                 first.map_or_else(Span::call_site, Positional::span),
                 format!("{what} takes a name as a string literal, e.g. {what}(\"updatedSince\")"),

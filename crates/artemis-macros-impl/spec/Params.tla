@@ -4,7 +4,7 @@
 \* `plan_registration`). The pre-PR-#24 as-is table is asis/ParamsAsIs.tla.
 \*
 \* One row per (site, is_async, first parameter, second parameter), where a
-\* parameter is a helper attribute (or none) and a type form. `Classify` is
+\* parameter is a parameter attribute (or none) and a type form. `Classify` is
 \* `role`; a classified parameter is then kept only if the site's generated
 \* call passes it (`Admit`, `Site::admits`) and it does not use the context
 \* or representation another parameter moves, or move one another parameter
@@ -35,7 +35,7 @@ EXTENDS Integers, Sequences, FiniteSets
 
 Sites == {"resolver", "subscription", "stream", "single", "batch", "loader"}
 ReceiverModes == {"free_fn", "self_arc", "parent"}
-Helpers == {"none", "arg", "key", "data", "local", "loader", "parent", "ctx"}
+Helpers == {"none", "arg", "field", "data", "local", "loader", "parent"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
 \* DL `DataLoader<K, L>`, VecK `Vec<K>`, Plain `T`, RefPlain `&T`,
@@ -72,9 +72,9 @@ Input(t) == IF t \in Refs THEN "err" ELSE "Input"
 BatchInput(t) == IF t \in {"VecK", "VecRep"} THEN "Input" ELSE "err"
 
 Classify(s, a, h, t) ==
-    IF s = "loader" /\ h \notin {"none", "key"} THEN "err"
-    ELSE CASE h \in {"arg", "key"} ->
-                IF (h = "arg" /\ IsEntity(s)) \/ (h = "key" /\ ~IsEntity(s)) THEN "err"
+    IF s = "loader" /\ h \notin {"none", "field"} THEN "err"
+    ELSE CASE h \in {"arg", "field"} ->
+                IF (h = "arg" /\ IsEntity(s)) \/ (h = "field" /\ ~IsEntity(s)) THEN "err"
                 ELSE IF s = "batch" THEN BatchInput(t) ELSE Input(t)
            [] h = "data" ->
                 IF a /\ t \in DataRefs THEN "err"
@@ -88,7 +88,6 @@ Classify(s, a, h, t) ==
            [] h = "parent" ->
                 IF IsEntity(s) THEN "err"
                 ELSE IF t \in Refs THEN "ParentRef" ELSE "ParentOwned"
-           [] h = "ctx" -> Context(s, a, t)
            [] h = "none" ->
                 IF t \in {"CtxV", "CtxR", "ECtx"} THEN Context(s, a, t)
                 ELSE IF t \in {"LCtxV", "LCtxR"} THEN (IF a /\ t = "LCtxR" THEN "err" ELSE t)

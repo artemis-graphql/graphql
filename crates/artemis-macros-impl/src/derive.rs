@@ -189,8 +189,8 @@ pub(crate) fn emit_typed_object_impls(
             #[inline]
             fn as_field_value(&self) -> #server::ObjectField<'_> {
                 match <Self as #server::TypedObject>::clone_arc(self) {
-                    ::core::option::Option::Some(__arc) => {
-                        #server::ObjectField::Owned(#server::Value::Typed(__arc))
+                    ::core::option::Option::Some(__artemis_arc) => {
+                        #server::ObjectField::Owned(#server::Value::Typed(__artemis_arc))
                     }
                     ::core::option::Option::None => #server::ObjectField::Owned(
                         #server::Value::Object(<Self as #server::TypedObject>::to_value_object(self)),
@@ -921,7 +921,14 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     let meta = MetaPath::ServerSchema(krate);
     let register_field_types = lazy(|out| {
         for f in fields.iter().filter(|f| !f.skip) {
-            emit_type_fn(meta, "register_output", f.ty, Some("__registry"), true, out);
+            emit_type_fn(
+                meta,
+                "register_output",
+                f.ty,
+                Some("__artemis_registry"),
+                true,
+                out,
+            );
         }
     });
     let field_meta_exprs = lazy(|out| {
@@ -961,7 +968,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
             emit::colon2(out, cs);
             emit::ident(out, "register_complex", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::ident(a, "__registry", cs);
+                emit::ident(a, "__artemis_registry", cs);
             });
             emit::punct(out, ';', Spacing::Alone, cs);
         }
@@ -977,12 +984,12 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
 
-            fn register(__registry: &mut #meta::TypeRegistry) {
-                if !__registry.begin_type(#type_name) {
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
                 #register_field_types
-                __registry.register_object(
+                __artemis_registry.register_object(
                     #meta::ObjectMeta::new(#type_name)
                         #container_desc_call
                         #implements_calls
@@ -1348,7 +1355,14 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     let meta = MetaPath::ServerSchema(krate);
     let register_field_types = lazy(|out| {
         for f in fields.iter().filter(|f| !f.skip) {
-            emit_type_fn(meta, "register_input", f.ty, Some("__registry"), true, out);
+            emit_type_fn(
+                meta,
+                "register_input",
+                f.ty,
+                Some("__artemis_registry"),
+                true,
+                out,
+            );
         }
     });
     let field_meta_exprs = lazy(|out| {
@@ -1417,12 +1431,12 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
 
-            fn register(__registry: &mut #meta::TypeRegistry) {
-                if !__registry.begin_type(#type_name) {
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
                 #register_field_types
-                __registry.register_input_object(
+                __artemis_registry.register_input_object(
                     #meta::InputObjectMeta::new(#type_name)
                         #container_desc_call
                         #container_dir_calls
@@ -1721,11 +1735,11 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
 
-            fn register(__registry: &mut #meta::TypeRegistry) {
-                if !__registry.begin_type(#type_name) {
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
-                __registry.register_enum(
+                __artemis_registry.register_enum(
                     #meta::EnumMeta::new(#type_name)
                         #container_desc_call
                         #container_dir_calls
@@ -1929,17 +1943,17 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     let meta = MetaPath::ServerSchema(krate);
     let register_coercer = if let (Some((ser, _)), Some((par, _))) = (&serialize, &parse) {
         quote! {
-            __registry.add_registration(|__builder: #krate::ServerBuilder| {
-                __builder.scalar(#type_name, #ser, #par)
+            __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                __artemis_builder.scalar(#type_name, #ser, #par)
             });
         }
     } else {
         quote! {
-            __registry.add_registration(|__builder: #krate::ServerBuilder| {
-                __builder.scalar(
+            __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                __artemis_builder.scalar(
                     #type_name,
-                    |__v: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__v.clone()),
-                    |__v: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__v.clone()),
+                    |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
+                    |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
                 )
             });
         }
@@ -1990,11 +2004,11 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
 
-            fn register(__registry: &mut #meta::TypeRegistry) {
-                if !__registry.begin_type(#type_name) {
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
-                __registry.register_scalar(
+                __artemis_registry.register_scalar(
                     #meta::ScalarMeta::new(#type_name)
                         #container_desc_call
                         #container_dir_calls

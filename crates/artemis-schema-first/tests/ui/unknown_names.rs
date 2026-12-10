@@ -29,7 +29,7 @@ impl Resolvers {
         String::new()
     }
 
-    #[mutation(name = "removeBook")]
+    #[mutation("removeBook")]
     fn remove(id: String) -> bool {
         true
     }

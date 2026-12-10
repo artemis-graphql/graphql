@@ -399,7 +399,7 @@ struct BatchEntities;
 impl BatchEntities {
     #[entity(SyncItem, batch)]
     fn resolve_sync(
-        #[key("id")] ids: Vec<String>,
+        #[field("id")] ids: Vec<String>,
         #[local] tenant: &Tenant,
         lc: &LocalContext,
     ) -> Vec<WithLocal<Value>> {
@@ -414,7 +414,7 @@ impl BatchEntities {
 
     #[entity(AsyncItem, batch)]
     async fn resolve_async(
-        #[key("id")] ids: Vec<String>,
+        #[field("id")] ids: Vec<String>,
         #[local] tenant: Arc<Tenant>,
         lc: LocalContext,
     ) -> Vec<WithLocal<Value>> {

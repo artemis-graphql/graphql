@@ -304,9 +304,9 @@ are shared across every Artemis tier — `artemis-code-first` re-exports the exa
 same macros. Each derive emits both the `artemis-server` value conversions and
 `artemis_server::schema` metadata, so a type derived once works in runtime
 closures, `#[resolvers]`, `artemis-codegenerator`'s `Config::map_type`, and
-`CodeFirstSchema` (without needing to depend on `artemis-code-first`).
-Parameter role attributes (`#[arg]`, `#[key]`, `#[data]`, `#[local]`,
-`#[loader]`, `#[parent]`, `#[ctx]`) and `#[entity]` / `#[entity_key]` syntax
+`artemis_code_first::Schema` (without needing to depend on `artemis-code-first`).
+Parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[local]`,
+`#[loader]`, `#[parent]`) and `#[entity]` / `#[entity_key]` syntax
 are identical between `#[resolvers]` and `artemis-code-first`'s `#[object]`.
 
 ## Code generation

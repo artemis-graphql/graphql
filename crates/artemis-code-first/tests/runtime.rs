@@ -2,16 +2,16 @@
 //! `--no-default-features`, without proc macros).
 
 use artemis_code_first::{
-    CodeFirstSchema, DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta,
-    InputObjectMeta, InputValueMeta, ObjectExtensionMeta, ObjectMeta, ScalarMeta, TypeRef,
-    TypeRegistry, parse_const_value,
+    DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta, InputObjectMeta,
+    InputValueMeta, ObjectExtensionMeta, ObjectMeta, ScalarMeta, Schema, TypeRef, TypeRegistry,
+    parse_const_value,
 };
 use artemis_server::{Server, Value};
 use artemis_test::Tester;
 
 #[test]
 fn runtime_only_code_first_schema() {
-    let schema = CodeFirstSchema::builder()
+    let schema = Schema::builder()
         .configure(|reg: &mut TypeRegistry| {
             reg.register_enum(
                 EnumMeta::new("Role")
@@ -65,7 +65,7 @@ fn runtime_only_code_first_schema() {
 
 #[test]
 fn runtime_only_federation_and_object_extension() {
-    let ext = CodeFirstSchema::builder()
+    let ext = Schema::builder()
         .federation(FederationVersion::V2_3)
         .disable_federation_link()
         .configure(|reg: &mut TypeRegistry| {
