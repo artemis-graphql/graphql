@@ -301,6 +301,8 @@ pub struct DirectiveDef {
     pub is_repeatable: bool,
     /// Allowed directive locations.
     pub locations: Vec<ast::DirectiveLocationKind>,
+    /// Deprecation metadata if `@deprecated` is applied.
+    pub deprecation: Option<Deprecation>,
     /// Applied directives (from definition and `extend directive` extensions).
     pub directives: Vec<AppliedDirective>,
 }
@@ -475,6 +477,12 @@ pub struct Schema {
     /// `true` when the schema declares the built-in `@defer` and `@stream`
     /// directives ([`SchemaBuilder::incremental_delivery`](crate::SchemaBuilder::incremental_delivery)).
     pub(crate) incremental_delivery: bool,
+    /// Bitmask over [`BUILTIN_SCALARS`] indicating which built-in scalars are
+    /// referenced anywhere in the schema (fields, arguments, input fields,
+    /// directive arguments, or introspection types). Unreferenced built-in
+    /// scalars stay in `self.types` for validation/coercion (e.g. variables in
+    /// custom scalar literals), while introspection omits them per spec §3.5.
+    pub(crate) referenced_builtin_scalars: u8,
 }
 
 impl Schema {
@@ -563,6 +571,44 @@ impl Schema {
     #[inline]
     pub fn type_def(&self, name: &str) -> Option<&TypeDef> {
         self.types.get_str(name)
+    }
+
+    /// Look up a named type visible to GraphQL introspection (`__type(name:)`).
+    ///
+    /// Omits built-in scalars that are not referenced anywhere in the schema
+    /// (GraphQL spec §3.5).
+    #[inline]
+    pub(crate) fn introspectable_type_def(&self, name: &str) -> Option<&TypeDef> {
+        if self.referenced_builtin_scalars != ALL_BUILTIN_SCALARS_MASK
+            && let Some(bit) = builtin_scalar_bit(name)
+            && (self.referenced_builtin_scalars & bit) == 0
+        {
+            return None;
+        }
+        self.type_def(name)
+    }
+
+    /// Return `true` if `td` should appear in `__Schema.types`.
+    #[inline]
+    pub(crate) fn is_type_visible_to_introspection(&self, td: &TypeDef) -> bool {
+        if self.referenced_builtin_scalars == ALL_BUILTIN_SCALARS_MASK {
+            return true;
+        }
+        match td {
+            TypeDef::Scalar(s) => match builtin_scalar_bit(&s.name) {
+                Some(bit) => (self.referenced_builtin_scalars & bit) != 0,
+                None => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// Exact number of types visible to `__Schema.types` (precomputed at schema build).
+    #[inline]
+    pub(crate) fn introspectable_type_count(&self) -> usize {
+        let referenced = usize::try_from(self.referenced_builtin_scalars.count_ones()).unwrap_or(0);
+        let hidden = BUILTIN_SCALARS.len().saturating_sub(referenced);
+        self.types.len().saturating_sub(hidden)
     }
 
     /// Look up a named type together with its stable index in `self.types`.
@@ -829,6 +875,22 @@ impl Schema {
 /// Built-in GraphQL scalar type names.
 pub const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
+/// Bitmask with all five built-in scalars marked as referenced.
+pub(crate) const ALL_BUILTIN_SCALARS_MASK: u8 = 0b1_1111;
+
+/// Return the bit in `Schema::referenced_builtin_scalars` for a built-in scalar name.
+#[inline]
+pub(crate) fn builtin_scalar_bit(name: &str) -> Option<u8> {
+    match name {
+        "Int" => Some(1 << 0),
+        "Float" => Some(1 << 1),
+        "String" => Some(1 << 2),
+        "Boolean" => Some(1 << 3),
+        "ID" => Some(1 << 4),
+        _ => None,
+    }
+}
+
 /// Return `true` if `name` is one of the five built-in GraphQL scalars.
 #[inline]
 pub fn is_builtin_scalar(name: &str) -> bool {
@@ -985,6 +1047,7 @@ pub(crate) fn incremental_directive_defs() -> Vec<DirectiveDef> {
             arguments: defer_args,
             is_repeatable: false,
             locations: vec![Loc::FragmentSpread, Loc::InlineFragment],
+            deprecation: None,
             directives: Vec::new(),
         },
         DirectiveDef {
@@ -995,6 +1058,7 @@ pub(crate) fn incremental_directive_defs() -> Vec<DirectiveDef> {
             arguments: stream_args,
             is_repeatable: false,
             locations: vec![Loc::Field],
+            deprecation: None,
             directives: Vec::new(),
         },
     ]
@@ -1080,6 +1144,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: include_args,
             is_repeatable: false,
             locations: vec![Loc::Field, Loc::FragmentSpread, Loc::InlineFragment],
+            deprecation: None,
             directives: Vec::new(),
         },
         DirectiveDef {
@@ -1090,6 +1155,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: skip_args,
             is_repeatable: false,
             locations: vec![Loc::Field, Loc::FragmentSpread, Loc::InlineFragment],
+            deprecation: None,
             directives: Vec::new(),
         },
         DirectiveDef {
@@ -1106,6 +1172,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
                 Loc::EnumValue,
                 Loc::DirectiveDefinition,
             ],
+            deprecation: None,
             directives: Vec::new(),
         },
         DirectiveDef {
@@ -1114,6 +1181,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: specified_by_args,
             is_repeatable: false,
             locations: vec![Loc::Scalar],
+            deprecation: None,
             directives: Vec::new(),
         },
         DirectiveDef {
@@ -1124,6 +1192,7 @@ pub(crate) fn builtin_directive_defs() -> Vec<DirectiveDef> {
             arguments: OrderedMap::new(),
             is_repeatable: false,
             locations: vec![Loc::InputObject],
+            deprecation: None,
             directives: Vec::new(),
         },
     ]

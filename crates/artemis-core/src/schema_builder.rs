@@ -17,8 +17,8 @@ use crate::resolver::{FieldResolver, ResolverRegistry, TypeResolver};
 use crate::types::{
     AppliedDirective, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef, InputObjectType,
     InputValueDef, InterfaceType, ObjectType, ScalarCoercer, ScalarType, Schema, TypeDef, TypeRef,
-    UnionType, builtin_directive_defs, builtin_scalar_defs, incremental_directive_defs,
-    is_builtin_scalar, is_introspection_type,
+    UnionType, builtin_directive_defs, builtin_scalar_bit, builtin_scalar_defs,
+    incremental_directive_defs, is_builtin_scalar, is_introspection_type,
 };
 use crate::value::Value;
 
@@ -852,6 +852,9 @@ fn apply_directive_extension(
         )));
         return;
     };
+    if existing.deprecation.is_none() {
+        existing.deprecation = extract_deprecation(&ext.directives);
+    }
     for dir in ext.directives {
         existing
             .directives
@@ -872,6 +875,9 @@ fn apply_directive_extension_ref<'a>(
         )));
         return;
     };
+    if existing.deprecation.is_none() {
+        existing.deprecation = extract_deprecation(&ext.directives);
+    }
     for dir in &ext.directives {
         existing
             .directives
@@ -927,6 +933,8 @@ fn finalize_schema(
     let (implementations_objects, implementations_interfaces, possible_type_sets) =
         compute_implementations(&types);
 
+    let referenced_builtin_scalars = compute_referenced_builtin_scalars(&types, &directives);
+
     let mut schema = Schema {
         description,
         query_type: query_type_name,
@@ -940,6 +948,7 @@ fn finalize_schema(
         possible_type_sets,
         resolvers,
         incremental_delivery,
+        referenced_builtin_scalars,
     };
 
     // Coerce AST default values for all input values once the schema types are assembled.
@@ -953,6 +962,59 @@ fn finalize_schema(
     } else {
         Err(SchemaError::new(errors))
     }
+}
+
+/// Compute the bitmask of built-in scalars referenced by any field, argument,
+/// input field, or directive argument in the schema (including introspection
+/// types and built-in directives).
+fn compute_referenced_builtin_scalars(
+    types: &OrderedMap<String, TypeDef>,
+    directives: &OrderedMap<String, DirectiveDef>,
+) -> u8 {
+    let mut referenced: u8 = 0;
+    let mut mark = |name: &str| {
+        if let Some(bit) = builtin_scalar_bit(name) {
+            referenced |= bit;
+        }
+    };
+
+    for ty in types.values() {
+        match ty {
+            TypeDef::Object(o) => {
+                for field in o.fields.values() {
+                    mark(field.ty.type_name());
+                    for arg in field.arguments.values() {
+                        mark(arg.ty.type_name());
+                    }
+                }
+            }
+            TypeDef::Interface(i) => {
+                for field in i.fields.values() {
+                    mark(field.ty.type_name());
+                    for arg in field.arguments.values() {
+                        mark(arg.ty.type_name());
+                    }
+                }
+            }
+            TypeDef::InputObject(io) => {
+                for field in io.fields.values() {
+                    mark(field.ty.type_name());
+                }
+            }
+            TypeDef::Scalar(_) | TypeDef::Union(_) | TypeDef::Enum(_) => {}
+        }
+    }
+
+    for dir in directives.values() {
+        for arg in dir.arguments.values() {
+            mark(arg.ty.type_name());
+        }
+    }
+
+    // Meta-fields (`__typename: String!`, `__type(name: String!)`) always reference `String`.
+    mark("String");
+
+    referenced
 }
 
 fn apply_root_op_ref(
@@ -1445,6 +1507,7 @@ fn convert_directive_def_owned(
         let key = iv.name.clone();
         arguments.push_unique(key, iv);
     }
+    let deprecation = extract_deprecation(&dd.directives);
     let directives = if dd.directives.is_empty() {
         Vec::new()
     } else {
@@ -1459,6 +1522,7 @@ fn convert_directive_def_owned(
         arguments,
         is_repeatable: dd.repeatable,
         locations: dd.locations.into_iter().map(|l| l.kind).collect(),
+        deprecation,
         directives,
     }
 }
@@ -2015,6 +2079,7 @@ fn convert_directive_def_ref<'a>(
         let key = iv.name.clone();
         arguments.push_unique(key, iv);
     }
+    let deprecation = extract_deprecation(&dd.directives);
     let directives = if dd.directives.is_empty() {
         Vec::new()
     } else {
@@ -2029,6 +2094,7 @@ fn convert_directive_def_ref<'a>(
         arguments,
         is_repeatable: dd.repeatable,
         locations: dd.locations.iter().map(|l| l.kind).collect(),
+        deprecation,
         directives,
     }
 }

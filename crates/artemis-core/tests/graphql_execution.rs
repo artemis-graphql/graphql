@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use artemis_bench::corpora::graphql::INTROSPECTION_QUERY;
 use artemis_core::{
-    ExecutionRequest, FieldError, FnTypeResolver, PathSegment, SchemaBuilder, Value, execute,
+    ExecutionRequest, FieldError, FieldInstrumentationContext, FnTypeResolver, Instrumentation,
+    PathSegment, Schema, SchemaBuilder, Value, execute,
 };
 
 #[tokio::test]
@@ -536,6 +537,447 @@ async fn executes_full_standard_introspection_query() {
     assert!(json.contains(r#""isOneOf":true"#));
     assert!(json.contains(r#""deprecationReason":"Removed soon""#));
     assert!(json.contains(r#""missing":null"#));
+}
+
+/// No-op field-callback instrumentation used to force execution through the
+/// `resolve_introspection_field` path so tests verify parity with the fast path.
+struct IntrospectionFallbackHook;
+
+impl Instrumentation for IntrospectionFallbackHook {
+    fn has_field_callbacks(&self) -> bool {
+        true
+    }
+
+    fn on_field_start(
+        &self,
+        _ctx: &FieldInstrumentationContext<'_>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        None
+    }
+}
+
+async fn introspect_type_names(schema: &Schema, instrumented: bool) -> Vec<String> {
+    let mut req = ExecutionRequest::new("{ __schema { types { name } } }");
+    if instrumented {
+        req = req.instrumentation(Arc::new(IntrospectionFallbackHook));
+    }
+    let resp = execute(schema, req).await;
+    assert!(resp.is_ok(), "introspection errors: {:?}", resp.errors);
+    resp.data
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("__schema")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("types")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            t.as_object()
+                .unwrap()
+                .get("name")
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+async fn introspect_type_lookup(
+    schema: &Schema,
+    type_name: &str,
+    instrumented: bool,
+) -> Option<String> {
+    let query = format!(r#"{{ __type(name: "{type_name}") {{ name }} }}"#);
+    let mut req = ExecutionRequest::new(query);
+    if instrumented {
+        req = req.instrumentation(Arc::new(IntrospectionFallbackHook));
+    }
+    let resp = execute(schema, req).await;
+    assert!(resp.is_ok(), "introspection errors: {:?}", resp.errors);
+    resp.data
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("__type")
+        .unwrap()
+        .as_object()
+        .and_then(|o| o.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn introspection_omits_unreferenced_builtin_scalars() {
+    // 1. Minimal schema referencing only String (Boolean is referenced by introspection & built-in directives).
+    let minimal_sdl = "type Query { a: String }";
+    for schema in [
+        Schema::from_sdl(minimal_sdl).unwrap(),
+        SchemaBuilder::new().add_sdl(minimal_sdl).build().unwrap(),
+    ] {
+        for instrumented in [false, true] {
+            let names = introspect_type_names(&schema, instrumented).await;
+            assert!(names.iter().any(|n| n == "String"));
+            assert!(names.iter().any(|n| n == "Boolean"));
+            assert!(!names.iter().any(|n| n == "Int"), "unexpected Int");
+            assert!(!names.iter().any(|n| n == "Float"), "unexpected Float");
+            assert!(!names.iter().any(|n| n == "ID"), "unexpected ID");
+
+            assert_eq!(
+                introspect_type_lookup(&schema, "String", instrumented)
+                    .await
+                    .as_deref(),
+                Some("String")
+            );
+            assert_eq!(
+                introspect_type_lookup(&schema, "Boolean", instrumented)
+                    .await
+                    .as_deref(),
+                Some("Boolean")
+            );
+            assert_eq!(
+                introspect_type_lookup(&schema, "Int", instrumented).await,
+                None
+            );
+            assert_eq!(
+                introspect_type_lookup(&schema, "Float", instrumented).await,
+                None
+            );
+            assert_eq!(
+                introspect_type_lookup(&schema, "ID", instrumented).await,
+                None
+            );
+        }
+    }
+
+    // 2. Near-miss: Int referenced ONLY in a directive argument.
+    let dir_arg_schema =
+        Schema::from_sdl("directive @d(n: Int) on FIELD type Query { a: String }").unwrap();
+    let names = introspect_type_names(&dir_arg_schema, false).await;
+    assert!(names.iter().any(|n| n == "Int"));
+    assert!(!names.iter().any(|n| n == "Float"));
+    assert!(!names.iter().any(|n| n == "ID"));
+    assert_eq!(
+        introspect_type_lookup(&dir_arg_schema, "Int", false)
+            .await
+            .as_deref(),
+        Some("Int")
+    );
+
+    // 3. Near-miss: Float referenced ONLY in an input object field.
+    let input_field_schema =
+        Schema::from_sdl("input In { x: Float } type Query { a(i: In): String }").unwrap();
+    let names = introspect_type_names(&input_field_schema, false).await;
+    assert!(names.iter().any(|n| n == "Float"));
+    assert!(!names.iter().any(|n| n == "Int"));
+    assert!(!names.iter().any(|n| n == "ID"));
+
+    // 4. Near-miss: ID referenced ONLY in a wrapped field argument.
+    let field_arg_schema = Schema::from_sdl("type Query { a(ids: [ID!]!): String }").unwrap();
+    let names = introspect_type_names(&field_arg_schema, false).await;
+    assert!(names.iter().any(|n| n == "ID"));
+    assert!(!names.iter().any(|n| n == "Int"));
+    assert!(!names.iter().any(|n| n == "Float"));
+
+    // 5. Near-miss: Int referenced ONLY in an unimplemented interface field.
+    let iface_schema = Schema::from_sdl("interface I { n: Int } type Query { a: String }").unwrap();
+    let names = introspect_type_names(&iface_schema, false).await;
+    assert!(names.iter().any(|n| n == "Int"));
+    assert!(!names.iter().any(|n| n == "Float"));
+    assert!(!names.iter().any(|n| n == "ID"));
+
+    // 6. Near-miss: Float referenced ONLY in a deprecated directive argument and ID ONLY in a deprecated field.
+    let deprecated_refs = Schema::from_sdl(
+        "directive @old(f: Float) @deprecated on FIELD type Query { a: String old: ID @deprecated }",
+    )
+    .unwrap();
+    let names = introspect_type_names(&deprecated_refs, false).await;
+    assert!(names.iter().any(|n| n == "Float"));
+    assert!(names.iter().any(|n| n == "ID"));
+    assert!(!names.iter().any(|n| n == "Int"));
+
+    // 7. Near-miss: incremental delivery enables `@stream(initialCount: Int! = 0)` which references Int.
+    let inc_schema = SchemaBuilder::new()
+        .add_sdl("type Query { a: String }")
+        .incremental_delivery(true)
+        .build()
+        .unwrap();
+    let names = introspect_type_names(&inc_schema, false).await;
+    assert!(names.iter().any(|n| n == "Int"));
+    assert!(!names.iter().any(|n| n == "Float"));
+    assert!(!names.iter().any(|n| n == "ID"));
+
+    // 8. Custom scalar literal using a built-in scalar variable still works even when
+    //    introspection omits that unreferenced built-in scalar.
+    let json_schema = SchemaBuilder::new()
+        .add_sdl("scalar JSON type Query { echo(j: JSON): JSON }")
+        .sync_resolver("Query", "echo", |ctx| {
+            Ok(ctx.arg_value("j").cloned().unwrap_or(Value::Null))
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        introspect_type_lookup(&json_schema, "Int", false).await,
+        None
+    );
+    let exec_resp = execute(
+        &json_schema,
+        ExecutionRequest::new("query($x: Int) { echo(j: {k: $x}) }").variable("x", Value::Int(42)),
+    )
+    .await;
+    assert!(exec_resp.is_ok(), "{:?}", exec_resp.errors);
+    assert_eq!(
+        exec_resp.data,
+        Some(Value::object([(
+            "echo",
+            Value::object([("k", Value::Int(42))])
+        )]))
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn introspection_directive_deprecation_and_include_deprecated() {
+    let sdl = r#"
+        directive @active(x: Int) on FIELD
+        directive @oldDefault @deprecated on FIELD
+        directive @oldReason @deprecated(reason: "Use @active") on FIELD
+        directive @oldExt on FIELD
+        extend directive @oldExt @deprecated(reason: "Deprecated in extension")
+        type Query { a: String }
+    "#;
+
+    let default_query = "{ __schema { directives { name isDeprecated deprecationReason } } }";
+    let include_query = "{ __schema { directives(includeDeprecated: true) { name isDeprecated deprecationReason } } }";
+
+    for schema in [
+        Schema::from_sdl(sdl).unwrap(),
+        SchemaBuilder::new().add_sdl(sdl).build().unwrap(),
+    ] {
+        for instrumented in [false, true] {
+            let mut default_req = ExecutionRequest::new(default_query);
+            let mut include_req = ExecutionRequest::new(include_query);
+            if instrumented {
+                default_req = default_req.instrumentation(Arc::new(IntrospectionFallbackHook));
+                include_req = include_req.instrumentation(Arc::new(IntrospectionFallbackHook));
+            }
+
+            let default_resp = execute(&schema, default_req).await;
+            assert!(default_resp.is_ok(), "{:?}", default_resp.errors);
+            let default_data = default_resp.data.unwrap();
+            let default_dirs = default_data
+                .as_object()
+                .unwrap()
+                .get("__schema")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("directives")
+                .unwrap()
+                .as_list()
+                .unwrap();
+            let default_names: Vec<&str> = default_dirs
+                .iter()
+                .map(|d| {
+                    d.as_object()
+                        .unwrap()
+                        .get("name")
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                })
+                .collect();
+            assert!(default_names.contains(&"active"));
+            assert!(!default_names.contains(&"oldDefault"));
+            assert!(!default_names.contains(&"oldReason"));
+            assert!(!default_names.contains(&"oldExt"));
+            for d in default_dirs {
+                let obj = d.as_object().unwrap();
+                assert_eq!(obj.get("isDeprecated"), Some(&Value::Boolean(false)));
+                assert_eq!(obj.get("deprecationReason"), Some(&Value::Null));
+            }
+
+            let include_resp = execute(&schema, include_req).await;
+            assert!(include_resp.is_ok(), "{:?}", include_resp.errors);
+            let include_data = include_resp.data.unwrap();
+            let include_dirs = include_data
+                .as_object()
+                .unwrap()
+                .get("__schema")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("directives")
+                .unwrap()
+                .as_list()
+                .unwrap();
+            let find_dir = |name: &str| {
+                include_dirs
+                    .iter()
+                    .find(|d| d.as_object().unwrap().get("name").unwrap().as_str() == Some(name))
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+            };
+            assert_eq!(
+                find_dir("oldDefault").get("isDeprecated"),
+                Some(&Value::Boolean(true))
+            );
+            assert_eq!(
+                find_dir("oldDefault").get("deprecationReason"),
+                Some(&Value::from("No longer supported"))
+            );
+            assert_eq!(
+                find_dir("oldReason").get("isDeprecated"),
+                Some(&Value::Boolean(true))
+            );
+            assert_eq!(
+                find_dir("oldReason").get("deprecationReason"),
+                Some(&Value::from("Use @active"))
+            );
+            assert_eq!(
+                find_dir("oldExt").get("isDeprecated"),
+                Some(&Value::Boolean(true))
+            );
+            assert_eq!(
+                find_dir("oldExt").get("deprecationReason"),
+                Some(&Value::from("Deprecated in extension"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn introspection_include_deprecated_arguments_are_non_null() {
+    let schema = Schema::from_sdl(
+        r#"
+        directive @old @deprecated(reason: "gone") on FIELD
+        type Query { a: String }
+        "#,
+    )
+    .unwrap();
+
+    // Verify every `includeDeprecated` argument has type `Boolean! = false`.
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new(
+            r#"
+            {
+                s: __type(name: "__Schema") { fields { name args { name defaultValue type { kind ofType { kind name } } } } }
+                t: __type(name: "__Type") { fields { name args { name defaultValue type { kind ofType { kind name } } } } }
+                f: __type(name: "__Field") { fields { name args { name defaultValue type { kind ofType { kind name } } } } }
+                d: __type(name: "__Directive") { fields { name args { name defaultValue type { kind ofType { kind name } } } } }
+                loc: __type(name: "__DirectiveLocation") { enumValues { name } }
+            }
+            "#,
+        ),
+    )
+    .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let data = resp.data.unwrap();
+    let root = data.as_object().unwrap();
+
+    let assert_non_null_include_deprecated = |alias: &str, field_name: &str| {
+        let field = root
+            .get(alias)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("fields")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .find(|f| f.as_object().unwrap().get("name").unwrap().as_str() == Some(field_name))
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let arg = field
+            .get("args")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .find(|a| {
+                a.as_object().unwrap().get("name").unwrap().as_str() == Some("includeDeprecated")
+            })
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(arg.get("defaultValue"), Some(&Value::from("false")));
+        let ty = arg.get("type").unwrap().as_object().unwrap();
+        assert_eq!(ty.get("kind"), Some(&Value::Enum("NON_NULL".to_owned())));
+        let of_type = ty.get("ofType").unwrap().as_object().unwrap();
+        assert_eq!(of_type.get("kind"), Some(&Value::Enum("SCALAR".to_owned())));
+        assert_eq!(of_type.get("name"), Some(&Value::from("Boolean")));
+    };
+
+    assert_non_null_include_deprecated("s", "directives");
+    assert_non_null_include_deprecated("t", "fields");
+    assert_non_null_include_deprecated("t", "enumValues");
+    assert_non_null_include_deprecated("t", "inputFields");
+    assert_non_null_include_deprecated("f", "args");
+    assert_non_null_include_deprecated("d", "args");
+
+    let loc_values: Vec<&str> = root
+        .get("loc")
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .get("enumValues")
+        .unwrap()
+        .as_list()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            v.as_object()
+                .unwrap()
+                .get("name")
+                .unwrap()
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert!(loc_values.contains(&"DIRECTIVE_DEFINITION"));
+
+    // Literal `null` for `Boolean! = false` must fail validation.
+    let null_lit = execute(
+        &schema,
+        ExecutionRequest::new("{ __schema { directives(includeDeprecated: null) { name } } }"),
+    )
+    .await;
+    assert!(!null_lit.is_ok(), "literal null must fail validation");
+
+    // Nullable variable `$inc: Boolean` passed to `includeDeprecated: Boolean! = false`:
+    // omitted variable uses default `false`; explicit `null` fails coercion on both paths.
+    let var_query =
+        "query($inc: Boolean) { __schema { directives(includeDeprecated: $inc) { name } } }";
+    for instrumented in [false, true] {
+        let mut omitted_req = ExecutionRequest::new(var_query);
+        let mut null_req = ExecutionRequest::new(var_query).variable("inc", Value::Null);
+        if instrumented {
+            omitted_req = omitted_req.instrumentation(Arc::new(IntrospectionFallbackHook));
+            null_req = null_req.instrumentation(Arc::new(IntrospectionFallbackHook));
+        }
+
+        let omitted_resp = execute(&schema, omitted_req).await;
+        assert!(omitted_resp.is_ok(), "{:?}", omitted_resp.errors);
+        let omitted_json = omitted_resp.data.unwrap().to_json_string();
+        assert!(!omitted_json.contains(r#""name":"old""#));
+
+        let null_resp = execute(&schema, null_req).await;
+        assert!(
+            !null_resp.is_ok(),
+            "explicit null variable for includeDeprecated: Boolean! must error (instrumented={instrumented})"
+        );
+    }
 }
 
 #[tokio::test]
