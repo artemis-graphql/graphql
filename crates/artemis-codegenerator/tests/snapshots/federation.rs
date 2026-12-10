@@ -439,7 +439,7 @@ pub enum Media {
 
 impl Media {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Book(_) => "Book",
         }
@@ -454,11 +454,11 @@ impl From<Book> for Media {
 
 impl IntoValue for Media {
     fn into_value(self) -> Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Book(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -632,7 +632,7 @@ impl QueryMediaArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// Resolvers of `Account`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Account`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait AccountResolvers {
     /// Resolves `Account.score: Int`.
     fn score(
@@ -768,82 +768,94 @@ type Book implements Media @key(fields: "id") {
 "#)
 }
 
-/// Register the resolvers of [`AccountResolvers`] with `builder`.
-pub fn register_account<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`AccountResolvers`] as a [`Registration`].
+pub fn register_account<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: AccountResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Account", "score", move |ctx| {
-        resolvers.score(&ctx, ctx.parent::<Account>()?, AccountScoreArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Account", "score", move |ctx| {
+            resolvers.score(&ctx, ctx.parent::<Account>()?, AccountScoreArgs::from_ctx(&ctx)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`AccountEntity`] with `builder`.
-pub fn register_account_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`AccountEntity`] as a [`Registration`].
+pub fn register_account_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: AccountEntity + Send + Sync + 'static,
 {
-    builder.entity("Account", move |ctx, representation| {
-        let key = AccountKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key, representation)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Account", move |ctx, representation| {
+            let key = AccountKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key, representation)
+        })
+    }
 }
 
-/// Register the resolvers of [`BookEntity`] with `builder`.
-pub fn register_book_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`BookEntity`] as a [`Registration`].
+pub fn register_book_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: BookEntity + Send + Sync + 'static,
 {
-    builder.entity_impl("Book", {
-        struct __Handler<__R>(Arc<__R>);
-        impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
-            type Output = Option<Book>;
-            async fn resolve(
-                &self,
-                ctx: &EntityCtx<'_>,
-                representation: Representation,
-            ) -> Result<Option<Book>, Error> {
-                let key = BookKey::from_representation(&representation)?;
-                self.0.resolve_reference(ctx, key).await
+    move |builder: ServerBuilder| {
+        builder.entity_impl("Book", {
+            struct __Handler<__R>(Arc<__R>);
+            impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
+                type Output = Option<Book>;
+                async fn resolve(
+                    &self,
+                    ctx: &EntityCtx<'_>,
+                    representation: Representation,
+                ) -> Result<Option<Book>, Error> {
+                    let key = BookKey::from_representation(&representation)?;
+                    self.0.resolve_reference(ctx, key).await
+                }
             }
-        }
-        __Handler(resolvers)
-    })
+            __Handler(resolvers)
+        })
+    }
 }
 
-/// Register the resolvers of [`MediaEntity`] with `builder`.
-pub fn register_media_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`MediaEntity`] as a [`Registration`].
+pub fn register_media_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: MediaEntity + Send + Sync + 'static,
 {
-    builder.entity("Media", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Media", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "me", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.me(&ctx)
-        })
-        .resolver("Query", "media", move |ctx| {
-            resolvers.media(&ctx, QueryMediaArgs::from_ctx(&ctx)?)
-        })
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "me", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.me(&ctx)
+            })
+            .resolver("Query", "media", move |ctx| {
+                resolvers.media(&ctx, QueryMediaArgs::from_ctx(&ctx)?)
+            })
+    }
 }
 
-/// Register the resolvers of [`UserEntity`] with `builder`.
-pub fn register_user_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`UserEntity`] as a [`Registration`].
+pub fn register_user_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: UserEntity + Send + Sync + 'static,
 {
-    builder.entity("User", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("User", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
+        })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -854,13 +866,13 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_account(Arc::clone(&resolvers), builder);
-        let builder = register_account_entity(Arc::clone(&resolvers), builder);
-        let builder = register_book_entity(Arc::clone(&resolvers), builder);
-        let builder = register_media_entity(Arc::clone(&resolvers), builder);
-        let builder = register_query(Arc::clone(&resolvers), builder);
-        register_user_entity(resolvers, builder)
+        register_schema(builder)
+            .register(register_account(Arc::clone(&resolvers)))
+            .register(register_account_entity(Arc::clone(&resolvers)))
+            .register(register_book_entity(Arc::clone(&resolvers)))
+            .register(register_media_entity(Arc::clone(&resolvers)))
+            .register(register_query(Arc::clone(&resolvers)))
+            .register(register_user_entity(resolvers))
     }
 }
 

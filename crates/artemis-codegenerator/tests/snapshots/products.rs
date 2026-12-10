@@ -1059,78 +1059,85 @@ type Inventory @interfaceObject @key(fields: "id") {
 "#)
 }
 
-/// Register the resolvers of [`DeprecatedProductEntity`] with `builder`.
-pub fn register_deprecated_product_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`DeprecatedProductEntity`] as a [`Registration`].
+pub fn register_deprecated_product_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: DeprecatedProductEntity + Send + Sync + 'static,
 {
-    builder.entity("DeprecatedProduct", move |ctx, representation| {
-        let key = DeprecatedProductKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("DeprecatedProduct", move |ctx, representation| {
+            let key = DeprecatedProductKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`InventoryEntity`] with `builder`.
-pub fn register_inventory_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`InventoryEntity`] as a [`Registration`].
+pub fn register_inventory_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: InventoryEntity + Send + Sync + 'static,
 {
-    builder.entity("Inventory", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Inventory", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`ProductEntity`] with `builder`.
-pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`ProductEntity`] as a [`Registration`].
+pub fn register_product_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity("Product", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Product", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`ProductResearchEntity`] with `builder`.
-pub fn register_product_research_entity<R>(
-    resolvers: Arc<R>,
-    builder: ServerBuilder,
-) -> ServerBuilder
+/// Register the resolvers of [`ProductResearchEntity`] as a [`Registration`].
+pub fn register_product_research_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: ProductResearchEntity + Send + Sync + 'static,
 {
-    builder.entity("ProductResearch", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, ProductResearchKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("ProductResearch", move |ctx, representation| {
+            let key = ProductResearchKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key)
+        })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
 #[allow(deprecated)]
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "product", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "deprecatedProduct", move |ctx| {
-            resolvers.deprecated_product(&ctx, QueryDeprecatedProductArgs::from_ctx(&ctx)?)
-        })
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "product", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "deprecatedProduct", move |ctx| {
+                resolvers.deprecated_product(&ctx, QueryDeprecatedProductArgs::from_ctx(&ctx)?)
+            })
+    }
 }
 
-/// Register the resolvers of [`UserEntity`] with `builder`.
-pub fn register_user_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`UserEntity`] as a [`Registration`].
+pub fn register_user_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: UserEntity + Send + Sync + 'static,
 {
-    builder.entity("User", move |ctx, representation| {
-        let key = UserKey::from_representation(&representation)?;
-        resolvers.resolve_reference(&ctx, key, representation)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("User", move |ctx, representation| {
+            let key = UserKey::from_representation(&representation)?;
+            resolvers.resolve_reference(&ctx, key, representation)
+        })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -1141,13 +1148,13 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_deprecated_product_entity(Arc::clone(&resolvers), builder);
-        let builder = register_inventory_entity(Arc::clone(&resolvers), builder);
-        let builder = register_product_entity(Arc::clone(&resolvers), builder);
-        let builder = register_product_research_entity(Arc::clone(&resolvers), builder);
-        let builder = register_query(Arc::clone(&resolvers), builder);
-        register_user_entity(resolvers, builder)
+        register_schema(builder)
+            .register(register_deprecated_product_entity(Arc::clone(&resolvers)))
+            .register(register_inventory_entity(Arc::clone(&resolvers)))
+            .register(register_product_entity(Arc::clone(&resolvers)))
+            .register(register_product_research_entity(Arc::clone(&resolvers)))
+            .register(register_query(Arc::clone(&resolvers)))
+            .register(register_user_entity(resolvers))
     }
 }
 

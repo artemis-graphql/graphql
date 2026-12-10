@@ -570,7 +570,7 @@ fn options_agree_with_the_model() {
                 .map_type("MappedFilter", "crate::MappedFilter")
                 .map_type("MappedObj", "crate::MappedObj");
             if self == Self::MappedResolved {
-                c = c.resolve("MappedObj.val");
+                c = c.resolver("MappedObj.val");
             }
             if property_arg {
                 c = c.property(format!("{}.lookup", self.name()));
@@ -584,7 +584,7 @@ fn options_agree_with_the_model() {
         Scalar,
         MapType,
         RenameType,
-        Resolve,
+        Resolver,
         ExtraField,
         TypeAttribute,
         SubscriptionEvent,
@@ -598,7 +598,7 @@ fn options_agree_with_the_model() {
             Self::Scalar,
             Self::MapType,
             Self::RenameType,
-            Self::Resolve,
+            Self::Resolver,
             Self::ExtraField,
             Self::TypeAttribute,
             Self::SubscriptionEvent,
@@ -615,7 +615,7 @@ fn options_agree_with_the_model() {
                 Self::Scalar => matches!(t, Target::Builtin | Target::Scalar),
                 Self::MapType => !matches!(t, Target::Builtin | Target::Scalar),
                 Self::RenameType => t != Target::Builtin,
-                Self::Resolve => t.is_object(),
+                Self::Resolver => t.is_object(),
                 Self::ExtraField => {
                     t.is_object() && !matches!(t, Target::Mapped | Target::MappedResolved)
                 }
@@ -650,7 +650,7 @@ fn options_agree_with_the_model() {
                 Self::Scalar => c.scalar(name, ScalarType::new("crate::AltScalar")),
                 Self::MapType => c.map_type(name, "crate::AltMapped"),
                 Self::RenameType => c.rename_type(name, "AltName"),
-                Self::Resolve => c.resolve_async(format!("{name}.lookup")),
+                Self::Resolver => c.resolver_async(format!("{name}.lookup")),
                 Self::ExtraField => {
                     let ty = if second { "u16" } else { "u8" };
                     c.extra_field(name, "added", ty)

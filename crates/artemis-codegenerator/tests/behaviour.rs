@@ -101,7 +101,7 @@ fn tree(depth: i32, parent: Option<Tree>) -> Tree {
 }
 
 impl behaviour::QueryResolvers for App {
-    /// An async list: a stream of `1..=to`; past 5, an `Err` item ends it.
+    /// A list stream: a stream of `1..=to`; past 5, an `Err` item ends it.
     fn numbers(
         &self,
         _: &Ctx<'_>,
@@ -119,7 +119,7 @@ impl behaviour::QueryResolvers for App {
         })))
     }
 
-    /// An async list set up asynchronously.
+    /// A list stream set up asynchronously.
     async fn people(
         &self,
         _: &Ctx<'_>,
@@ -250,7 +250,7 @@ impl behaviour::SubscriptionResolvers for App {
 }
 
 impl behaviour::PersonResolvers for App {
-    /// An async list with the typed parent and arguments.
+    /// A list stream with the typed parent and arguments.
     async fn posts(
         &self,
         _: &Ctx<'_>,
@@ -421,6 +421,35 @@ fn unions_and_interfaces_resolve_to_their_concrete_types() {
         ),
         r#"{"data":{"nodes":[{"__typename":"Robot","id":"r1"},{"__typename":"Person","id":"p1","name":"Ada"}],"named":{"__typename":"Person","id":"p1","name":"Ada"}}}"#
     );
+    assert_eq!(SearchResult::from(ada()).type_name(), "Person");
+    assert_eq!(SearchResult::from(r2()).type_name(), "Robot");
+    assert_eq!(Node::from(ada()).type_name(), "Person");
+    assert_eq!(Kind::Alpha.as_str(), "ALPHA");
+    assert_eq!(Kind::Type.as_str(), "type");
+}
+
+#[test]
+fn per_type_registrations_compose_as_tuple() {
+    let app = Arc::new(App {
+        friend_calls: AtomicUsize::new(0),
+    });
+    let server = Server::builder()
+        .register((
+            behaviour::register_schema,
+            behaviour::register_query(Arc::clone(&app)),
+            behaviour::register_mutation(Arc::clone(&app)),
+            behaviour::register_subscription(Arc::clone(&app)),
+            behaviour::register_person(app),
+        ))
+        .build()
+        .unwrap();
+    assert_eq!(
+        query(
+            &server,
+            r#"{ search(term: "Ada") { __typename ... on Person { name } } }"#
+        ),
+        r#"{"data":{"search":[{"__typename":"Person","name":"Ada"}]}}"#
+    );
 }
 
 #[test]
@@ -505,7 +534,7 @@ fn subscription_events_are_mapped_by_the_event_method() {
     );
 }
 
-/// Async-list fields (`Config::list_stream` / `list_stream_async`): the
+/// List-stream fields (`Config::list_stream` / `list_stream_async`): the
 /// typed streams are collected without `@stream`, streamed item by item
 /// with it, and their errors (setup or item) are field errors.
 #[test]

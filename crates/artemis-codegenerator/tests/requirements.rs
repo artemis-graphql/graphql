@@ -64,7 +64,7 @@ fn serve(sdl: &str, code: &str) -> Result<(), String> {
     {
         b = b.subscription_event(a[0].clone(), |_| Ok(Value::Null));
     }
-    // Async-list resolvers: the server checks the field is a list and not
+    // List-stream resolvers: the server checks the field is a list and not
     // of the subscription root.
     for a in calls(code, "list_stream_impl") {
         b = b.resolver(a[0].clone(), a[1].clone(), |_| {
@@ -166,8 +166,8 @@ impl Row {
         let coordinate = format!("{}.f", self.parent());
         match self.mode {
             Mode::None => Config::new(),
-            Mode::Resolve => Config::new().resolve(coordinate),
-            Mode::Async => Config::new().resolve_async(coordinate),
+            Mode::Resolve => Config::new().resolver(coordinate),
+            Mode::Async => Config::new().resolver_async(coordinate),
             Mode::Property => Config::new().property(coordinate),
             Mode::Stream => Config::new().list_stream(coordinate),
             Mode::StreamAsync => Config::new().list_stream_async(coordinate),
@@ -259,7 +259,7 @@ fn check(row: &Row) -> Option<String> {
     let Some((method, is_async, streamed)) = row.model() else {
         return match generated {
             Ok(_) => Some("accepted a configuration error".to_owned()),
-            // An async-list option on a field that is not a list (or of
+            // A list-stream option on a field that is not a list (or of
             // the subscription root) is located in the SDL.
             Err(e) if row.stream() => {
                 let d = &e.diagnostics[0];
@@ -276,8 +276,8 @@ fn check(row: &Row) -> Option<String> {
         Err(e) => return Some(format!("generation failed: {e}")),
     };
     let (_, ty, item) = SHAPES[row.shape];
-    // A subscription root field's method returns its event stream, an
-    // async list's the stream of its items.
+    // A subscription root field's method returns its event stream, a
+    // list stream's the stream of its items.
     let ty = &if row.root == Root::Subscription {
         format!("impl Stream<Item: StreamItem<{ty}>> + Send + use<Self>")
     } else if streamed {
@@ -298,7 +298,7 @@ fn check(row: &Row) -> Option<String> {
     };
     if !stream_ok {
         return Some(format!(
-            "async list registration mismatch (streamed={streamed}, is_async={is_async})"
+            "list stream registration mismatch (streamed={streamed}, is_async={is_async})"
         ));
     }
     let returns = if is_async {

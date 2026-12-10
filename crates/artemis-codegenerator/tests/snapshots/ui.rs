@@ -140,7 +140,7 @@ impl QueryBookArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// Resolvers of `Book`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Book`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait BookResolvers {
     /// Resolves `Book.title: String!`.
     fn title(&self, ctx: &Ctx<'_>, parent: &Book, args: BookTitleArgs) -> Result<String, Error>;
@@ -168,27 +168,31 @@ type Book { id: ID! title(upper: Boolean = false): String! }
 ")
 }
 
-/// Register the resolvers of [`BookResolvers`] with `builder`.
-pub fn register_book<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`BookResolvers`] as a [`Registration`].
+pub fn register_book<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: BookResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Book", "title", move |ctx| {
-        resolvers.title(&ctx, ctx.parent::<Book>()?, BookTitleArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Book", "title", move |ctx| {
+            resolvers.title(&ctx, ctx.parent::<Book>()?, BookTitleArgs::from_ctx(&ctx)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "book", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.book(&ctx, QueryBookArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "books", move |ctx| resolvers.books(&ctx))
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "book", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.book(&ctx, QueryBookArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "books", move |ctx| resolvers.books(&ctx))
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -199,8 +203,8 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_book(Arc::clone(&resolvers), builder);
-        register_query(resolvers, builder)
+        register_schema(builder)
+            .register(register_book(Arc::clone(&resolvers)))
+            .register(register_query(resolvers))
     }
 }

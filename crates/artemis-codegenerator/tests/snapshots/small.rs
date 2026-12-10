@@ -54,7 +54,7 @@ pub enum Currency {
 
 impl Currency {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Usd => "USD",
             Self::Eur => "EUR",
@@ -78,13 +78,13 @@ impl FromValue for Currency {
 
 impl IntoValue for Currency {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Currency {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -327,7 +327,7 @@ pub enum Node {
 
 impl Node {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Product(_) => "Product",
         }
@@ -342,11 +342,11 @@ impl From<Product> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Product(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -468,7 +468,7 @@ impl QueryProductsArgs {
 // Resolver traits and registration
 // ----------------------------------------------------------------------
 
-/// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Product`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait ProductResolvers {
     /// Resolves `Product.price: Money!`.
     fn price(
@@ -564,39 +564,45 @@ type Query {
 "#)
 }
 
-/// Register the resolvers of [`ProductResolvers`] with `builder`.
-pub fn register_product<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`ProductResolvers`] as a [`Registration`].
+pub fn register_product<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: ProductResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Product", "price", move |ctx| {
-        resolvers.price(&ctx, ctx.parent::<Product>()?, ProductPriceArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Product", "price", move |ctx| {
+            resolvers.price(&ctx, ctx.parent::<Product>()?, ProductPriceArgs::from_ctx(&ctx)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`ProductEntity`] with `builder`.
-pub fn register_product_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`ProductEntity`] as a [`Registration`].
+pub fn register_product_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: ProductEntity + Send + Sync + 'static,
 {
-    builder.entity("Product", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("Product", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "product", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "products", move |ctx| {
-            resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
-        })
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "product", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.product(&ctx, QueryProductArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "products", move |ctx| {
+                resolvers.products(&ctx, QueryProductsArgs::from_ctx(&ctx)?)
+            })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -607,10 +613,10 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_product(Arc::clone(&resolvers), builder);
-        let builder = register_product_entity(Arc::clone(&resolvers), builder);
-        register_query(resolvers, builder)
+        register_schema(builder)
+            .register(register_product(Arc::clone(&resolvers)))
+            .register(register_product_entity(Arc::clone(&resolvers)))
+            .register(register_query(resolvers))
     }
 }
 

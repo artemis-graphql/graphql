@@ -150,7 +150,7 @@ fn configuration_maps_types_scalars_and_fields() {
                 )
                 .map_type("User", "crate::model::User")
                 .rename_type("Page", "WebPage")
-                .resolve("Page.title")
+                .resolver("Page.title")
                 .property("Page.links")
                 .derives(["Debug", "Clone"])
                 .type_attribute("*", "#[non_exhaustive]")
@@ -174,7 +174,7 @@ fn configuration_maps_types_scalars_and_fields() {
         ),
         "{code}"
     );
-    // `resolve` moves a field to the trait; `property` keeps one with
+    // `resolver` moves a field to the trait; `property` keeps one with
     // arguments on the struct, served by the default resolver.
     assert!(
         code.contains("fn title(&self, ctx: &Ctx<'_>, parent: &WebPage) -> Result<String, Error>;")
@@ -249,10 +249,10 @@ fn async_list_options_are_validated() {
     assert_eq!(
         messages(&err),
         [
-            "a.graphql:2:10: list_stream(\"Query.count\"): `Query.count` is `Int!`, not a list; an async-list resolver streams the items of a list field\n  help: make the field a list in the SDL, or resolve it with `Config::resolve(\"Query.count\")`",
-            "a.graphql:6:3: list_stream_async(\"Subscription.ticks\"): `Subscription.ticks` is a subscription root field, whose values come from its subscribe method's event stream; an async-list resolver streams the items of a list field of a query, mutation or object type\n  help: remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)",
+            "a.graphql:2:10: list_stream(\"Query.count\"): `Query.count` is `Int!`, not a list; a list-stream resolver streams the items of a list field\n  help: make the field a list in the SDL, or resolve it with `Config::resolver(\"Query.count\")`",
+            "a.graphql:6:3: list_stream_async(\"Subscription.ticks\"): `Subscription.ticks` is a subscription root field, whose values come from its subscribe method's event stream; a list-stream resolver streams the items of a list field of a query, mutation or object type\n  help: remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)",
             "codegen config: list_stream(\"Qery.items\"): the schema has no type `Qery`\n  help: did you mean `Query`?",
-            "codegen config: list_stream(\"Query.*\"): expected a field coordinate `Type.field`\n  help: name each list field: an async-list resolver streams one list field's items",
+            "codegen config: list_stream(\"Query.*\"): expected a field coordinate `Type.field`\n  help: name each list field: a list-stream resolver streams one list field's items",
             "codegen config: list_stream_async(\"Query.itmes\"): type `Query` has no field `itmes`\n  help: did you mean `items`?",
         ]
     );
@@ -267,8 +267,8 @@ fn configuration_errors_name_the_option_and_suggest() {
         )
         .config(
             Config::new()
-                .resolve("Product.nmae")
-                .resolve("Prodct.id")
+                .resolver("Product.nmae")
+                .resolver("Prodct.id")
                 .map_type("Produc", "x::Y")
                 .rename_type("Query", "Product")
                 .extra_field("Product", "id", "String")
@@ -278,8 +278,8 @@ fn configuration_errors_name_the_option_and_suggest() {
         .unwrap_err();
     let found = messages(&err);
     for expected in [
-        "codegen config: resolve(\"Product.nmae\"): type `Product` has no field `nmae`\n  help: did you mean `name`?",
-        "codegen config: resolve(\"Prodct.id\"): the schema has no type `Prodct`\n  help: did you mean `Product`?",
+        "codegen config: resolver(\"Product.nmae\"): type `Product` has no field `nmae`\n  help: did you mean `name`?",
+        "codegen config: resolver(\"Prodct.id\"): the schema has no type `Prodct`\n  help: did you mean `Product`?",
         "codegen config: map_type(\"Produc\"): the schema has no type `Produc`\n  help: did you mean `Product`?",
         "codegen config: extra_field(\"Product\", \"id\"): `Product` already has a field `id` in the schema",
         "codegen config: property(\"Query.product\"): root fields have no parent value for the property resolver to read",
@@ -345,8 +345,8 @@ fn id_scalar_and_field_arg_type_overrides() {
                 .field_type("Query.numbers", "u64")
                 .arg_type("Query.products", "first", "usize")
                 .list_stream("Query.numbers")
-                .resolve("Product.label")
-                .resolve_async("Product.warehouse"),
+                .resolver("Product.label")
+                .resolver_async("Product.warehouse"),
         )
         .render()
         .unwrap();
@@ -391,8 +391,8 @@ fn map_type_uses_typed_parent_fast_path() {
         .config(
             Config::new()
                 .map_type("Product", "crate::Product")
-                .resolve("Product.label")
-                .resolve_async("Product.warehouse")
+                .resolver("Product.label")
+                .resolver_async("Product.warehouse")
                 .list_stream_async("Product.tags"),
         )
         .render()

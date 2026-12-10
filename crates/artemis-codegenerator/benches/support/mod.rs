@@ -7,7 +7,7 @@
 //! Both sides load through the same dataloaders and execute against the
 //! same store, so the difference is what the typed layer costs: decoding
 //! arguments and parents into structs, building structs and converting them
-//! to values, and boxed item streams for async lists.
+//! to values, and boxed item streams for list streams.
 
 #![allow(
     dead_code,
@@ -233,7 +233,7 @@ fn listing_value(r: &ListingRecord) -> Value {
         ("description", Value::from(r.description.as_str())),
         ("category", Value::from(r.category.as_str())),
         ("currency", Value::from(r.currency.as_str())),
-        ("status", Value::Enum(r.status.graphql_name().to_owned())),
+        ("status", Value::Enum(r.status.as_str().to_owned())),
         ("price", Value::Int(r.price)),
         ("authorId", Value::from(r.author_id.as_str())),
     ])

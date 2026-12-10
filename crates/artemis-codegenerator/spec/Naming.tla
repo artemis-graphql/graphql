@@ -1,7 +1,7 @@
 ---------------------------- MODULE Naming ------------------------------
 \* Type-name planning: `decide_type_names` (src/naming.rs), called by
 \* src/plan.rs `name_types`. Every schema type gets a Rust name: its
-\* `Config::rename_type` name, or its generated `UpperCamelCase` name
+\* `Config::rename_type` name, or its generated `PascalCase` name
 \* (keywords already escaped, `Self_`). The names the user chose are
 \* decided first: a rename that is a keyword, a reserved name
 \* (`Resolvers`, `ResolverFuture`), another rename, or the generated name

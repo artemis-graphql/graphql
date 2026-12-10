@@ -36,11 +36,11 @@ other builds read it.
   default `ResolverRequirements` (`check_required`, `is_external`). One row
   per field: its parent (no root, the query, mutation or subscription
   root), arguments, the `@external` directive, whether the schema is a
-  federation subgraph, the configured mode (`resolve`, `resolve_async`,
+  federation subgraph, the configured mode (`resolver`, `resolver_async`,
   `property`, `list_stream`, `list_stream_async` or none), the type's shape (`T!`, `T`, `[T!]!`, `[T]`) and
   whether it closes a by-value cycle. Rules: the registration satisfies
   every requirement (`RequiredIsRegistered`), every configured mode is
-  honoured or rejected, async exactly when configured, an async-list option
+  honoured or rejected, async exactly when configured, a list-stream option
   is honoured exactly on a list field outside the subscription root and
   rejected elsewhere (`StreamAccepted`, `StreamOnlyConfigured`), one registration
   per field, struct fields only below a parent, and a field is boxed
@@ -49,7 +49,7 @@ other builds read it.
   `src/classify.rs`) and `tests/requirements.rs` (all 768 rows generated,
   their registrations made on a real `ServerBuilder`, which must build;
   method or struct field, sync or async, stream or value, and return type
-  checked per row; an async list registers `list_stream` / `list_stream_async`,
+  checked per row; a list stream registers `list_stream` / `list_stream_async`,
   and a rejected one is a single diagnostic located in the SDL).
   A subscription field's optional per-event step
   (`Config::subscription_event`) does not change its role: it adds a
@@ -194,7 +194,7 @@ Output 1,044 states (as-is 5,206) with two runs; each runs in seconds.
 - `Classification.tla`: `classify` (`src/classify.rs`), how `model.rs`
   sets `external` or the roots, the `properties` loop in `plan.rs`, or
   `artemis-server`'s `check_required` / `ResolverRequirements` or its
-  async-list verification (`NotAListField`) change.
+  list-stream verification (`NotAListField`) change.
 - `Naming.tla`: `decide_type_names`, `Namer::claim`, the reserved names in
   `name_types`, or the keyword list change.
 - `Options.tla`: a `Config` option is added, or `validate_config` /
