@@ -2164,4 +2164,180 @@ mod tests {
         assert_eq!(m.get_str("zzz"), None);
         assert_eq!(m.len(), keys.len());
     }
+
+    /// Simulate `HashIndex`'s linear-probing insertion over `hashes` and return
+    /// `(avg_probes, max_probe, full_64bit_duplicates)`.
+    fn linear_probe_stats(hashes: &[u64]) -> (f64, usize, usize) {
+        let n = hashes.len();
+        let cap = ((n * 10) / 7 + 1).max(16).next_power_of_two();
+        let mask = cap - 1;
+        let mut occupied = vec![false; cap];
+        let mut total_probes = 0usize;
+        let mut max_probe = 0usize;
+        for &h in hashes {
+            #[allow(clippy::cast_possible_truncation)]
+            let mut pos = (h as usize) & mask;
+            let mut probes = 1usize;
+            while occupied[pos] {
+                pos = (pos + 1) & mask;
+                probes += 1;
+            }
+            occupied[pos] = true;
+            total_probes += probes;
+            max_probe = max_probe.max(probes);
+        }
+        let mut sorted = hashes.to_vec();
+        sorted.sort_unstable();
+        let dups = sorted.windows(2).filter(|w| w[0] == w[1]).count();
+        #[allow(clippy::cast_precision_loss)]
+        let avg = total_probes as f64 / n.max(1) as f64;
+        (avg, max_probe, dups)
+    }
+
+    #[test]
+    fn hash_key_depends_on_seed_and_secret() {
+        let keys: Vec<String> = (0..512).map(|i| format!("field_{i:04}")).collect();
+        let (seed_a, secret_a) = (0x243f_6a88_85a3_08d3_u64, 0x1319_8a2e_0370_7345_u64);
+        let (seed_b, secret_b) = (0xa409_3822_299f_31d0_u64, 0x082e_fa98_ec4e_6c89_u64);
+
+        let hashes_base: Vec<u64> = keys
+            .iter()
+            .map(|k| hash_key(k.as_str(), seed_a, secret_a))
+            .collect();
+        let hashes_other_secret: Vec<u64> = keys
+            .iter()
+            .map(|k| hash_key(k.as_str(), seed_a, secret_b))
+            .collect();
+        let hashes_other_seed: Vec<u64> = keys
+            .iter()
+            .map(|k| hash_key(k.as_str(), seed_b, secret_a))
+            .collect();
+
+        let diff_secret = hashes_base
+            .iter()
+            .zip(&hashes_other_secret)
+            .filter(|(a, b)| a != b)
+            .count();
+        let diff_seed = hashes_base
+            .iter()
+            .zip(&hashes_other_seed)
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(
+            diff_secret,
+            keys.len(),
+            "different secrets must produce different hashes"
+        );
+        assert_eq!(
+            diff_seed,
+            keys.len(),
+            "different seeds must produce different hashes"
+        );
+
+        let bucket_mask = 1024 - 1;
+        let diff_buckets_secret = hashes_base
+            .iter()
+            .zip(&hashes_other_secret)
+            .filter(|(a, b)| (*a & bucket_mask) != (*b & bucket_mask))
+            .count();
+        assert!(
+            diff_buckets_secret > keys.len() * 9 / 10,
+            "different secrets must redistribute low bucket bits: {diff_buckets_secret}/{}",
+            keys.len()
+        );
+
+        let [_, proc_secret] = process_secret();
+        assert_eq!(proc_secret & 1, 1, "process hash secret must be odd");
+    }
+
+    #[test]
+    fn hash_key_structured_families_keep_near_ideal_probe_length() {
+        const ALPHABET: &[u8; 64] =
+            b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-";
+        const N: usize = 1024;
+
+        let sequential: Vec<String> = (0..N).map(|i| format!("item_{i}")).collect();
+        let common_prefix: Vec<String> = (0..N)
+            .map(|i| {
+                format!(
+                    "shared_graphql_field_prefix_{}{}",
+                    char::from(ALPHABET[i % 64]),
+                    char::from(ALPHABET[(i / 64) % 64]),
+                )
+            })
+            .collect();
+        let last_byte_only: Vec<String> = (0..64)
+            .map(|i| format!("aaaaaaa{}", char::from(ALPHABET[i])))
+            .collect();
+        let high_bytes_of_word: Vec<String> = (0..N)
+            .map(|i| {
+                let mut b = *b"aaaaAAAA";
+                b[5] = ALPHABET[i % 64];
+                b[6] = ALPHABET[(i / 64) % 64];
+                b[7] = ALPHABET[(i / 4096) % 64];
+                String::from_utf8(b.to_vec()).unwrap()
+            })
+            .collect();
+        let mut lengths_0_40 = vec![String::new()];
+        for len in 1..=40usize {
+            for ch in b'a'..=b'z' {
+                lengths_0_40.push(std::iter::repeat_n(char::from(ch), len).collect());
+            }
+        }
+        let xor_pairs_16b: Vec<String> = (0..N)
+            .map(|i| {
+                let mut b = *b"AAAAAAAAbbbbbbbb";
+                let hi = u8::try_from(i % 32).unwrap();
+                let lo = u8::try_from((i / 32) % 32).unwrap();
+                // Pair changes in the high bytes of word 0 with matching XOR
+                // deltas in word 1 (32 * 32 = 1024 distinct ASCII keys).
+                b[6] ^= hi;
+                b[7] ^= lo;
+                b[8] ^= lo;
+                b[14] ^= hi;
+                b[15] ^= lo;
+                String::from_utf8(b.to_vec()).unwrap()
+            })
+            .collect();
+
+        let families: &[(&str, &[String])] = &[
+            ("sequential_suffix", &sequential),
+            ("common_prefix", &common_prefix),
+            ("last_byte_only", &last_byte_only),
+            ("high_bytes_of_word", &high_bytes_of_word),
+            ("lengths_0_40", &lengths_0_40),
+            ("xor_pairs_16b", &xor_pairs_16b),
+        ];
+
+        let secrets: &[(u64, u64)] = &[
+            (0x243f_6a88_85a3_08d3, 0x1319_8a2e_0370_7345),
+            (0xa409_3822_299f_31d0, 0x082e_fa98_ec4e_6c89),
+            (0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6d),
+            (0xc0ac_29b7_c97c_50dd, 0x3f84_d5b5_b547_0917),
+            (0x9216_d5d9_8979_fb1b, 0xd131_0ba6_98df_b5ad),
+            (0x2ffd_72db_d01a_dfb7, 0xb8e1_afed_6a26_7e97),
+        ];
+
+        for &(seed, secret) in secrets {
+            for &(name, keys) in families {
+                let hashes: Vec<u64> = keys
+                    .iter()
+                    .map(|k| hash_key(k.as_str(), seed, secret))
+                    .collect();
+                let (avg_probes, max_probe, dups) = linear_probe_stats(&hashes);
+                assert_eq!(
+                    dups, 0,
+                    "64-bit hash collision in {name} (seed={seed:#x}, secret={secret:#x})"
+                );
+                assert!(
+                    avg_probes < 2.5,
+                    "{name} avg probes/key too high ({avg_probes:.2}) for seed={seed:#x}, secret={secret:#x}"
+                );
+                assert!(
+                    max_probe <= 32,
+                    "{name} max probe too high ({max_probe}) for seed={seed:#x}, secret={secret:#x}"
+                );
+            }
+        }
+    }
 }

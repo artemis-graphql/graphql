@@ -22,6 +22,7 @@
 
 #![allow(dead_code, unreachable_pub)]
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -32,8 +33,9 @@ use std::task::{Context, Poll, Waker};
 use artemis_core::incremental::__private::{FastPath, IncrementalPathProbe};
 use artemis_core::incremental::{ItemStream, item_stream};
 use artemis_core::{
-    ExecutionRequest, ExecutionResponse, FieldError, OrderedMap, ResolveContext, ScalarCoercer,
-    Schema, SchemaBuilder, Stream, Value,
+    ExecutionRequest, ExecutionResponse, FieldError, FieldInstrumentationContext, Instrumentation,
+    InstrumentationPhases, ObjectField, OrderedMap, ResolveContext, ScalarCoercer, Schema,
+    SchemaBuilder, Stream, TypedObject, Value,
 };
 
 /// Ticks after which a run is declared stuck.
@@ -128,6 +130,61 @@ impl Future for Gate {
     }
 }
 
+/// No-op field-callback instrumentation that forces `execute` onto the
+/// general path (`has_field_callbacks == true`) as a differential reference.
+pub struct NoopFieldCallbacks;
+
+impl Instrumentation for NoopFieldCallbacks {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn on_field_start(
+        &self,
+        _ctx: &FieldInstrumentationContext<'_>,
+    ) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+}
+
+/// Dynamic [`TypedObject`] backed by an [`OrderedMap`] for differential testing
+/// of `Value::Typed` parents against `Value::Object` shapes.
+pub struct DynamicTypedObject {
+    type_name: &'static str,
+    fields: OrderedMap<String, Value>,
+}
+
+impl DynamicTypedObject {
+    pub fn into_arc(
+        type_name: &'static str,
+        fields: OrderedMap<String, Value>,
+    ) -> Arc<dyn TypedObject> {
+        Arc::new(Self { type_name, fields })
+    }
+}
+
+impl TypedObject for DynamicTypedObject {
+    fn type_name(&self) -> &'static str {
+        self.type_name
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        self.fields.get(name).map(ObjectField::Value)
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        self.fields.clone()
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
 fn str_of(v: &Value) -> Option<&str> {
     match v {
         Value::String(s) => Some(s.as_str()),
@@ -139,6 +196,14 @@ fn obj_get<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
     match v {
         Value::Object(map) => map.get(key),
         _ => None,
+    }
+}
+
+fn parent_field_owned(v: &Value, key: &str) -> Value {
+    match v {
+        Value::Object(map) => map.get(key).cloned().unwrap_or(Value::Null),
+        Value::Typed(obj) => obj.field(key).map_or(Value::Null, ObjectField::into_value),
+        _ => Value::Null,
     }
 }
 
@@ -179,9 +244,7 @@ fn delayed(v: Value) -> (usize, Value) {
 }
 
 fn own_value(ctx: &ResolveContext<'_>) -> Value {
-    obj_get(ctx.parent, &ctx.field_def.name)
-        .cloned()
-        .unwrap_or(Value::Null)
+    parent_field_owned(ctx.parent, &ctx.field_def.name)
 }
 
 fn world(ctx: &ResolveContext<'_>) -> World {
