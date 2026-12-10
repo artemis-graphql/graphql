@@ -21,7 +21,10 @@ impl BatchLoader for IdentityLoader {
     type Value = u64;
     type Error = ();
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k.wrapping_mul(31));
@@ -38,7 +41,10 @@ impl BatchLoader for ModLoader {
     type Value = u64;
     type Error = ();
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k % self.0);
@@ -88,9 +94,9 @@ async fn run_concurrent_nested_levels(
         let start = Instant::now();
         let registry = Arc::new(
             LoaderRegistry::new()
-                .with_named("posts", DataLoader::new(ModLoader(64)))
-                .with_named("authors", DataLoader::new(ModLoader(16)))
-                .with_named("orgs", DataLoader::new(IdentityLoader)),
+                .loader_named("posts", DataLoader::new(ModLoader(64)))
+                .loader_named("authors", DataLoader::new(ModLoader(16)))
+                .loader_named("orgs", DataLoader::new(IdentityLoader)),
         );
 
         let mut handles = Vec::with_capacity(fanout);
@@ -170,12 +176,8 @@ fn main() {
             ),
             (
                 "dispatch max_batch=64 (1k keys)",
-                run_single_loader_workload(
-                    &keys_1k,
-                    LoaderConfig::new().with_max_batch_size(64),
-                    500,
-                )
-                .await,
+                run_single_loader_workload(&keys_1k, LoaderConfig::new().max_batch_size(64), 500)
+                    .await,
             ),
             (
                 "concurrent 3-level registry (128 tasks)",

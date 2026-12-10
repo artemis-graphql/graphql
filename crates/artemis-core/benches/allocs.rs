@@ -45,7 +45,7 @@ impl BatchLoader for FastBatchLoader {
     type Value = String;
     type Error = String;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
@@ -278,7 +278,7 @@ fn main() {
 
     // 1 root field + 100 * 2 item fields = 201 resolved fields
     let (_, r) = measure_allocs(|| {
-        let reg = Arc::new(LoaderRegistry::new().with(DataLoader::new(FastBatchLoader)));
+        let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
         let dl_req = ExecutionRequest::new("")
             .validate(false)
             .data_arc(Arc::clone(&reg))

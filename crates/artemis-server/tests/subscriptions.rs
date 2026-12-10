@@ -484,7 +484,7 @@ impl BatchLoader for Authors {
     type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {

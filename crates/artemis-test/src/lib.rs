@@ -103,3 +103,52 @@ pub use response::{ExpectedError, TestResponse};
 pub use runtime::{block_on, poll_once};
 pub use stream::TestStream;
 pub use tester::{TestRequest, Tester};
+
+#[cfg(test)]
+pub(crate) mod test_panic {
+    use std::cell::{Cell, RefCell};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Once;
+
+    thread_local! {
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
+        static LAST_LOCATION: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    }
+
+    fn install_hook() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let prev = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if CAPTURING.with(Cell::get) {
+                    if let Some(loc) = info.location() {
+                        LAST_LOCATION.with(|slot| {
+                            *slot.borrow_mut() = Some((loc.file().to_owned(), loc.line()));
+                        });
+                    }
+                } else {
+                    prev(info);
+                }
+            }));
+        });
+    }
+
+    /// Run `f`, expecting a panic, and return `(message, file, line)`.
+    pub(crate) fn capture(f: impl FnOnce()) -> (String, String, u32) {
+        install_hook();
+        LAST_LOCATION.with(|slot| *slot.borrow_mut() = None);
+        CAPTURING.with(|c| c.set(true));
+        let res = catch_unwind(AssertUnwindSafe(f));
+        CAPTURING.with(|c| c.set(false));
+        let payload = res.expect_err("expected a panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default();
+        let (file, line) = LAST_LOCATION
+            .with(|slot| slot.borrow_mut().take())
+            .expect("panic hook recorded a location");
+        (message, file, line)
+    }
+}

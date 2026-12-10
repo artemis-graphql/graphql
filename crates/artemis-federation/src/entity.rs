@@ -20,7 +20,7 @@ use crate::metadata::{EntityKind, SubgraphMetadata};
 /// federation representations and resolved entity objects.
 #[inline]
 fn get_typename(map: &OrderedMap<String, Value>) -> Option<&Value> {
-    if let Some((k, v)) = map.as_slice().first()
+    if let Some((k, v)) = map.get_index(0)
         && k == "__typename"
     {
         return Some(v);

@@ -133,7 +133,7 @@ assert!(is_timeout_response(&response));
 When a timeout expires:
 
 - **In-flight async work is dropped immediately:** pending field resolvers,
-  federation `_entities` batches, `DataLoader` `BatchLoader::load` calls,
+  federation `_entities` batches, `DataLoader` `BatchLoader::load_batch` calls,
   async context hooks, slow POST body reads, and `@defer`/`@stream` units
   (including async `stream::Stream` list resolvers) are dropped at once.
 - **Synchronous work stops at execution boundaries:** remaining sibling fields,

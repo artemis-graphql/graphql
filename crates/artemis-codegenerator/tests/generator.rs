@@ -3,7 +3,9 @@
 //! module, how SDL is embedded, configuration, and diagnostics with
 //! locations and help.
 
+use std::error::Error as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use artemis_codegenerator::{CodegenError, Config, Generator, Layout, Location, ScalarType};
 
@@ -119,10 +121,7 @@ fn generate_needs_out_dir_or_a_path() {
         .schema_str("a.graphql", "type Query { a: Int }")
         .generate()
         .unwrap_err();
-    assert_eq!(
-        err.diagnostics[0].location,
-        Location::Output("OUT_DIR".into())
-    );
+    assert_eq!(err.diagnostics[0].location, Location::Config);
     assert!(
         err.diagnostics[0]
             .help
@@ -130,6 +129,173 @@ fn generate_needs_out_dir_or_a_path() {
             .unwrap()
             .contains("write_to")
     );
+}
+
+#[test]
+fn out_file_and_write_to_cannot_both_be_set() {
+    let dir = scratch("out_file_and_write_to");
+    let out = dir.join("schema.rs");
+    let cases = [
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .out_file("custom.rs")
+            .write_to(&out),
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .write_to(&out)
+            .out_file("custom.rs"),
+    ];
+    for generator in cases {
+        let render_err = generator.render().unwrap_err();
+        assert_eq!(render_err.diagnostics[0].location, Location::Config);
+        assert!(
+            render_err.diagnostics[0].message.contains("out_file")
+                && render_err.diagnostics[0].message.contains("write_to"),
+            "{render_err}"
+        );
+
+        let gen_err = generator.generate().unwrap_err();
+        assert_eq!(gen_err.diagnostics[0].location, Location::Config);
+        assert!(!out.exists(), "conflicting options must not write {out:?}");
+    }
+}
+
+#[test]
+fn out_file_writes_inside_out_dir() {
+    const CHILD_ENV: &str = "ARTEMIS_TEST_OUT_FILE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let sdl = out_dir.join("schema.graphql");
+        let generator = Generator::new().schema(&sdl).out_file("inventory.rs");
+        let first = generator.generate().unwrap();
+        assert!(first.written);
+        assert_eq!(first.path, out_dir.join("inventory.rs"));
+        assert!(first.code.contains("pub mod schema {"));
+        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), first.code);
+
+        let second = generator.generate().unwrap();
+        assert!(!second.written);
+        assert_eq!(second.path, first.path);
+        return;
+    }
+
+    let dir = scratch("out_file_writes_inside_out_dir");
+    let sdl = dir.join("schema.graphql");
+    write(&sdl, "type Query { a: Int }\n");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "out_file_writes_inside_out_dir", "--nocapture"])
+        .env("OUT_DIR", &dir)
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("cargo:rerun-if-changed={}", sdl.display())),
+        "{stdout}"
+    );
+    assert!(dir.join("inventory.rs").is_file());
+}
+
+#[test]
+fn module_rejects_invalid_identifiers_and_keywords() {
+    for invalid in ["", "my-mod", "1mod", "_", "a::b", "r#type", "foo bar"] {
+        let err = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module(invalid)
+            .render()
+            .unwrap_err();
+        assert_eq!(err.diagnostics[0].location, Location::Config, "{invalid:?}");
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("is not a Rust identifier"),
+            "{invalid:?}: {err}"
+        );
+    }
+    for keyword in [
+        "type", "mod", "async", "self", "Self", "super", "crate", "gen",
+    ] {
+        let err = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module(keyword)
+            .render()
+            .unwrap_err();
+        assert_eq!(err.diagnostics[0].location, Location::Config, "{keyword:?}");
+        assert!(
+            err.diagnostics[0].message.contains("is a Rust keyword"),
+            "{keyword:?}: {err}"
+        );
+    }
+    for valid in ["api", "my_mod", "_internal", "schema2"] {
+        let code = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module(valid)
+            .render()
+            .unwrap();
+        assert!(code.contains(&format!("pub mod {valid} {{")), "{valid}");
+    }
+    // Later module choice replaces an earlier invalid one.
+    assert!(
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module("my-mod")
+            .module_file()
+            .render()
+            .is_ok()
+    );
+    assert!(
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module("type")
+            .module("ok")
+            .render()
+            .is_ok()
+    );
+}
+
+#[test]
+fn io_errors_preserve_io_error_as_source() {
+    // Missing schema file: source is an `io::Error` with `NotFound`.
+    let err = Generator::new()
+        .schema("does/not/exist.graphql")
+        .render()
+        .unwrap_err();
+    let io_err = err
+        .source()
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .expect("missing schema file should expose io::Error as source()");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+
+    // Unwritable output path (parent is a regular file): source is an `io::Error`.
+    let dir = scratch("io_error_write");
+    let blocker = dir.join("not_a_dir");
+    write(&blocker, "blocker");
+    let out = blocker.join("schema.rs");
+    let err = Generator::new()
+        .schema_str("a.graphql", "type Query { a: Int }")
+        .write_to(&out)
+        .generate()
+        .unwrap_err();
+    assert_eq!(
+        err.diagnostics[0].location,
+        Location::Output(out.display().to_string())
+    );
+    assert!(
+        err.source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some(),
+        "write error should expose io::Error as source()"
+    );
+
+    // Non-I/O errors have no source.
+    let err = Generator::new().render().unwrap_err();
+    assert!(err.source().is_none());
 }
 
 #[test]

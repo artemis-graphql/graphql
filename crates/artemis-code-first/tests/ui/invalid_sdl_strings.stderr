@@ -1,0 +1,47 @@
+error: invalid GraphQL constant value `[1,`: expected ']', found <EOF>
+ --> tests/ui/invalid_sdl_strings.rs:9:29
+  |
+9 |     #[graphql(default_sdl = "[1,")]
+  |                             ^^^^^
+
+error: invalid GraphQL directive `@auth(role: )`: expected a value, found ')'
+  --> tests/ui/invalid_sdl_strings.rs:14:23
+   |
+14 | #[graphql(directive = "@auth(role: )")]
+   |                       ^^^^^^^^^^^^^^^
+
+error: invalid GraphQL directive `@a @b`: expected exactly one directive (found 2)
+  --> tests/ui/invalid_sdl_strings.rs:20:23
+   |
+20 | #[graphql(directive = "@a @b")]
+   |                       ^^^^^^^
+
+error: invalid GraphQL directive `@auth(role: $var)`: unexpected variable '$var' in constant value
+  --> tests/ui/invalid_sdl_strings.rs:26:23
+   |
+26 | #[graphql(directive = "@auth(role: $var)")]
+   |                       ^^^^^^^^^^^^^^^^^^^
+
+error: invalid GraphQL directive `@ok scalar Extra`: unexpected trailing definition
+  --> tests/ui/invalid_sdl_strings.rs:35:23
+   |
+35 | #[graphql(directive = "@ok scalar Extra")]
+   |                       ^^^^^^^^^^^^^^^^^^
+
+error: invalid GraphQL constant value `1 2`: expected end of input, found Int '2'
+  --> tests/ui/invalid_sdl_strings.rs:44:59
+   |
+44 |     arg(name = "limit", ty = "Option<i64>", default_sdl = "1 2")
+   |                                                           ^^^^^
+
+error: invalid GraphQL directive ``: expected Name, found <EOF>
+  --> tests/ui/invalid_sdl_strings.rs:52:22
+   |
+52 | #[object(directive = "")]
+   |                      ^^
+
+error: invalid GraphQL constant value `$not_const`: unexpected variable '$not_const' in constant value
+  --> tests/ui/invalid_sdl_strings.rs:54:39
+   |
+54 |     fn search(#[graphql(default_sdl = "$not_const")] q: Option<String>) -> String {
+   |                                       ^^^^^^^^^^^^

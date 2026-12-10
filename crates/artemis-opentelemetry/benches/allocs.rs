@@ -58,8 +58,8 @@ fn push_provider_cases<P>(
     <P::Tracer as Tracer>::Span: Send + Sync + 'static,
 {
     for (mode_label, mode) in [
-        ("Disabled", FieldSpans::Disabled),
-        ("NonTrivial", FieldSpans::NonTrivial),
+        ("Off", FieldSpans::Off),
+        ("Resolvers", FieldSpans::Resolvers),
         ("All", FieldSpans::All),
     ] {
         cases.push((

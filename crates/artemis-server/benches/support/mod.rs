@@ -393,7 +393,7 @@ impl BatchLoader for AuthorLoader {
     type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
@@ -419,7 +419,7 @@ impl BatchLoader for OrgLoader {
     type Key = i64;
     type Value = Value;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
@@ -492,8 +492,8 @@ fn dataloader() -> Workload {
         core_request: Box::new(|| {
             let reg = Arc::new(
                 LoaderRegistry::new()
-                    .with(DataLoader::new(AuthorLoader))
-                    .with(DataLoader::new(OrgLoader)),
+                    .loader(DataLoader::new(AuthorLoader))
+                    .loader(DataLoader::new(OrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
                 .data_arc(Arc::clone(&reg))
@@ -545,8 +545,8 @@ fn dataloader_async_fn() -> Workload {
         core_request: Box::new(|| {
             let reg = Arc::new(
                 LoaderRegistry::new()
-                    .with(DataLoader::new(AuthorLoader))
-                    .with(DataLoader::new(OrgLoader)),
+                    .loader(DataLoader::new(AuthorLoader))
+                    .loader(DataLoader::new(OrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
                 .data_arc(Arc::clone(&reg))
@@ -606,8 +606,8 @@ fn dataloader_async_resolver() -> Workload {
         core_request: Box::new(|| {
             let reg = Arc::new(
                 LoaderRegistry::new()
-                    .with(DataLoader::new(AuthorLoader))
-                    .with(DataLoader::new(OrgLoader)),
+                    .loader(DataLoader::new(AuthorLoader))
+                    .loader(DataLoader::new(OrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
                 .data_arc(Arc::clone(&reg))
@@ -642,7 +642,7 @@ impl BatchLoader for TypedAuthorLoader {
     type Key = i64;
     type Value = TypedAuthor;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, TypedAuthor>, Self::Error>> + Send {
@@ -668,7 +668,7 @@ impl BatchLoader for TypedOrgLoader {
     type Key = i64;
     type Value = TypedOrg;
     type Error = std::convert::Infallible;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, TypedOrg>, Self::Error>> + Send {
@@ -742,8 +742,8 @@ fn typed_core_workload(name: &'static str, server: Server) -> Workload {
         core_request: Box::new(|| {
             let reg = Arc::new(
                 LoaderRegistry::new()
-                    .with(DataLoader::new(TypedAuthorLoader))
-                    .with(DataLoader::new(TypedOrgLoader)),
+                    .loader(DataLoader::new(TypedAuthorLoader))
+                    .loader(DataLoader::new(TypedOrgLoader)),
             );
             ExecutionRequest::new(LOADER_QUERY)
                 .data_arc(Arc::clone(&reg))
@@ -902,8 +902,8 @@ fn core_loaders(builder: SchemaBuilder) -> SchemaBuilder {
 fn core_registry(data: RequestData) -> (RequestData, Arc<dyn BatchDispatcher>) {
     let reg = Arc::new(
         LoaderRegistry::new()
-            .with(DataLoader::new(AuthorLoader))
-            .with(DataLoader::new(OrgLoader)),
+            .loader(DataLoader::new(AuthorLoader))
+            .loader(DataLoader::new(OrgLoader)),
     );
     let mut data = data;
     data.insert_arc(Arc::clone(&reg));

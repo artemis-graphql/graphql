@@ -586,6 +586,27 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                         );
                     }
                     Site::Resolver => {
+                        if ty_override.is_none() {
+                            match parsed.output {
+                                Output::Unit => {
+                                    errors.at(
+                                        ret_span,
+                                        "a resolver method must declare a return type (or specify \
+                                         `#[graphql(ty = \"...\")]`)",
+                                    );
+                                }
+                                Output::Plain(ty) | Output::Result(ty) if matches!(ty, Type::Tuple(t) if t.elems.is_empty()) =>
+                                {
+                                    errors.spanned(
+                                        ty,
+                                        "a resolver method returning `()` has no GraphQL output \
+                                         type; return a GraphQL type or specify \
+                                         `#[graphql(ty = \"...\")]`",
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
                         if let Some(stream_ty) = parsed.misplaced_stream() {
                             errors.spanned(
                                 stream_ty,
@@ -1552,15 +1573,7 @@ fn emit_field_output_type_ref(
     let ret_ty = match f.func.output {
         Output::Plain(ty) | Output::Result(ty) => ty,
         Output::Unit => {
-            cf.emit(out, cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "TypeRef", cs);
-            emit::colon2(out, cs);
-            emit::ident(out, "named", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::str_lit(a, "Boolean", cs);
-            });
-            return;
+            unreachable!("unit return without `ty` is rejected during field validation")
         }
     };
     match f.site {

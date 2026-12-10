@@ -242,7 +242,7 @@ impl BatchLoader for ProductLoader {
     type Value = Product;
     type Error = Infallible;
 
-    async fn load(&self, keys: &[String]) -> Result<HashMap<String, Product>, Infallible> {
+    async fn load_batch(&self, keys: &[String]) -> Result<HashMap<String, Product>, Infallible> {
         Ok(keys
             .iter()
             .filter(|k| k.as_str() != "missing")
@@ -259,7 +259,7 @@ impl BatchLoader for WarehouseLoader {
     type Value = Warehouse;
     type Error = Infallible;
 
-    async fn load(&self, keys: &[String]) -> Result<HashMap<String, Warehouse>, Infallible> {
+    async fn load_batch(&self, keys: &[String]) -> Result<HashMap<String, Warehouse>, Infallible> {
         Ok(keys
             .iter()
             .map(|code| {
