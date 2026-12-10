@@ -42,5 +42,26 @@ fn sdl_added_next_to_a_transformed_subgraph_fails_the_build() {
         .add_sdl("type Extra { id: ID }")
         .build()
         .expect_err("mixed sources are rejected");
-    assert!(err.has(DiagnosticCode::InvalidGraphQL));
+    assert!(err.has(DiagnosticCode::ConflictingSchemaSource));
+    assert!(!err.has(DiagnosticCode::InvalidGraphQL));
+    assert_eq!(
+        err.diagnostics[0].code.as_str(),
+        "CONFLICTING_SCHEMA_SOURCE"
+    );
+    assert!(
+        err.diagnostics[0].message.contains("add_transformed"),
+        "{}",
+        err.diagnostics[0].message
+    );
+
+    let extra_ast = artemis_parser::parse_type_system("type Extra { id: ID }")
+        .into_result()
+        .expect("parses");
+    let ast_err = SubgraphBuilder::new()
+        .add_transformed(TransformedSubgraph::from_sdl(SDL).expect("transforms"))
+        .add_ast(extra_ast)
+        .build()
+        .expect_err("mixed ast and transformed sources are rejected");
+    assert!(ast_err.has(DiagnosticCode::ConflictingSchemaSource));
+    assert!(!ast_err.has(DiagnosticCode::InvalidGraphQL));
 }

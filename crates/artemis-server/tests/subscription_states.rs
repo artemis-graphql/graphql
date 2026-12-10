@@ -28,7 +28,7 @@ impl BatchLoader for Names {
     type Key = i64;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, FieldError>> + Send {
@@ -165,7 +165,7 @@ impl BatchLoader for Stalls {
     type Key = i64;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         _: &[i64],
     ) -> impl Future<Output = Result<HashMap<i64, Value>, FieldError>> + Send {

@@ -2032,6 +2032,7 @@ fn compute_implementations(types: &OrderedMap<String, TypeDef>) -> Implementatio
 /// Guarantees every input-object field default is coerced at most once in
 /// topological order and circular defaults (e.g. `input Node { child: Node = {} }`)
 /// are rejected cleanly in O(V + E) time instead of expanding exponentially.
+#[derive(Clone)]
 enum DefaultCoercionState {
     InProgress,
     Resolved(Result<Option<Value>, String>),

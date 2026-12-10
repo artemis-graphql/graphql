@@ -276,10 +276,12 @@ impl ArgDefault {
         }
     }
 
-    /// Set `default_sdl = "..."`, rejecting duplicates or combination with `default`.
+    /// Set `default_sdl = "..."`, rejecting invalid GraphQL constant values,
+    /// duplicates, or combination with `default`.
     pub(crate) fn set_sdl(slot: &mut Option<Self>, lit: LitStr, span: Span) -> syn::Result<()> {
         match slot {
             None => {
+                validate_const_value(&lit)?;
                 *slot = Some(Self::Sdl(lit));
                 Ok(())
             }
@@ -316,6 +318,73 @@ impl ArgDefault {
             }
         });
     }
+}
+
+/// Validate a `default_sdl = "..."` GraphQL constant value literal at macro
+/// expansion time so invalid input fails to compile on the literal's span
+/// instead of panicking at startup.
+pub(crate) fn validate_const_value(lit: &LitStr) -> syn::Result<()> {
+    let sdl = lit.value();
+    if let Err(errs) = artemis_parser::parse_const_value(&sdl) {
+        let detail = errs
+            .first()
+            .map_or("invalid constant value", |e| e.message.as_str());
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("invalid GraphQL constant value `{sdl}`: {detail}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a `directive = "..."` raw SDL directive application at macro
+/// expansion time so invalid input fails to compile on the literal's span
+/// instead of panicking at startup.
+pub(crate) fn validate_raw_directive(lit: &LitStr) -> syn::Result<()> {
+    let sdl = lit.value();
+    let trimmed = sdl.trim();
+    let with_at = if trimmed.starts_with('@') {
+        trimmed.to_owned()
+    } else {
+        format!("@{trimmed}")
+    };
+    let snippet = format!("scalar _ArtemisDirectiveHost {with_at}");
+    let doc = match artemis_parser::parse_type_system(&snippet).into_result() {
+        Ok(doc) => doc,
+        Err(errs) => {
+            let detail = errs
+                .first()
+                .map_or("invalid directive syntax", |e| e.message.as_str());
+            return Err(syn::Error::new(
+                lit.span(),
+                format!("invalid GraphQL directive `{sdl}`: {detail}"),
+            ));
+        }
+    };
+    if doc.definitions.len() != 1 {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("invalid GraphQL directive `{sdl}`: unexpected trailing definition"),
+        ));
+    }
+    let Some(artemis_parser::Definition::Type(artemis_parser::TypeDefinition::Scalar(s))) =
+        doc.definitions.first()
+    else {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!("invalid GraphQL directive `{sdl}`: expected a single directive application"),
+        ));
+    };
+    if s.directives.len() != 1 {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!(
+                "invalid GraphQL directive `{sdl}`: expected exactly one directive (found {})",
+                s.directives.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A parsed federation or standard directive attached to a GraphQL item.
@@ -456,6 +525,18 @@ pub(crate) struct Directives {
 }
 
 impl Directives {
+    fn reject_duplicate(
+        &self,
+        meta: &ParseNestedMeta<'_>,
+        key: &str,
+        pred: impl Fn(&Directive) -> bool,
+    ) -> syn::Result<()> {
+        if self.items.iter().any(pred) {
+            return Err(meta.error(format!("`{key}` cannot be specified more than once")));
+        }
+        Ok(())
+    }
+
     /// Parse a federation or standard directive meta item if recognized and
     /// allowed by `mask`. Returns `Ok(true)` if consumed, `Ok(false)` if not a
     /// directive key allowed by `mask`.
@@ -492,10 +573,19 @@ impl Directives {
                 let mut resolvable: Option<bool> = None;
                 meta.parse_nested_meta(|nested| {
                     if nested.path.is_ident("fields") {
-                        fields = Some(nested.value()?.parse()?);
+                        let s: LitStr = nested.value()?.parse()?;
+                        if fields.is_some() {
+                            return Err(nested.error("`fields` cannot be specified more than once"));
+                        }
+                        fields = Some(s);
                         Ok(())
                     } else if nested.path.is_ident("resolvable") {
                         let b: LitBool = nested.value()?.parse()?;
+                        if resolvable.is_some() {
+                            return Err(
+                                nested.error("`resolvable` cannot be specified more than once")
+                            );
+                        }
                         resolvable = Some(b.value);
                         Ok(())
                     } else {
@@ -508,18 +598,25 @@ impl Directives {
             }
             Ok(true)
         } else if mask.shareable && id == "shareable" {
+            self.reject_duplicate(meta, "shareable", |d| matches!(d, Directive::Shareable))?;
             self.items.push(Directive::Shareable);
             Ok(true)
         } else if mask.external && id == "external" {
+            self.reject_duplicate(meta, "external", |d| matches!(d, Directive::External))?;
             self.items.push(Directive::External);
             Ok(true)
         } else if mask.requires && id == "requires" {
+            self.reject_duplicate(meta, "requires", |d| matches!(d, Directive::Requires(_)))?;
             self.items.push(Directive::Requires(meta.value()?.parse()?));
             Ok(true)
         } else if mask.provides && id == "provides" {
+            self.reject_duplicate(meta, "provides", |d| matches!(d, Directive::Provides(_)))?;
             self.items.push(Directive::Provides(meta.value()?.parse()?));
             Ok(true)
         } else if mask.override_from && id == "override_from" {
+            self.reject_duplicate(meta, "override_from", |d| {
+                matches!(d, Directive::OverrideFrom { .. })
+            })?;
             if meta.input.peek(syn::Token![=]) {
                 let from: LitStr = meta.value()?.parse()?;
                 self.items
@@ -529,10 +626,18 @@ impl Directives {
                 let mut label: Option<LitStr> = None;
                 meta.parse_nested_meta(|nested| {
                     if nested.path.is_ident("from") {
-                        from = Some(nested.value()?.parse()?);
+                        let s: LitStr = nested.value()?.parse()?;
+                        if from.is_some() {
+                            return Err(nested.error("`from` cannot be specified more than once"));
+                        }
+                        from = Some(s);
                         Ok(())
                     } else if nested.path.is_ident("label") {
-                        label = Some(nested.value()?.parse()?);
+                        let s: LitStr = nested.value()?.parse()?;
+                        if label.is_some() {
+                            return Err(nested.error("`label` cannot be specified more than once"));
+                        }
+                        label = Some(s);
                         Ok(())
                     } else {
                         Err(nested.error("expected `from` or `label` inside `override_from(...)`"))
@@ -544,23 +649,35 @@ impl Directives {
             }
             Ok(true)
         } else if mask.inaccessible && id == "inaccessible" {
+            self.reject_duplicate(meta, "inaccessible", |d| {
+                matches!(d, Directive::Inaccessible)
+            })?;
             self.items.push(Directive::Inaccessible);
             Ok(true)
         } else if mask.tag && id == "tag" {
             self.items.push(Directive::Tag(meta.value()?.parse()?));
             Ok(true)
         } else if mask.interface_object && id == "interface_object" {
+            self.reject_duplicate(meta, "interface_object", |d| {
+                matches!(d, Directive::InterfaceObject)
+            })?;
             self.items.push(Directive::InterfaceObject);
             Ok(true)
         } else if mask.one_of && id == "one_of" {
+            self.reject_duplicate(meta, "one_of", |d| matches!(d, Directive::OneOf))?;
             self.items.push(Directive::OneOf);
             Ok(true)
         } else if mask.specified_by && id == "specified_by" {
+            self.reject_duplicate(meta, "specified_by", |d| {
+                matches!(d, Directive::SpecifiedBy(_))
+            })?;
             self.items
                 .push(Directive::SpecifiedBy(meta.value()?.parse()?));
             Ok(true)
         } else if mask.raw && id == "directive" {
-            self.items.push(Directive::Raw(meta.value()?.parse()?));
+            let lit: LitStr = meta.value()?.parse()?;
+            validate_raw_directive(&lit)?;
+            self.items.push(Directive::Raw(lit));
             Ok(true)
         } else {
             Ok(false)

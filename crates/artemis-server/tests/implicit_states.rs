@@ -28,7 +28,7 @@ impl BatchLoader for Users {
     type Key = String;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         keys: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Value>, FieldError>> + Send {
@@ -47,7 +47,7 @@ impl BatchLoader for Accounts {
     type Key = String;
     type Value = Value;
     type Error = FieldError;
-    fn load(
+    fn load_batch(
         &self,
         _: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Value>, FieldError>> + Send {

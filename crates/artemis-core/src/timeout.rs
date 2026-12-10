@@ -545,7 +545,20 @@ impl TimeoutBudget {
 /// Combine an optional explicit `deadline` and an optional `timeout` duration.
 ///
 /// When both are present, the stricter (earlier) deadline wins.
+#[inline]
 pub fn resolve_timeout(
+    deadline: Option<Instant>,
+    timeout: Option<Duration>,
+) -> Option<TimeoutBudget> {
+    if deadline.is_none() && timeout.is_none() {
+        return None;
+    }
+    resolve_timeout_slow(deadline, timeout)
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_timeout_slow(
     deadline: Option<Instant>,
     timeout: Option<Duration>,
 ) -> Option<TimeoutBudget> {

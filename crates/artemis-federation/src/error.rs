@@ -54,6 +54,9 @@ pub enum DiagnosticCode {
     UnknownEntityType,
     /// A resolvable entity type has no entity resolver (strict mode only).
     MissingEntityResolver,
+    /// Both raw SDL (`add_sdl` / `add_ast`) and an already-transformed subgraph
+    /// (`add_transformed`) were added to the same [`crate::SubgraphBuilder`].
+    ConflictingSchemaSource,
     /// `artemis-core` rejected the transformed schema.
     InvalidSchema,
 }
@@ -82,6 +85,7 @@ impl DiagnosticCode {
             Self::DirectiveCompositionError => "DIRECTIVE_COMPOSITION_ERROR",
             Self::UnknownEntityType => "UNKNOWN_ENTITY_TYPE",
             Self::MissingEntityResolver => "MISSING_ENTITY_RESOLVER",
+            Self::ConflictingSchemaSource => "CONFLICTING_SCHEMA_SOURCE",
             Self::InvalidSchema => "INVALID_SCHEMA",
         }
     }

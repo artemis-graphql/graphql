@@ -50,7 +50,10 @@ impl BatchLoader for IdentityLoader {
     type Value = u64;
     type Error = ();
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k.wrapping_mul(31));
@@ -67,7 +70,10 @@ impl BatchLoader for ModLoader {
     type Value = u64;
     type Error = ();
 
-    fn load(&self, keys: &[u64]) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
         let mut map = HashMap::with_capacity(keys.len());
         for &k in keys {
             map.insert(k, k % self.0);
@@ -210,9 +216,7 @@ fn bench_duplication_and_batch_size(c: &mut Criterion) {
                 b.iter(|| {
                     let loader = DataLoader::with_config(
                         IdentityLoader,
-                        LoaderConfig::new()
-                            .with_caching(false)
-                            .with_deduplication(true),
+                        LoaderConfig::new().caching(false).deduplication(true),
                     );
                     let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
                     let n = block_on(loader.dispatch());
@@ -234,7 +238,7 @@ fn bench_duplication_and_batch_size(c: &mut Criterion) {
                 b.iter(|| {
                     let loader = DataLoader::with_config(
                         IdentityLoader,
-                        LoaderConfig::new().with_max_batch_size(max_batch),
+                        LoaderConfig::new().max_batch_size(max_batch),
                     );
                     let futs: Vec<_> = keys.iter().map(|&k| loader.load(k)).collect();
                     let n = block_on(loader.dispatch());
@@ -286,9 +290,9 @@ fn bench_nested_registry_levels(c: &mut Criterion) {
             |b, root_keys| {
                 b.iter(|| {
                     let registry = LoaderRegistry::new()
-                        .with_named("posts", DataLoader::new(ModLoader(128)))
-                        .with_named("authors", DataLoader::new(ModLoader(32)))
-                        .with_named("orgs", DataLoader::new(IdentityLoader));
+                        .loader_named("posts", DataLoader::new(ModLoader(128)))
+                        .loader_named("authors", DataLoader::new(ModLoader(32)))
+                        .loader_named("orgs", DataLoader::new(IdentityLoader));
 
                     let posts = registry.get_named::<ModLoader>("posts").unwrap();
                     let authors = registry.get_named::<ModLoader>("authors").unwrap();
