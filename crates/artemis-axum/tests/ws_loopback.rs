@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use artemis_axum::ws::{GraphQLWs, PROTOCOL, close_code};
+use artemis_axum::ws::{GraphQLWs, SUBPROTOCOL, close_code};
 use artemis_axum::{GraphQL, Shutdown};
 use futures_util::{SinkExt, StreamExt};
 use streaming_support::{Probe, server};
@@ -96,7 +96,7 @@ async fn negotiates_the_subprotocol_and_runs_operations() {
     let (server, probe) = server();
     let addr = serve(GraphQLWs::new(server)).await;
     let (mut client, selected) = open(addr, Some("graphql-ws, graphql-transport-ws")).await;
-    assert_eq!(selected.as_deref(), Some(PROTOCOL));
+    assert_eq!(selected.as_deref(), Some(SUBPROTOCOL));
     send(&mut client, r#"{"type":"connection_init"}"#).await;
     expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
     send(&mut client, r#"{"type":"ping","payload":{"a":1}}"#).await;
@@ -186,7 +186,7 @@ async fn timeouts_and_protocol_errors_close_the_socket() {
     let (server, _) = server();
     let ws = GraphQLWs::new(server).connection_init_timeout(Duration::from_millis(100));
     let addr = serve(ws).await;
-    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     expect_close(
         &mut client,
         close_code::CONNECTION_INITIALISATION_TIMEOUT,
@@ -194,7 +194,7 @@ async fn timeouts_and_protocol_errors_close_the_socket() {
     )
     .await;
 
-    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     send(
         &mut client,
         r#"{"id":"1","type":"subscribe","payload":{"query":"{ hello }"}}"#,
@@ -202,7 +202,7 @@ async fn timeouts_and_protocol_errors_close_the_socket() {
     .await;
     expect_close(&mut client, close_code::UNAUTHORIZED, "Unauthorized").await;
 
-    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     send(&mut client, r#"{"type":"connection_init"}"#).await;
     expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
     send(&mut client, "not json").await;
@@ -218,7 +218,7 @@ async fn timeouts_and_protocol_errors_close_the_socket() {
 async fn client_complete_and_disconnects_release_sources() {
     let (server, probe) = server();
     let addr = serve(GraphQLWs::new(server)).await;
-    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     send(&mut client, r#"{"type":"connection_init"}"#).await;
     expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
     for i in 0..20 {
@@ -268,7 +268,7 @@ async fn client_complete_and_disconnects_release_sources() {
 async fn a_client_close_frame_is_answered() {
     let (server, probe) = server();
     let addr = serve(GraphQLWs::new(server)).await;
-    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     send(&mut client, r#"{"type":"connection_init"}"#).await;
     expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
     send(
@@ -306,7 +306,7 @@ async fn graceful_shutdown_closes_with_1001() {
     let addr = serve(GraphQLWs::new(server).shutdown(shutdown.clone())).await;
     let mut clients = Vec::new();
     for _ in 0..3 {
-        let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+        let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
         send(&mut client, r#"{"type":"connection_init"}"#).await;
         expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
         send(
@@ -333,7 +333,7 @@ async fn graceful_shutdown_closes_with_1001() {
 async fn a_client_that_stops_reading_stops_the_source() {
     let (server, probe) = server();
     let addr = serve(GraphQLWs::new(server)).await;
-    let (mut client, _) = open(addr, Some(PROTOCOL)).await;
+    let (mut client, _) = open(addr, Some(SUBPROTOCOL)).await;
     send(&mut client, r#"{"type":"connection_init"}"#).await;
     expect_text(&mut client, r#"{"type":"connection_ack"}"#).await;
     send(

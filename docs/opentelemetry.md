@@ -111,7 +111,7 @@ and tags it with `graphql.cancelled = true`.
 
 - **Inbound.** Instrumentations never read HTTP headers directly. In your
   transport's context hook (such as `artemis_axum::GraphQL::context` or
-  `GraphQLWs::context`), extract the incoming W3C `traceparent` / `tracestate`
+  `GraphQLWs::on_operation`), extract the incoming W3C `traceparent` / `tracestate`
   headers into a typed `ParentTraceContext` with
   `ParentTraceContext::from_headers(&parts.headers)` (or
   `ParentTraceContext::from_headers_with` for a custom `TextMapPropagator`, or

@@ -290,9 +290,9 @@ streaming transports. "§" is the
   `ProbeHtmlLoses` unreachable: before the fix the page never lost to a
   preferred GraphQL type.
 - [`SseResponse.tla`](SseResponse.tla) models one event stream body
-  (`src/sse.rs`) after `Reply::EventStream`: `SseStage` `Opening` →
+  (`src/sse.rs`) after `Reply::EventStream`: `sse::Stage` `Opening` →
   `Streaming` → `Done`, or `Aborted` when the client disconnects and the
-  body is dropped, moved only by `sse_transition`. Each poll writes one of
+  body is dropped, moved only by `sse::transition`. Each poll writes one of
   the opening comment, a `next`, a keep-alive comment or `complete`. It
   checks `CompleteIsLast` (at most one `complete`, nothing after it),
   `NextNeedsOpen`, `DoneIsComplete`, `AbortDropsSource` (the response
@@ -300,7 +300,7 @@ streaming transports. "§" is the
   source is pulled only as the body is polled: no buffering) and
   `NeverBoth`, and `ShutdownEnds` (temporal: once the `Shutdown` given to
   `GraphQL::shutdown` is triggered, a polled body ends with `complete` even
-  if its source never ends; `SseEvent::Shutdown` is checked before the
+  if its source never ends; `sse::Event::Shutdown` is checked before the
   response stream). Pinned by
   `sse::tests::transition_agrees_with_the_model_on_every_pair` (4 × 6
   pairs, 8 defined); `tests/sse.rs` checks the bytes.
@@ -315,8 +315,8 @@ streaming transports. "§" is the
   the fix).
 - [`MultipartBody.tla`](MultipartBody.tla) models one `multipart/mixed`
   incremental delivery body (`src/multipart.rs`) after `Reply::Multipart`:
-  `PartStage` `Streaming` → `Done` (close delimiter written) or `Aborted`
-  (the client went away), moved only by `part_transition`, pinned on all
+  `multipart::Stage` `Streaming` → `Done` (close delimiter written) or `Aborted`
+  (the client went away), moved only by `multipart::transition`, pinned on all
   3 × 4 pairs by `multipart::tests::transition_table_is_pinned`. The
   response stream yields the initial payload, subsequent payloads, the last
   one (`hasNext: false`), may stay pending for ever (an endless `@stream`)
@@ -403,7 +403,7 @@ streaming transports. "§" is the
   `multipart::shutdown_closes_an_open_multipart_response` (now unconditional,
   running under `--no-default-features` and `--features ws` too). Fixed:
   `Shutdown`, `GraphQL::shutdown`, and `MultipartBody`'s shutdown polling
-  are unconditional across all feature combinations (`PartEvent::Shutdown`,
+  are unconditional across all feature combinations (`multipart::Event::Shutdown`,
   `Streaming --Shutdown--> Done` writing the close delimiter).
 - The `Accept` decision for incremental delivery was re-derived from the
   code for this pass, independently of `Negotiation.tla`'s table: only an
@@ -702,10 +702,10 @@ probe. The others take seconds.
   O-1 / O-2 (then `OpenEnv` should pass).
 - `Negotiation.tla`: `scan_accept`, `decide_format`, `decide`, `MediaRange`
   or `parse_q` change, or a media type is added.
-- `SseResponse.tla`: `sse_transition` or `EventStreamBody::poll_frame`
+- `SseResponse.tla`: `sse::transition` or `EventStreamBody::poll_frame`
   change (including the order in which it checks shutdown, the response
   stream and the keep-alive).
-- `MultipartBody.tla`: `part_transition` or `MultipartBody::poll_frame`
+- `MultipartBody.tla`: `multipart::transition` or `MultipartBody::poll_frame`
   change (including the order in which it checks shutdown and the response
   stream), feature gates on `Shutdown` / `GraphQL::shutdown` / `MultipartBody`,
   or the part framing changes.

@@ -548,7 +548,7 @@ impl WsClient {
     }
 
     /// Connect as if upgraded from `request` (its headers reach the init
-    /// and context hooks).
+    /// and operation hooks).
     ///
     /// # Panics
     ///

@@ -73,7 +73,7 @@ impl ParentTraceContext {
     }
 
     /// Extract a [`ParentTraceContext`] from HTTP request headers (for example
-    /// in `artemis_axum::GraphQL::context` or `GraphQLWs::context`) using the
+    /// in `artemis_axum::GraphQL::context` or `GraphQLWs::on_operation`) using the
     /// global [`TextMapPropagator`], falling back to
     /// [`W3cTraceContextPropagator`].
     ///

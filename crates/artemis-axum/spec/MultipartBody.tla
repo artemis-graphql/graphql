@@ -2,7 +2,7 @@
 \* Model of one `multipart/mixed` incremental delivery response body
 \* (src/multipart.rs), after the HTTP request lifecycle (HttpRequest.tla)
 \* reached Reply::Multipart: the `200` status and headers are sent, then the
-\* body is one `PartStage`, moved only by `part_transition(stage, event)`:
+\* body is one `Stage`, moved only by `transition(stage, event)`:
 \*   Streaming --Payload-->  Streaming   writes a part (`\r\n---\r\n`, the
 \*                                       part's `Content-Type`, the JSON)
 \*   Streaming --Ended-->    Done        writes the close delimiter
