@@ -209,7 +209,7 @@ batches), allocation counters, and percentile-reporting helpers.
 | `artemis-schema-first` | Direct macro-expansion benches over representative token streams (resolvers, entities, derives) + `cargo build --timings`; runtime execution of macro-generated code vs hand-written `artemis-server` registrations | Macro expansion latency (µs–ms); runtime overhead delta vs hand-written API |
 | `artemis-codegenerator` | SDL-to-Rust code generation across small, medium, and large schemas; runtime execution through generated resolver traits/types vs dynamic `artemis-server` | Build-time generation latency & memory; runtime overhead delta vs dynamic API |
 | `artemis-axum` | In-process `tower::Service` calls and loopback HTTP concurrency tests: POST JSON, GET query params, `application/graphql-response+json` encoding, error responses, and (later) WS/SSE frame throughput | Latency percentiles (p50/p95/p99/p99.9), req/s, transport/JSON delta vs `artemis-server` |
-| `artemis-opentelemetry` | Query execution uninstrumented vs OpenTelemetry spans (`FieldSpans::Disabled`, `NonTrivial`, `All`) with no-op SDK provider | Latency (µs) and allocs/field delta vs uninstrumented execution |
+| `artemis-opentelemetry` | Query execution uninstrumented vs OpenTelemetry spans (`FieldSpans::Off`, `Resolvers`, `All`) with no-op SDK provider | Latency (µs) and allocs/field delta vs uninstrumented execution |
 
 ## Milestones
 

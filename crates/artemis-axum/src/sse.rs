@@ -1,7 +1,7 @@
 //! GraphQL over Server-Sent Events, distinct connections mode (feature
 //! `sse`): the `text/event-stream` response body a [`crate::GraphQL`]
 //! request negotiated with `Accept: text/event-stream` is answered with,
-//! and its lifecycle ([`SseStage`], [`SseEvent`], [`sse_transition`]).
+//! and its lifecycle ([`Stage`], [`Event`], [`transition`]).
 //!
 //! "GraphQL over SSE" is the `graphql-sse` protocol
 //! (<https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md>):
@@ -59,7 +59,7 @@ const COMPLETE: &[u8] = b"event: complete\ndata:\n\n";
 
 /// Where an event stream response is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SseStage {
+pub(crate) enum Stage {
     /// Headers sent; the opening comment is written first.
     Opening,
     /// Writing one `next` per response, and keep-alive comments.
@@ -73,7 +73,7 @@ pub(crate) enum SseStage {
 
 /// What the body observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SseEvent {
+pub(crate) enum Event {
     /// The body was polled for the first time.
     Polled,
     /// The response stream yielded a response.
@@ -93,7 +93,7 @@ pub(crate) enum SseEvent {
 
 /// What the body writes on a transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SseWrite {
+pub(crate) enum Write {
     /// Nothing.
     Nothing,
     /// A `:` comment.
@@ -107,27 +107,24 @@ pub(crate) enum SseWrite {
 /// The event stream's transition table; `None` for pairs that cannot
 /// happen.
 #[allow(clippy::match_same_arms)] // one row per rule
-pub(crate) const fn sse_transition(
-    stage: SseStage,
-    event: SseEvent,
-) -> Option<(SseStage, SseWrite)> {
-    use SseEvent as E;
-    use SseStage as S;
+pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Write)> {
+    use Event as E;
+    use Stage as S;
     Some(match (stage, event) {
-        (S::Opening, E::Polled) => (S::Streaming, SseWrite::Comment),
-        (S::Streaming, E::Response) => (S::Streaming, SseWrite::Next),
-        (S::Streaming, E::KeepAlive) => (S::Streaming, SseWrite::Comment),
-        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, SseWrite::Complete),
-        (S::Opening | S::Streaming, E::Dropped) => (S::Aborted, SseWrite::Nothing),
-        (S::Done, E::Dropped) => (S::Done, SseWrite::Nothing),
+        (S::Opening, E::Polled) => (S::Streaming, Write::Comment),
+        (S::Streaming, E::Response) => (S::Streaming, Write::Next),
+        (S::Streaming, E::KeepAlive) => (S::Streaming, Write::Comment),
+        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, Write::Complete),
+        (S::Opening | S::Streaming, E::Dropped) => (S::Aborted, Write::Nothing),
+        (S::Done, E::Dropped) => (S::Done, Write::Nothing),
         _ => return None,
     })
 }
 
-impl SseStage {
+impl Stage {
     #[track_caller]
-    fn on(self, event: SseEvent) -> (Self, SseWrite) {
-        match sse_transition(self, event) {
+    fn on(self, event: Event) -> (Self, Write) {
+        match transition(self, event) {
             Some(next) => next,
             None => unreachable!("no event stream transition from {self:?} on {event:?}"),
         }
@@ -169,7 +166,7 @@ enum KeepAlive {
 
 /// The response body: the response stream as events.
 struct EventStreamBody {
-    stage: SseStage,
+    stage: Stage,
     /// Largest frame written so far; packs into `stage`'s padding and avoids
     /// re-walking `json_size_hint` per frame.
     frame_hint: u32,
@@ -181,16 +178,16 @@ struct EventStreamBody {
 }
 
 impl EventStreamBody {
-    fn write(&mut self, event: SseEvent, response: Option<&GraphQLResponseBody>) -> Option<Bytes> {
+    fn on(&mut self, event: Event, response: Option<&GraphQLResponseBody>) -> Option<Bytes> {
         let (stage, write) = self.stage.on(event);
         self.stage = stage;
         match write {
-            SseWrite::Nothing => None,
-            SseWrite::Comment => Some(Bytes::from_static(COMMENT)),
-            SseWrite::Next => {
+            Write::Nothing => None,
+            Write::Comment => Some(Bytes::from_static(COMMENT)),
+            Write::Next => {
                 response.map(|r| next_event_into(&mut self.buf, &mut self.frame_hint, r))
             }
-            SseWrite::Complete => {
+            Write::Complete => {
                 self.stream = ResponseStream::finished();
                 self.keep_alive = KeepAlive::Off;
                 self.shutdown = None;
@@ -228,26 +225,26 @@ impl http_body::Body for EventStreamBody {
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let this = &mut *self;
         let data = match this.stage {
-            SseStage::Done | SseStage::Aborted => return Poll::Ready(None),
-            SseStage::Opening => {
+            Stage::Done | Stage::Aborted => return Poll::Ready(None),
+            Stage::Opening => {
                 if let KeepAlive::Pending(period) = this.keep_alive {
                     let mut interval = tokio::time::interval_at(Instant::now() + period, period);
                     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
                     this.keep_alive = KeepAlive::Active(Box::new(interval));
                 }
-                this.write(SseEvent::Polled, None)
+                this.on(Event::Polled, None)
             }
-            SseStage::Streaming
+            Stage::Streaming
                 if this
                     .shutdown
                     .as_mut()
                     .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready()) =>
             {
-                this.write(SseEvent::Shutdown, None)
+                this.on(Event::Shutdown, None)
             }
-            SseStage::Streaming => match this.poll_response(cx) {
-                Poll::Ready(Some(response)) => this.write(SseEvent::Response, Some(&response)),
-                Poll::Ready(None) => this.write(SseEvent::Ended, None),
+            Stage::Streaming => match this.poll_response(cx) {
+                Poll::Ready(Some(response)) => this.on(Event::Response, Some(&response)),
+                Poll::Ready(None) => this.on(Event::Ended, None),
                 Poll::Pending => {
                     let tick = match &mut this.keep_alive {
                         KeepAlive::Active(interval) => interval.poll_tick(cx).is_ready(),
@@ -256,7 +253,7 @@ impl http_body::Body for EventStreamBody {
                     if !tick {
                         return Poll::Pending;
                     }
-                    this.write(SseEvent::KeepAlive, None)
+                    this.on(Event::KeepAlive, None)
                 }
             },
         };
@@ -264,7 +261,7 @@ impl http_body::Body for EventStreamBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        matches!(self.stage, SseStage::Done | SseStage::Aborted)
+        matches!(self.stage, Stage::Done | Stage::Aborted)
     }
 }
 
@@ -272,7 +269,7 @@ impl Drop for EventStreamBody {
     fn drop(&mut self) {
         // The client went away (or the response finished): the response
         // stream, and with it the source, is dropped with the body.
-        if let Some((stage, _)) = sse_transition(self.stage, SseEvent::Dropped) {
+        if let Some((stage, _)) = transition(self.stage, Event::Dropped) {
             self.stage = stage;
         }
     }
@@ -286,7 +283,7 @@ pub(crate) fn response(
     shutdown: Option<&crate::Shutdown>,
 ) -> Response {
     let body = EventStreamBody {
-        stage: SseStage::Opening,
+        stage: Stage::Opening,
         stream,
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
         shutdown: shutdown.map(|s| Box::new(s.wait())),

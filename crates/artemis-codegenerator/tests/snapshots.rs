@@ -80,8 +80,8 @@ fn cases() -> Vec<(&'static str, Generator)> {
                                 "crate::datetime::parse_value",
                             ),
                         )
-                        .resolve_async("Query.product")
-                        .resolve_async("Product.warehouse")
+                        .resolver_async("Query.product")
+                        .resolver_async("Product.warehouse")
                         .entity_async("Product")
                         .extra_field("Product", "warehouseCode", "String"),
                 ),
@@ -92,8 +92,8 @@ fn cases() -> Vec<(&'static str, Generator)> {
                 .schema_str("edge_cases.graphql", fixture("edge_cases.graphql"))
                 .config(
                     Config::new()
-                        .resolve("Person.friends")
-                        .resolve_async("Tree.children")
+                        .resolver("Person.friends")
+                        .resolver_async("Tree.children")
                         .type_attribute("Keywords", "#[non_exhaustive]"),
                 ),
         ),
@@ -139,12 +139,12 @@ fn cases() -> Vec<(&'static str, Generator)> {
                 .schema_str("bench_runtime.graphql", fixture("bench_runtime.graphql"))
                 .config(
                     Config::new()
-                        .resolve("Product.label")
-                        .resolve_async("Product.author")
-                        .resolve("Listing.summary")
-                        .resolve("Listing.badge")
-                        .resolve_async("Listing.author")
-                        .resolve_async("Query.product")
+                        .resolver("Product.label")
+                        .resolver_async("Product.author")
+                        .resolver("Listing.summary")
+                        .resolver("Listing.badge")
+                        .resolver_async("Listing.author")
+                        .resolver_async("Query.product")
                         .list_stream("Query.productStream")
                         .list_stream_async("Product.related")
                         .entity_async("Product")
@@ -166,8 +166,8 @@ fn cases() -> Vec<(&'static str, Generator)> {
 fn behaviour_config() -> Config {
     Config::new()
         .scalar("Json", ScalarType::new("artemis_server::Value"))
-        .resolve_async("Query.nodes")
-        .resolve("Person.friend")
+        .resolver_async("Query.nodes")
+        .resolver("Person.friend")
         .property("Person.greeting")
         .rename_type("Echo", "EchoOutput")
         .subscription_event("Subscription.greetings", "Person")

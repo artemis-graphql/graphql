@@ -10,6 +10,8 @@
 //! "PROTOCOL.md" is `graphql-ws`'s protocol document
 //! (<https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md>).
 
+use super::close_code;
+
 /// Why the server closes a connection: the close code (PROTOCOL.md, RFC
 /// 6455 §7.4.1, and `graphql-ws`'s `CloseCode` enum) and its fixed reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,7 +19,7 @@ pub(crate) enum CloseKind {
     /// `1001 Going Away`: graceful server shutdown.
     GoingAway,
     /// `1009 Message Too Big` (RFC 6455): a message over the size limit.
-    TooBig,
+    MessageTooBig,
     /// `4400: <error-message>`: an invalid message (PROTOCOL.md "Invalid
     /// message"); the reason is the validation error.
     BadRequest,
@@ -29,30 +31,30 @@ pub(crate) enum CloseKind {
     /// `graphql-transport-ws` (`graphql-ws`'s `CloseCode`).
     SubprotocolNotAcceptable,
     /// `4408 Connection initialisation timeout`.
-    InitTimeout,
+    ConnectionInitialisationTimeout,
     /// `4409 Subscriber for <id> already exists`.
-    SubscriberExists,
+    SubscriberAlreadyExists,
     /// `4429 Too many initialisation requests`.
-    TooManyInits,
+    TooManyInitialisationRequests,
     /// `4500 Internal server error` (`graphql-ws`'s `CloseCode`): the
     /// connection init hook panicked.
-    Internal,
+    InternalServerError,
 }
 
 impl CloseKind {
     /// The close code.
     pub(crate) const fn code(self) -> u16 {
         match self {
-            Self::GoingAway => 1001,
-            Self::TooBig => 1009,
-            Self::BadRequest => 4400,
-            Self::Unauthorized => 4401,
-            Self::Forbidden => 4403,
-            Self::SubprotocolNotAcceptable => 4406,
-            Self::InitTimeout => 4408,
-            Self::SubscriberExists => 4409,
-            Self::TooManyInits => 4429,
-            Self::Internal => 4500,
+            Self::GoingAway => close_code::GOING_AWAY,
+            Self::MessageTooBig => close_code::MESSAGE_TOO_BIG,
+            Self::BadRequest => close_code::BAD_REQUEST,
+            Self::Unauthorized => close_code::UNAUTHORIZED,
+            Self::Forbidden => close_code::FORBIDDEN,
+            Self::SubprotocolNotAcceptable => close_code::SUBPROTOCOL_NOT_ACCEPTABLE,
+            Self::ConnectionInitialisationTimeout => close_code::CONNECTION_INITIALISATION_TIMEOUT,
+            Self::SubscriberAlreadyExists => close_code::SUBSCRIBER_ALREADY_EXISTS,
+            Self::TooManyInitialisationRequests => close_code::TOO_MANY_INITIALISATION_REQUESTS,
+            Self::InternalServerError => close_code::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -62,13 +64,13 @@ impl CloseKind {
     pub(crate) const fn reason(self) -> Option<&'static str> {
         Some(match self {
             Self::GoingAway => "Server shutting down",
-            Self::TooBig => "Message too big",
+            Self::MessageTooBig => "Message too big",
             Self::Unauthorized => "Unauthorized",
             Self::SubprotocolNotAcceptable => "Subprotocol not acceptable",
-            Self::InitTimeout => "Connection initialisation timeout",
-            Self::TooManyInits => "Too many initialisation requests",
-            Self::Internal => "Internal server error",
-            Self::BadRequest | Self::Forbidden | Self::SubscriberExists => return None,
+            Self::ConnectionInitialisationTimeout => "Connection initialisation timeout",
+            Self::TooManyInitialisationRequests => "Too many initialisation requests",
+            Self::InternalServerError => "Internal server error",
+            Self::BadRequest | Self::Forbidden | Self::SubscriberAlreadyExists => return None,
         })
     }
 }
@@ -207,7 +209,7 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
         (p, E::Ping) if p.is_open() => (p, A::Pong),
         (p, E::Pong) if p.is_open() => (p, A::None),
         (p, E::Invalid) if p.is_open() => close(CloseKind::BadRequest),
-        (p, E::TooLarge) if p.is_open() => close(CloseKind::TooBig),
+        (p, E::TooLarge) if p.is_open() => close(CloseKind::MessageTooBig),
         (p, E::Shutdown) if p.is_open() => close(CloseKind::GoingAway),
         (p, E::PeerClosed) if p.is_open() => (P::Closed, A::Release),
         (p, E::CloseReceived) if p.is_open() => (P::Answering, A::Answer),
@@ -218,19 +220,19 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
         (P::AwaitingInit, E::Init) => (P::Initialising, A::RunHook),
         (P::AwaitingInit | P::Initialising, E::Subscribe { .. }) => close(CloseKind::Unauthorized),
         (P::AwaitingInit | P::Initialising, E::Complete) => (phase, A::None),
-        (P::AwaitingInit, E::InitTimeout) => close(CloseKind::InitTimeout),
+        (P::AwaitingInit, E::InitTimeout) => close(CloseKind::ConnectionInitialisationTimeout),
         // The hook is running.
-        (P::Initialising | P::Ready, E::Init) => close(CloseKind::TooManyInits),
+        (P::Initialising | P::Ready, E::Init) => close(CloseKind::TooManyInitialisationRequests),
         (P::Initialising, E::HookAccepted) => (P::Ready, A::Ack),
         (P::Initialising, E::HookRejected) => close(CloseKind::Forbidden),
-        (P::Initialising, E::HookPanicked) => close(CloseKind::Internal),
+        (P::Initialising, E::HookPanicked) => close(CloseKind::InternalServerError),
         // Acknowledged.
         (
             P::Ready,
             E::Subscribe {
                 duplicate: true, ..
             },
-        ) => close(CloseKind::SubscriberExists),
+        ) => close(CloseKind::SubscriberAlreadyExists),
         (
             P::Ready,
             E::Subscribe {
@@ -270,7 +272,7 @@ pub(crate) const fn transition(phase: Phase, event: Event) -> Option<(Phase, Act
 /// Where one operation is, as seen by the connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpStage {
-    /// Registered under its id: the context hook and `Server::subscribe`
+    /// Registered under its id: the operation hook and `Server::subscribe`
     /// run; nothing sent yet.
     Registered,
     /// At least one `next` sent.
@@ -355,15 +357,15 @@ mod tests {
 
     const ALL_CLOSE_KINDS: [CloseKind; 10] = [
         CloseKind::GoingAway,
-        CloseKind::TooBig,
+        CloseKind::MessageTooBig,
         CloseKind::BadRequest,
         CloseKind::Unauthorized,
         CloseKind::Forbidden,
         CloseKind::SubprotocolNotAcceptable,
-        CloseKind::InitTimeout,
-        CloseKind::SubscriberExists,
-        CloseKind::TooManyInits,
-        CloseKind::Internal,
+        CloseKind::ConnectionInitialisationTimeout,
+        CloseKind::SubscriberAlreadyExists,
+        CloseKind::TooManyInitialisationRequests,
+        CloseKind::InternalServerError,
     ];
 
     fn all_phases() -> Vec<Phase> {
@@ -432,8 +434,8 @@ mod tests {
                 E::Pong | E::Complete => Some((P::AwaitingInit, A::None)),
                 E::Subscribe { .. } => close(K::Unauthorized),
                 E::Invalid => close(K::BadRequest),
-                E::TooLarge => close(K::TooBig),
-                E::InitTimeout => close(K::InitTimeout),
+                E::TooLarge => close(K::MessageTooBig),
+                E::InitTimeout => close(K::ConnectionInitialisationTimeout),
                 E::Shutdown => close(K::GoingAway),
                 E::CloseReceived => Some((P::Answering, A::Answer)),
                 E::PeerClosed => Some((P::Closed, A::Release)),
@@ -444,15 +446,15 @@ mod tests {
                 | E::CloseSent => None,
             },
             P::Initialising => match event {
-                E::Init => close(K::TooManyInits),
+                E::Init => close(K::TooManyInitialisationRequests),
                 E::HookAccepted => Some((P::Ready, A::Ack)),
                 E::HookRejected => close(K::Forbidden),
-                E::HookPanicked => close(K::Internal),
+                E::HookPanicked => close(K::InternalServerError),
                 E::Ping => Some((P::Initialising, A::Pong)),
                 E::Pong | E::Complete => Some((P::Initialising, A::None)),
                 E::Subscribe { .. } => close(K::Unauthorized),
                 E::Invalid => close(K::BadRequest),
-                E::TooLarge => close(K::TooBig),
+                E::TooLarge => close(K::MessageTooBig),
                 E::Shutdown => close(K::GoingAway),
                 E::CloseReceived => Some((P::Answering, A::Answer)),
                 E::PeerClosed => Some((P::Closed, A::Release)),
@@ -462,12 +464,12 @@ mod tests {
                 | E::CloseSent => None,
             },
             P::Ready => match event {
-                E::Init => close(K::TooManyInits),
+                E::Init => close(K::TooManyInitialisationRequests),
                 E::Ping => Some((P::Ready, A::Pong)),
                 E::Pong => Some((P::Ready, A::None)),
                 E::Subscribe {
                     duplicate: true, ..
-                } => close(K::SubscriberExists),
+                } => close(K::SubscriberAlreadyExists),
                 E::Subscribe {
                     duplicate: false,
                     at_limit: true,
@@ -478,7 +480,7 @@ mod tests {
                 } => Some((P::Ready, A::Start)),
                 E::Complete => Some((P::Ready, A::Cancel)),
                 E::Invalid => close(K::BadRequest),
-                E::TooLarge => close(K::TooBig),
+                E::TooLarge => close(K::MessageTooBig),
                 E::KeepAlive { ping_unsent: false } => Some((P::Ready, A::Ping)),
                 E::KeepAlive { ping_unsent: true } => Some((P::Ready, A::None)),
                 E::Shutdown => close(K::GoingAway),

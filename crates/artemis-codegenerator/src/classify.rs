@@ -30,10 +30,10 @@ pub(crate) enum FieldRole {
     /// A method of the type's resolver trait, registered with `resolver`
     /// (or `resolver_impl` when async).
     Method {
-        /// Configured with `Config::resolve_async` (or
+        /// Configured with `Config::resolver_async` (or
         /// `Config::list_stream_async`).
         is_async: bool,
-        /// An async-list resolver (`Config::list_stream`): the method
+        /// A list-stream resolver (`Config::list_stream`): the method
         /// returns a stream of the list's items, registered with
         /// `resolver` (or `list_stream_impl` when async).
         stream: bool,
@@ -58,7 +58,7 @@ impl FieldRole {
 /// Classify a field: roots are always methods (`property` on a root is a
 /// configuration error, reported by `validate_config`), then the
 /// configured mode, then "no arguments, or `@external`" is a struct field.
-/// An async-list mode is always a method (on a field that is not a list,
+/// A list-stream mode is always a method (on a field that is not a list,
 /// or of the subscription root, it is a configuration error, reported by
 /// `validate_config`).
 pub(crate) const fn classify(facts: FieldFacts, mode: Option<FieldMode>) -> FieldRole {
@@ -82,7 +82,7 @@ pub(crate) const fn classify(facts: FieldFacts, mode: Option<FieldMode>) -> Fiel
         None if !facts.args || facts.external => FieldRole::Property {
             default_resolver: false,
         },
-        // Configured as a resolver or an async list, or a field with
+        // Configured as a resolver or a list stream, or a field with
         // arguments.
         Some(
             FieldMode::Resolver

@@ -3,7 +3,9 @@
 //! module, how SDL is embedded, configuration, and diagnostics with
 //! locations and help.
 
+use std::error::Error as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use artemis_codegenerator::{CodegenError, Config, Generator, Layout, Location, ScalarType};
 
@@ -119,10 +121,7 @@ fn generate_needs_out_dir_or_a_path() {
         .schema_str("a.graphql", "type Query { a: Int }")
         .generate()
         .unwrap_err();
-    assert_eq!(
-        err.diagnostics[0].location,
-        Location::Output("OUT_DIR".into())
-    );
+    assert_eq!(err.diagnostics[0].location, Location::Config);
     assert!(
         err.diagnostics[0]
             .help
@@ -130,6 +129,173 @@ fn generate_needs_out_dir_or_a_path() {
             .unwrap()
             .contains("write_to")
     );
+}
+
+#[test]
+fn out_file_and_write_to_cannot_both_be_set() {
+    let dir = scratch("out_file_and_write_to");
+    let out = dir.join("schema.rs");
+    let cases = [
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .out_file("custom.rs")
+            .write_to(&out),
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .write_to(&out)
+            .out_file("custom.rs"),
+    ];
+    for generator in cases {
+        let render_err = generator.render().unwrap_err();
+        assert_eq!(render_err.diagnostics[0].location, Location::Config);
+        assert!(
+            render_err.diagnostics[0].message.contains("out_file")
+                && render_err.diagnostics[0].message.contains("write_to"),
+            "{render_err}"
+        );
+
+        let gen_err = generator.generate().unwrap_err();
+        assert_eq!(gen_err.diagnostics[0].location, Location::Config);
+        assert!(!out.exists(), "conflicting options must not write {out:?}");
+    }
+}
+
+#[test]
+fn out_file_writes_inside_out_dir() {
+    const CHILD_ENV: &str = "ARTEMIS_TEST_OUT_FILE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let sdl = out_dir.join("schema.graphql");
+        let generator = Generator::new().schema(&sdl).out_file("inventory.rs");
+        let first = generator.generate().unwrap();
+        assert!(first.written);
+        assert_eq!(first.path, out_dir.join("inventory.rs"));
+        assert!(first.code.contains("pub mod schema {"));
+        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), first.code);
+
+        let second = generator.generate().unwrap();
+        assert!(!second.written);
+        assert_eq!(second.path, first.path);
+        return;
+    }
+
+    let dir = scratch("out_file_writes_inside_out_dir");
+    let sdl = dir.join("schema.graphql");
+    write(&sdl, "type Query { a: Int }\n");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "out_file_writes_inside_out_dir", "--nocapture"])
+        .env("OUT_DIR", &dir)
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("cargo:rerun-if-changed={}", sdl.display())),
+        "{stdout}"
+    );
+    assert!(dir.join("inventory.rs").is_file());
+}
+
+#[test]
+fn module_rejects_invalid_identifiers_and_keywords() {
+    for invalid in ["", "my-mod", "1mod", "_", "a::b", "r#type", "foo bar"] {
+        let err = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module(invalid)
+            .render()
+            .unwrap_err();
+        assert_eq!(err.diagnostics[0].location, Location::Config, "{invalid:?}");
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("is not a Rust identifier"),
+            "{invalid:?}: {err}"
+        );
+    }
+    for keyword in [
+        "type", "mod", "async", "self", "Self", "super", "crate", "gen",
+    ] {
+        let err = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module(keyword)
+            .render()
+            .unwrap_err();
+        assert_eq!(err.diagnostics[0].location, Location::Config, "{keyword:?}");
+        assert!(
+            err.diagnostics[0].message.contains("is a Rust keyword"),
+            "{keyword:?}: {err}"
+        );
+    }
+    for valid in ["api", "my_mod", "_internal", "schema2"] {
+        let code = Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module(valid)
+            .render()
+            .unwrap();
+        assert!(code.contains(&format!("pub mod {valid} {{")), "{valid}");
+    }
+    // Later module choice replaces an earlier invalid one.
+    assert!(
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module("my-mod")
+            .module_file()
+            .render()
+            .is_ok()
+    );
+    assert!(
+        Generator::new()
+            .schema_str("a.graphql", "type Query { a: Int }")
+            .module("type")
+            .module("ok")
+            .render()
+            .is_ok()
+    );
+}
+
+#[test]
+fn io_errors_preserve_io_error_as_source() {
+    // Missing schema file: source is an `io::Error` with `NotFound`.
+    let err = Generator::new()
+        .schema("does/not/exist.graphql")
+        .render()
+        .unwrap_err();
+    let io_err = err
+        .source()
+        .and_then(|s| s.downcast_ref::<std::io::Error>())
+        .expect("missing schema file should expose io::Error as source()");
+    assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+
+    // Unwritable output path (parent is a regular file): source is an `io::Error`.
+    let dir = scratch("io_error_write");
+    let blocker = dir.join("not_a_dir");
+    write(&blocker, "blocker");
+    let out = blocker.join("schema.rs");
+    let err = Generator::new()
+        .schema_str("a.graphql", "type Query { a: Int }")
+        .write_to(&out)
+        .generate()
+        .unwrap_err();
+    assert_eq!(
+        err.diagnostics[0].location,
+        Location::Output(out.display().to_string())
+    );
+    assert!(
+        err.source()
+            .and_then(|s| s.downcast_ref::<std::io::Error>())
+            .is_some(),
+        "write error should expose io::Error as source()"
+    );
+
+    // Non-I/O errors have no source.
+    let err = Generator::new().render().unwrap_err();
+    assert!(err.source().is_none());
 }
 
 #[test]
@@ -150,7 +316,7 @@ fn configuration_maps_types_scalars_and_fields() {
                 )
                 .map_type("User", "crate::model::User")
                 .rename_type("Page", "WebPage")
-                .resolve("Page.title")
+                .resolver("Page.title")
                 .property("Page.links")
                 .derives(["Debug", "Clone"])
                 .type_attribute("*", "#[non_exhaustive]")
@@ -174,7 +340,7 @@ fn configuration_maps_types_scalars_and_fields() {
         ),
         "{code}"
     );
-    // `resolve` moves a field to the trait; `property` keeps one with
+    // `resolver` moves a field to the trait; `property` keeps one with
     // arguments on the struct, served by the default resolver.
     assert!(
         code.contains("fn title(&self, ctx: &Ctx<'_>, parent: &WebPage) -> Result<String, Error>;")
@@ -249,10 +415,10 @@ fn async_list_options_are_validated() {
     assert_eq!(
         messages(&err),
         [
-            "a.graphql:2:10: list_stream(\"Query.count\"): `Query.count` is `Int!`, not a list; an async-list resolver streams the items of a list field\n  help: make the field a list in the SDL, or resolve it with `Config::resolve(\"Query.count\")`",
-            "a.graphql:6:3: list_stream_async(\"Subscription.ticks\"): `Subscription.ticks` is a subscription root field, whose values come from its subscribe method's event stream; an async-list resolver streams the items of a list field of a query, mutation or object type\n  help: remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)",
+            "a.graphql:2:10: list_stream(\"Query.count\"): `Query.count` is `Int!`, not a list; a list-stream resolver streams the items of a list field\n  help: make the field a list in the SDL, or resolve it with `Config::resolver(\"Query.count\")`",
+            "a.graphql:6:3: list_stream_async(\"Subscription.ticks\"): `Subscription.ticks` is a subscription root field, whose values come from its subscribe method's event stream; a list-stream resolver streams the items of a list field of a query, mutation or object type\n  help: remove the option (each subscription field is a stream already; `Config::subscription_event` maps its events)",
             "codegen config: list_stream(\"Qery.items\"): the schema has no type `Qery`\n  help: did you mean `Query`?",
-            "codegen config: list_stream(\"Query.*\"): expected a field coordinate `Type.field`\n  help: name each list field: an async-list resolver streams one list field's items",
+            "codegen config: list_stream(\"Query.*\"): expected a field coordinate `Type.field`\n  help: name each list field: a list-stream resolver streams one list field's items",
             "codegen config: list_stream_async(\"Query.itmes\"): type `Query` has no field `itmes`\n  help: did you mean `items`?",
         ]
     );
@@ -267,8 +433,8 @@ fn configuration_errors_name_the_option_and_suggest() {
         )
         .config(
             Config::new()
-                .resolve("Product.nmae")
-                .resolve("Prodct.id")
+                .resolver("Product.nmae")
+                .resolver("Prodct.id")
                 .map_type("Produc", "x::Y")
                 .rename_type("Query", "Product")
                 .extra_field("Product", "id", "String")
@@ -278,8 +444,8 @@ fn configuration_errors_name_the_option_and_suggest() {
         .unwrap_err();
     let found = messages(&err);
     for expected in [
-        "codegen config: resolve(\"Product.nmae\"): type `Product` has no field `nmae`\n  help: did you mean `name`?",
-        "codegen config: resolve(\"Prodct.id\"): the schema has no type `Prodct`\n  help: did you mean `Product`?",
+        "codegen config: resolver(\"Product.nmae\"): type `Product` has no field `nmae`\n  help: did you mean `name`?",
+        "codegen config: resolver(\"Prodct.id\"): the schema has no type `Prodct`\n  help: did you mean `Product`?",
         "codegen config: map_type(\"Produc\"): the schema has no type `Produc`\n  help: did you mean `Product`?",
         "codegen config: extra_field(\"Product\", \"id\"): `Product` already has a field `id` in the schema",
         "codegen config: property(\"Query.product\"): root fields have no parent value for the property resolver to read",
@@ -345,8 +511,8 @@ fn id_scalar_and_field_arg_type_overrides() {
                 .field_type("Query.numbers", "u64")
                 .arg_type("Query.products", "first", "usize")
                 .list_stream("Query.numbers")
-                .resolve("Product.label")
-                .resolve_async("Product.warehouse"),
+                .resolver("Product.label")
+                .resolver_async("Product.warehouse"),
         )
         .render()
         .unwrap();
@@ -391,8 +557,8 @@ fn map_type_uses_typed_parent_fast_path() {
         .config(
             Config::new()
                 .map_type("Product", "crate::Product")
-                .resolve("Product.label")
-                .resolve_async("Product.warehouse")
+                .resolver("Product.label")
+                .resolver_async("Product.warehouse")
                 .list_stream_async("Product.tags"),
         )
         .render()

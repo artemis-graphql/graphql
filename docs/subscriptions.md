@@ -57,7 +57,7 @@ block_on(async {
 (`GraphQLWs`). `on_connection_init` accepts either a synchronous or an async
 closure or function, turning the `connection_init` payload (and the upgrade
 request's parts) into connection data that every operation's resolvers can
-read. `context` is the per-operation hook. You can also set `max_operations`,
+read. `on_operation` is the per-operation hook. You can also set `max_operations`,
 `max_message_size`, `connection_init_timeout` (4408), `keep_alive` and
 `shutdown` (1001):
 

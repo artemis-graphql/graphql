@@ -5,8 +5,8 @@
 \* asis/OptionsAsIs.tla. Pinned by `tests/implicit_states.rs`
 \* `options_agree_with_the_model`, which renders every row with and without
 \* the option and compares.
-\* Field modes (`resolve`, `resolve_async`, `property`) per field are the
-\* Classification model; here `resolve` stands for "an option on a field
+\* Field modes (`resolver`, `resolver_async`, `property`) per field are the
+\* Classification model; here `resolver` stands for "an option on a field
 \* of this type".
 \*
 \* One row per option and target:
@@ -30,7 +30,7 @@
 \* option says), "ignored" (accepted, output unchanged) or "both" (the
 \* option given twice is emitted twice).
 
-Options == {"scalar", "map_type", "rename_type", "resolve", "extra_field", "type_attribute",
+Options == {"scalar", "map_type", "rename_type", "resolver", "extra_field", "type_attribute",
             "subscription_event", "list_stream", "field_type", "arg_type"}
 Targets == {"missing", "builtin", "scalar", "enum", "input", "mappedInput", "interface",
             "union", "object", "mapped", "mappedResolved", "rootBare", "rootStruct",
@@ -46,8 +46,8 @@ Outcome ==
       [] option = "scalar" -> IF target \in {"builtin", "scalar"} THEN "effect" ELSE "error"
       [] option = "map_type" -> IF target \in {"builtin", "scalar"} THEN "error" ELSE "effect"
       [] option = "rename_type" -> IF target = "builtin" THEN "error" ELSE "effect"
-      [] option = "resolve" -> IF target \in Objects THEN "effect" ELSE "error"
-      \* config.rs `extra_field`: the same (type, key) replaces the earlier
+      [] option = "resolver" -> IF target \in Objects THEN "effect" ELSE "error"
+      \* config.rs `extra_field`: the same (type, name) replaces the earlier
       [] option = "extra_field" ->
             IF target \in Objects \ MappedObjects THEN "effect" ELSE "error"
       \* `check_attribute_targets`: a type attribute needs a generated item to go on
@@ -56,7 +56,7 @@ Outcome ==
             THEN "effect" ELSE "error"
       \* `validate_config`: a per-event step belongs to a subscription root field
       [] option = "subscription_event" -> IF target = "subscription" THEN "effect" ELSE "error"
-      \* `validate_config`: an async list is a list field of an object type
+      \* `validate_config`: a list stream is a list field of an object type
       \* other than the subscription root (the field's shape is the
       \* Classification model; here the field is a list)
       [] option = "list_stream" -> IF target \in Objects \ {"subscription"} THEN "effect" ELSE "error"

@@ -52,7 +52,7 @@ pub enum Kind {
 
 impl Kind {
     /// The GraphQL name of this value.
-    pub const fn graphql_name(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Alpha => "ALPHA",
             Self::Beta => "BETA",
@@ -74,13 +74,13 @@ impl FromValue for Kind {
 
 impl IntoValue for Kind {
     fn into_value(self) -> Value {
-        Value::Enum(self.graphql_name().to_owned())
+        Value::Enum(self.as_str().to_owned())
     }
 }
 
 impl AsFieldValue for Kind {
     fn as_field_value(&self) -> ObjectField<'_> {
-        ObjectField::Enum(self.graphql_name())
+        ObjectField::Enum(self.as_str())
     }
 }
 
@@ -569,7 +569,7 @@ pub enum Named {
 
 impl Named {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Person(_) => "Person",
         }
@@ -584,11 +584,11 @@ impl From<Person> for Named {
 
 impl IntoValue for Named {
     fn into_value(self) -> Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Person(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -623,7 +623,7 @@ pub enum Node {
 
 impl Node {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Person(_) => "Person",
             Self::Robot(_) => "Robot",
@@ -645,12 +645,12 @@ impl From<Robot> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -686,7 +686,7 @@ pub enum SearchResult {
 
 impl SearchResult {
     /// The concrete GraphQL type of this value.
-    pub const fn typename(&self) -> &'static str {
+    pub const fn type_name(&self) -> &'static str {
         match self {
             Self::Person(_) => "Person",
             Self::Robot(_) => "Robot",
@@ -708,12 +708,12 @@ impl From<Robot> for SearchResult {
 
 impl IntoValue for SearchResult {
     fn into_value(self) -> Value {
-        let typename = self.typename();
+        let type_name = self.type_name();
         let value = match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
         };
-        with_typename(value, typename)
+        with_typename(value, type_name)
     }
 }
 
@@ -763,7 +763,7 @@ impl MutationRenameArgs {
 
 /// The arguments of `Person.posts`.
 ///
-/// An async list with a parent and arguments, nullable items.
+/// A list stream with a parent and arguments, nullable items.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersonPostsArgs {
     /// The argument `first`.
@@ -917,7 +917,7 @@ impl QueryKindArgs {
 
 /// The arguments of `Query.numbers`.
 ///
-/// An async list (`Config::list_stream`): a sync method returning the stream of its items.
+/// A list stream (`Config::list_stream`): a sync method returning the stream of its items.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryNumbersArgs {
     /// The argument `to`.
@@ -979,14 +979,14 @@ pub trait MutationResolvers {
     fn rename(&self, ctx: &Ctx<'_>, args: MutationRenameArgs) -> Result<Option<Person>, Error>;
 }
 
-/// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
+/// Resolvers of `Person`: the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver. A method missing from the implementation, or with the wrong signature, is a compile error.
 pub trait PersonResolvers {
     /// Resolves `Person.friend: Person`.
     fn friend(&self, ctx: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error>;
 
-    /// An async list with a parent and arguments, nullable items.
+    /// A list stream with a parent and arguments, nullable items.
     ///
-    /// Resolves `Person.posts: [String]` as an async list: returns the stream of its items (`String`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    /// Resolves `Person.posts: [String]` as a list stream: returns the stream of its items (`String`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
     fn posts(
         &self,
         ctx: &Ctx<'_>,
@@ -1027,18 +1027,18 @@ pub trait QueryResolvers {
     /// Resolves `Query.kind: Kind!`.
     fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error>;
 
-    /// An async list (`Config::list_stream`): a sync method returning the stream of its items.
+    /// A list stream (`Config::list_stream`): a sync method returning the stream of its items.
     ///
-    /// Resolves `Query.numbers: [Int!]!` as an async list: returns the stream of its items (`Int!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    /// Resolves `Query.numbers: [Int!]!` as a list stream: returns the stream of its items (`Int!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
     fn numbers(
         &self,
         ctx: &Ctx<'_>,
         args: QueryNumbersArgs,
     ) -> Result<impl Stream<Item: StreamItem<i32>> + Send + use<Self>, Error>;
 
-    /// An async list set up by an async method, without arguments.
+    /// A list stream set up by an async method, without arguments.
     ///
-    /// Resolves `Query.people: [Person!]!` as an async list: returns the stream of its items (`Person!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
+    /// Resolves `Query.people: [Person!]!` as a list stream: returns the stream of its items (`Person!`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.
     fn people(
         &self,
         ctx: &Ctx<'_>,
@@ -1128,9 +1128,9 @@ type Query {
   type(match: String = "m"): String!
   raw(value: Json): Json
   kind(kind: Kind = ALPHA): Kind!
-  "An async list (`Config::list_stream`): a sync method returning the stream of its items."
+  "A list stream (`Config::list_stream`): a sync method returning the stream of its items."
   numbers(to: Int!): [Int!]!
-  "An async list set up by an async method, without arguments."
+  "A list stream set up by an async method, without arguments."
   people: [Person!]!
 }
 
@@ -1161,7 +1161,7 @@ type Person implements Named & Node {
   name: String!
   greeting(polite: Boolean = false): String!
   friend: Person
-  "An async list with a parent and arguments, nullable items."
+  "A list stream with a parent and arguments, nullable items."
   posts(first: Int): [String]
 }
 
@@ -1209,149 +1209,157 @@ enum Kind {
         .property_field("Person", "greeting")
 }
 
-/// Register the resolvers of [`MutationResolvers`] with `builder`.
-pub fn register_mutation<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`MutationResolvers`] as a [`Registration`].
+pub fn register_mutation<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: MutationResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Mutation", "rename", move |ctx| {
-        resolvers.rename(&ctx, MutationRenameArgs::from_ctx(&ctx)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.resolver("Mutation", "rename", move |ctx| {
+            resolvers.rename(&ctx, MutationRenameArgs::from_ctx(&ctx)?)
+        })
+    }
 }
 
-/// Register the resolvers of [`PersonResolvers`] with `builder`.
-pub fn register_person<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`PersonResolvers`] as a [`Registration`].
+pub fn register_person<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: PersonResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Person", "friend", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.friend(&ctx, ctx.parent::<Person>()?)
-        })
-        .list_stream_impl("Person", "posts", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
-                async fn resolve(
-                    &self,
-                    ctx: &Ctx<'_>,
-                ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
-                    let parent = ctx.parent::<Person>()?;
-                    let args = PersonPostsArgs::from_ctx(ctx)?;
-                    self.0.posts(ctx, parent, args).await
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Person", "friend", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.friend(&ctx, ctx.parent::<Person>()?)
+            })
+            .list_stream_impl("Person", "posts", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                    async fn resolve(
+                        &self,
+                        ctx: &Ctx<'_>,
+                    ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
+                        let parent = ctx.parent::<Person>()?;
+                        let args = PersonPostsArgs::from_ctx(ctx)?;
+                        self.0.posts(ctx, parent, args).await
+                    }
                 }
-            }
-            __Handler(resolvers)
-        })
+                __Handler(resolvers)
+            })
+    }
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder
-        .resolver("Query", "search", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
-        })
-        .resolver_impl("Query", "nodes", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
-                type Output = Vec<Node>;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
-                    self.0.nodes(ctx).await
+    move |builder: ServerBuilder| {
+        builder
+            .resolver("Query", "search", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.search(&ctx, QuerySearchArgs::from_ctx(&ctx)?)
+            })
+            .resolver_impl("Query", "nodes", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
+                    type Output = Vec<Node>;
+                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
+                        self.0.nodes(ctx).await
+                    }
                 }
-            }
-            __Handler(Arc::clone(&resolvers))
-        })
-        .resolver("Query", "named", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.named(&ctx)
-        })
-        .resolver("Query", "echo", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.echo(&ctx, QueryEchoArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "pick", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "matrix", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.matrix(&ctx, QueryMatrixArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "tree", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.tree(&ctx, QueryTreeArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "type", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.r#type(&ctx, QueryTypeArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "raw", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.raw(&ctx, QueryRawArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "kind", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
-        })
-        .resolver("Query", "numbers", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
-        })
-        .list_stream_impl("Query", "people", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
-                async fn resolve(
-                    &self,
-                    ctx: &Ctx<'_>,
-                ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
-                    self.0.people(ctx).await
+                __Handler(Arc::clone(&resolvers))
+            })
+            .resolver("Query", "named", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.named(&ctx)
+            })
+            .resolver("Query", "echo", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.echo(&ctx, QueryEchoArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "pick", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.pick(&ctx, QueryPickArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "matrix", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.matrix(&ctx, QueryMatrixArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "tree", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.tree(&ctx, QueryTreeArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "type", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.r#type(&ctx, QueryTypeArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "raw", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.raw(&ctx, QueryRawArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "kind", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.kind(&ctx, QueryKindArgs::from_ctx(&ctx)?)
+            })
+            .resolver("Query", "numbers", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.numbers(&ctx, QueryNumbersArgs::from_ctx(&ctx)?)
+            })
+            .list_stream_impl("Query", "people", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
+                    async fn resolve(
+                        &self,
+                        ctx: &Ctx<'_>,
+                    ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
+                        self.0.people(ctx).await
+                    }
                 }
-            }
-            __Handler(resolvers)
-        })
+                __Handler(resolvers)
+            })
+    }
 }
 
-/// Register the resolvers of [`SubscriptionResolvers`] with `builder`.
-pub fn register_subscription<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`SubscriptionResolvers`] as a [`Registration`].
+pub fn register_subscription<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: SubscriptionResolvers + Send + Sync + 'static,
 {
-    builder
-        .subscription("person", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.person(&ctx, SubscriptionPersonArgs::from_ctx(&ctx)?)
-        })
-        .subscription("greetings", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.greetings(&ctx, SubscriptionGreetingsArgs::from_ctx(&ctx)?)
-        })
-        .subscription_event("greetings", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| {
-                let event = <Person as FromValue>::from_value(ctx.parent_value())?;
-                let args = SubscriptionGreetingsArgs::from_ctx(&ctx)?;
-                resolvers.greetings_event(&ctx, event, args)
-            }
-        })
-        .subscription("names", {
-            let resolvers = Arc::clone(&resolvers);
-            move |ctx| resolvers.names(&ctx)
-        })
-        .subscription_event_impl("names", {
-            struct __Handler<__R>(Arc<__R>);
-            impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
-                type Output = String;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
+    move |builder: ServerBuilder| {
+        builder
+            .subscription("person", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.person(&ctx, SubscriptionPersonArgs::from_ctx(&ctx)?)
+            })
+            .subscription("greetings", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.greetings(&ctx, SubscriptionGreetingsArgs::from_ctx(&ctx)?)
+            })
+            .subscription_event("greetings", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| {
                     let event = <Person as FromValue>::from_value(ctx.parent_value())?;
-                    self.0.names_event(ctx, event).await
+                    let args = SubscriptionGreetingsArgs::from_ctx(&ctx)?;
+                    resolvers.greetings_event(&ctx, event, args)
                 }
-            }
-            __Handler(resolvers)
-        })
+            })
+            .subscription("names", {
+                let resolvers = Arc::clone(&resolvers);
+                move |ctx| resolvers.names(&ctx)
+            })
+            .subscription_event_impl("names", {
+                struct __Handler<__R>(Arc<__R>);
+                impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
+                    type Output = String;
+                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
+                        let event = <Person as FromValue>::from_value(ctx.parent_value())?;
+                        self.0.names_event(ctx, event).await
+                    }
+                }
+                __Handler(resolvers)
+            })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -1362,11 +1370,11 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_mutation(Arc::clone(&resolvers), builder);
-        let builder = register_person(Arc::clone(&resolvers), builder);
-        let builder = register_query(Arc::clone(&resolvers), builder);
-        register_subscription(resolvers, builder)
+        register_schema(builder)
+            .register(register_mutation(Arc::clone(&resolvers)))
+            .register(register_person(Arc::clone(&resolvers)))
+            .register(register_query(Arc::clone(&resolvers)))
+            .register(register_subscription(resolvers))
     }
 }
 

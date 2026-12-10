@@ -106,6 +106,7 @@ impl TestStream {
     }
 
     /// Poll the stream and record what was seen.
+    #[track_caller]
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<TestResponse>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
         let polled = match &poll {
@@ -130,12 +131,14 @@ impl TestStream {
 
     /// Poll once without waiting: `Ready(Some)` if a response is ready
     /// now, `Ready(None)` if the stream has ended, `Pending` otherwise.
+    #[track_caller]
     pub fn poll_ready(&mut self) -> Poll<Option<TestResponse>> {
         self.poll_inner(&mut Context::from_waker(Waker::noop()))
     }
 
     /// The next response if one is ready now (`None` if none is ready or
     /// the stream has ended; see [`is_finished`](Self::is_finished)).
+    #[track_caller]
     pub fn next_ready(&mut self) -> Option<TestResponse> {
         match self.poll_ready() {
             Poll::Ready(r) => r,
@@ -144,6 +147,7 @@ impl TestStream {
     }
 
     /// Every response ready now, without waiting.
+    #[track_caller]
     pub fn drain_ready(&mut self) -> Vec<TestResponse> {
         let mut out = Vec::new();
         while let Poll::Ready(Some(r)) = self.poll_ready() {
@@ -288,4 +292,59 @@ pub(crate) fn render(responses: &[TestResponse]) -> String {
         out.push_str("  (nothing)\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_server::{Server, stream};
+
+    use super::{Observed, TestStream};
+    use crate::{Tester, block_on, test_panic};
+
+    fn ended_stream_with_ready_item() -> TestStream {
+        let server = Server::builder()
+            .sdl("type Query { ok: Boolean } type Subscription { count: Int! }")
+            .query("ok", |_| Ok(true))
+            .subscription("count", |_| Ok(stream::iter(1..=2_i64)))
+            .build()
+            .unwrap();
+        let tester = Tester::new(server);
+        let mut s = block_on(tester.query("subscription { count }").subscribe()).unwrap();
+        // Force an unfused-stream violation so `poll_inner` panics on the next poll.
+        s.observed = Observed::Ended;
+        s
+    }
+
+    #[test]
+    fn poll_ready_next_ready_and_drain_ready_report_caller_location() {
+        let mut s = ended_stream_with_ready_item();
+        let mut expected_line = 0;
+        let (msg, file, line) = test_panic::capture(|| {
+            expected_line = line!() + 1;
+            let _ = s.poll_ready();
+        });
+        assert!(msg.contains("after it ended"), "{msg}");
+        assert_eq!(file, file!());
+        assert_eq!(line, expected_line);
+
+        let mut s = ended_stream_with_ready_item();
+        let mut expected_line = 0;
+        let (msg, file, line) = test_panic::capture(|| {
+            expected_line = line!() + 1;
+            let _ = s.next_ready();
+        });
+        assert!(msg.contains("after it ended"), "{msg}");
+        assert_eq!(file, file!());
+        assert_eq!(line, expected_line);
+
+        let mut s = ended_stream_with_ready_item();
+        let mut expected_line = 0;
+        let (msg, file, line) = test_panic::capture(|| {
+            expected_line = line!() + 1;
+            let _ = s.drain_ready();
+        });
+        assert!(msg.contains("after it ended"), "{msg}");
+        assert_eq!(file, file!());
+        assert_eq!(line, expected_line);
+    }
 }

@@ -321,7 +321,7 @@ use artemis_codegenerator::{Config, Generator};
 
 let code = Generator::new()
     .schema_str("books.graphql", "type Query { book(id: ID!): Book } type Book { id: ID! title: String! }")
-    .config(Config::new().resolve_async("Query.book"))
+    .config(Config::new().resolver_async("Query.book"))
     .render()
     .unwrap();
 assert!(code.contains("pub trait QueryResolvers"));
@@ -329,7 +329,7 @@ assert!(code.contains("pub struct QueryBookArgs"));
 assert!(code.contains("-> impl Future<Output = Result<Option<Book>, Error>> + Send;"));
 ```
 
-Async resolvers are configured with `Config::resolve_async`,
+Async resolvers are configured with `Config::resolver_async`,
 `Config::entity_async`, `Config::list_stream_async`, and
 `Config::subscription_event_async`:
 

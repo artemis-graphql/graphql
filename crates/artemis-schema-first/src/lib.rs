@@ -693,7 +693,7 @@ pub fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
 ///     type Key = u64;
 ///     type Value = Value;
 ///     type Error = std::convert::Infallible;
-///     async fn load(&self, keys: &[u64]) -> Result<HashMap<u64, Value>, Self::Error> {
+///     async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, Value>, Self::Error> {
 ///         Ok(keys.iter().map(|&id| (id, Value::object([("id", Value::from(id.to_string()))]))).collect())
 ///     }
 /// }

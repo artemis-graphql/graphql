@@ -425,7 +425,7 @@ impl BatchLoader for PriceLoader {
     type Value = Value;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         skus: &[String],
     ) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
@@ -456,7 +456,7 @@ impl BatchLoader for PairLoader {
     type Value = Value;
     type Error = std::convert::Infallible;
 
-    fn load(
+    fn load_batch(
         &self,
         keys: &[(String, i64)],
     ) -> impl Future<Output = Result<HashMap<(String, i64), Value>, Self::Error>> + Send {

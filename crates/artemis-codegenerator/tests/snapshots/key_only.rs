@@ -150,22 +150,26 @@ type T @key(fields: "id") { id: ID! }
 "#)
 }
 
-/// Register the resolvers of [`QueryResolvers`] with `builder`.
-pub fn register_query<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`QueryResolvers`] as a [`Registration`].
+pub fn register_query<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: QueryResolvers + Send + Sync + 'static,
 {
-    builder.resolver("Query", "t", move |ctx| resolvers.t(&ctx))
+    move |builder: ServerBuilder| {
+        builder.resolver("Query", "t", move |ctx| resolvers.t(&ctx))
+    }
 }
 
-/// Register the resolvers of [`TEntity`] with `builder`.
-pub fn register_t_entity<R>(resolvers: Arc<R>, builder: ServerBuilder) -> ServerBuilder
+/// Register the resolvers of [`TEntity`] as a [`Registration`].
+pub fn register_t_entity<R>(resolvers: Arc<R>) -> impl Registration
 where
     R: TEntity + Send + Sync + 'static,
 {
-    builder.entity("T", move |ctx, representation| {
-        resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
-    })
+    move |builder: ServerBuilder| {
+        builder.entity("T", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
+        })
+    }
 }
 
 /// Everything as one [`Registration`]: the schema ([`register_schema`]) and every resolver of `resolvers`.
@@ -176,9 +180,9 @@ where
 pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
     move |builder: ServerBuilder| {
         let resolvers = Arc::new(resolvers);
-        let builder = register_schema(builder);
-        let builder = register_query(Arc::clone(&resolvers), builder);
-        register_t_entity(resolvers, builder)
+        register_schema(builder)
+            .register(register_query(Arc::clone(&resolvers)))
+            .register(register_t_entity(resolvers))
     }
 }
 

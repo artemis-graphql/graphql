@@ -17,7 +17,7 @@ impl BatchLoader for Loader {
     type Value = Value;
     type Error = String;
 
-    async fn load(
+    async fn load_batch(
         &self,
         keys: &[String],
     ) -> Result<std::collections::HashMap<String, Value>, String> {

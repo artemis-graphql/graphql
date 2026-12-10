@@ -7,7 +7,7 @@
 //!
 //! ```
 //! use artemis_axum::GraphQL;
-//! use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs};
+//! use artemis_axum::ws::{ConnectionData, ConnectionRejection, GraphQLWs};
 //! use artemis_server::{Server, Value, stream};
 //! use axum::Router;
 //!
@@ -28,7 +28,7 @@
 //!         Some(Value::String(token)) if token == "secret" => {
 //!             Ok(ConnectionData::new().data(User("ada".into())))
 //!         }
-//!         _ => Err(ConnectionRejected::new("Forbidden")),
+//!         _ => Err(ConnectionRejection::new("Forbidden")),
 //!     });
 //!
 //! let app: Router = Router::new()
@@ -68,7 +68,7 @@
 //!   subscription streams one `next` per event then `complete`; a query or
 //!   mutation sends one `next` then `complete`. A request error (parse,
 //!   validation, variables, the subscribe resolver refusing, the
-//!   [context hook](GraphQLWs::context) rejecting) is one `error` message
+//!   [operation hook](GraphQLWs::on_operation) rejecting) is one `error` message
 //!   whose payload is the list of GraphQL errors, with no `complete`
 //!   (PROTOCOL.md "Error"). An id already active is `4409`; ids may be
 //!   reused once their operation is done. Past
@@ -119,8 +119,6 @@
 
 mod connection;
 pub(crate) mod lifecycle;
-
-use crate::Shutdown;
 pub(crate) mod message;
 
 use std::convert::Infallible;
@@ -140,8 +138,10 @@ use futures_core::Stream;
 use futures_sink::Sink;
 use http::request::Parts;
 
+use crate::Shutdown;
+
 /// The WebSocket subprotocol: `graphql-transport-ws`.
-pub const PROTOCOL: &str = "graphql-transport-ws";
+pub const SUBPROTOCOL: &str = "graphql-transport-ws";
 
 /// The default [`GraphQLWs::connection_init_timeout`]: 3 seconds (the
 /// `graphql-ws` server's default `connectionInitWaitTimeout`).
@@ -181,10 +181,10 @@ pub mod close_code {
 
 type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 type SyncInitFn =
-    dyn Fn(ConnectionInit) -> Result<ConnectionData, ConnectionRejected> + Send + Sync;
+    dyn Fn(ConnectionInit) -> Result<ConnectionData, ConnectionRejection> + Send + Sync;
 type AsyncInitFn =
-    dyn Fn(ConnectionInit) -> BoxFuture<Result<ConnectionData, ConnectionRejected>> + Send + Sync;
-pub(crate) type ContextFn =
+    dyn Fn(ConnectionInit) -> BoxFuture<Result<ConnectionData, ConnectionRejection>> + Send + Sync;
+pub(crate) type OperationFn =
     dyn Fn(&Parts, Request) -> Result<Request, Vec<GraphQLError>> + Send + Sync;
 
 #[derive(Clone)]
@@ -196,13 +196,13 @@ pub(crate) enum InitHook {
 /// Return type accepted by [`GraphQLWs::on_connection_init`].
 ///
 /// Implemented for:
-/// - `Result<ConnectionData, ConnectionRejected>` (synchronous, zero future
+/// - `Result<ConnectionData, ConnectionRejection>` (synchronous, zero future
 ///   boxing);
-/// - any `Future<Output = Result<ConnectionData, ConnectionRejected>> + Send + 'static`
+/// - any `Future<Output = Result<ConnectionData, ConnectionRejection>> + Send + 'static`
 ///   (asynchronous).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a valid connection init hook return type",
-    label = "expected `Result<ConnectionData, ConnectionRejected>` or a `Send + 'static` future resolving to `Result<ConnectionData, ConnectionRejected>`"
+    label = "expected `Result<ConnectionData, ConnectionRejection>` or a `Send + 'static` future resolving to `Result<ConnectionData, ConnectionRejection>`"
 )]
 pub trait ConnectionInitOutput<M: crate::marker::Sealed>: Sized {
     #[doc(hidden)]
@@ -211,7 +211,7 @@ pub trait ConnectionInitOutput<M: crate::marker::Sealed>: Sized {
         F: Fn(ConnectionInit) -> Self + Send + Sync + 'static;
 }
 
-impl ConnectionInitOutput<crate::marker::Sync> for Result<ConnectionData, ConnectionRejected> {
+impl ConnectionInitOutput<crate::marker::Sync> for Result<ConnectionData, ConnectionRejection> {
     fn into_hook<F>(f: F, _: crate::marker::Token) -> crate::marker::BuiltInitHook
     where
         F: Fn(ConnectionInit) -> Self + Send + Sync + 'static,
@@ -224,7 +224,7 @@ impl ConnectionInitOutput<crate::marker::Sync> for Result<ConnectionData, Connec
 
 impl<Fut> ConnectionInitOutput<crate::marker::Async> for Fut
 where
-    Fut: Future<Output = Result<ConnectionData, ConnectionRejected>> + Send + 'static,
+    Fut: Future<Output = Result<ConnectionData, ConnectionRejection>> + Send + 'static,
 {
     fn into_hook<F>(f: F, _: crate::marker::Token) -> crate::marker::BuiltInitHook
     where
@@ -314,11 +314,11 @@ impl ConnectionData {
 /// A connection refused by the init hook: closed with `4403` and this
 /// reason (at most 123 bytes are sent, the close frame's limit).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionRejected {
+pub struct ConnectionRejection {
     reason: String,
 }
 
-impl ConnectionRejected {
+impl ConnectionRejection {
     /// Refuse with `reason` (`"Forbidden"` is the protocol's).
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
@@ -332,37 +332,43 @@ impl ConnectionRejected {
     }
 }
 
-impl Default for ConnectionRejected {
+impl Default for ConnectionRejection {
     fn default() -> Self {
         Self::new("Forbidden")
     }
 }
 
+impl fmt::Display for ConnectionRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for ConnectionRejection {}
+
+impl From<&str> for ConnectionRejection {
+    fn from(reason: &str) -> Self {
+        Self::new(reason)
+    }
+}
+
+impl From<String> for ConnectionRejection {
+    fn from(reason: String) -> Self {
+        Self::new(reason)
+    }
+}
+
 /// The configuration shared by a [`GraphQLWs`] service's connections.
+#[derive(Clone)]
 pub(crate) struct Config {
     pub(crate) server: Server,
     pub(crate) init: Option<InitHook>,
-    pub(crate) context: Option<Arc<ContextFn>>,
+    pub(crate) on_operation: Option<Arc<OperationFn>>,
     pub(crate) init_timeout: Duration,
     pub(crate) keep_alive: Option<Duration>,
     pub(crate) max_operations: usize,
     pub(crate) max_message_size: usize,
     pub(crate) shutdown: Option<Shutdown>,
-}
-
-impl Clone for Config {
-    fn clone(&self) -> Self {
-        Self {
-            server: self.server.clone(),
-            init: self.init.clone(),
-            context: self.context.clone(),
-            init_timeout: self.init_timeout,
-            keep_alive: self.keep_alive,
-            max_operations: self.max_operations,
-            max_message_size: self.max_message_size,
-            shutdown: self.shutdown.clone(),
-        }
-    }
 }
 
 /// A `graphql-transport-ws` endpoint for an [`artemis_server::Server`], as
@@ -385,7 +391,7 @@ impl fmt::Debug for GraphQLWs {
         f.debug_struct("GraphQLWs")
             .field("server", &c.server)
             .field("on_connection_init", &c.init.is_some())
-            .field("context", &c.context.is_some())
+            .field("on_operation", &c.on_operation.is_some())
             .field("connection_init_timeout", &c.init_timeout)
             .field("keep_alive", &c.keep_alive)
             .field("max_operations", &c.max_operations)
@@ -404,7 +410,7 @@ impl GraphQLWs {
             config: Arc::new(Config {
                 server,
                 init: None,
-                context: None,
+                on_operation: None,
                 init_timeout: DEFAULT_CONNECTION_INIT_TIMEOUT,
                 keep_alive: None,
                 max_operations: DEFAULT_MAX_OPERATIONS,
@@ -429,10 +435,10 @@ impl GraphQLWs {
     /// (the message's payload and the upgrade request's parts) by value, and
     /// returns either:
     ///
-    /// - `Result<ConnectionData, ConnectionRejected>` synchronously (zero
+    /// - `Result<ConnectionData, ConnectionRejection>` synchronously (zero
     ///   future boxing), or
     /// - a `Send + 'static` future resolving to
-    ///   `Result<ConnectionData, ConnectionRejected>` (for lookups that
+    ///   `Result<ConnectionData, ConnectionRejection>` (for lookups that
     ///   await, like validating a token remotely; because `init` is owned it
     ///   may be used across `.await`).
     ///
@@ -450,7 +456,7 @@ impl GraphQLWs {
     /// rejecting the connection when it expires.
     ///
     /// ```
-    /// use artemis_axum::ws::{ConnectionData, ConnectionRejected, GraphQLWs};
+    /// use artemis_axum::ws::{ConnectionData, ConnectionRejection, GraphQLWs};
     /// use artemis_server::Value;
     /// # let server = artemis_server::Server::builder().sdl("type Query { a: Int }").query("a", |_| Ok(1)).build().unwrap();
     ///
@@ -466,7 +472,7 @@ impl GraphQLWs {
     ///         Some(Value::String(token)) if token == "secret" => {
     ///             Ok(ConnectionData::new().data(User("ada".into())))
     ///         }
-    ///         _ => Err(ConnectionRejected::default()),
+    ///         _ => Err(ConnectionRejection::default()),
     ///     }
     /// });
     ///
@@ -474,11 +480,11 @@ impl GraphQLWs {
     /// let async_ws = GraphQLWs::new(server).on_connection_init(|init| async move {
     ///     let token = match init.payload_field("token") {
     ///         Some(Value::String(token)) => token.clone(),
-    ///         _ => return Err(ConnectionRejected::new("missing token")),
+    ///         _ => return Err(ConnectionRejection::new("missing token")),
     ///     };
     ///     match verify(&token).await {
     ///         Some(user) => Ok(ConnectionData::new().data(user)),
-    ///         None => Err(ConnectionRejected::default()),
+    ///         None => Err(ConnectionRejection::default()),
     ///     }
     /// });
     /// # let _ = (sync_ws, async_ws);
@@ -494,7 +500,7 @@ impl GraphQLWs {
         self.with(|c| c.init = Some(built.hook))
     }
 
-    /// Set a per-operation context hook, the counterpart of
+    /// Set a per-operation hook, the counterpart of
     /// [`crate::GraphQL::context`]: it receives the upgrade request's parts
     /// and each operation's [`Request`] (already carrying the connection's
     /// [`ConnectionData`]) and returns it with any request data attached —
@@ -508,7 +514,7 @@ impl GraphQLWs {
     ///
     /// struct Locale(String);
     ///
-    /// let ws = GraphQLWs::new(server).context(|parts, request| {
+    /// let ws = GraphQLWs::new(server).on_operation(|parts, request| {
     ///     if request.query.len() > 10_000 {
     ///         return Err(vec![GraphQLError::new("query too long")]);
     ///     }
@@ -517,11 +523,11 @@ impl GraphQLWs {
     /// });
     /// ```
     #[must_use]
-    pub fn context<F>(self, hook: F) -> Self
+    pub fn on_operation<F>(self, hook: F) -> Self
     where
         F: Fn(&Parts, Request) -> Result<Request, Vec<GraphQLError>> + Send + Sync + 'static,
     {
-        self.with(|c| c.context = Some(Arc::new(hook)))
+        self.with(|c| c.on_operation = Some(Arc::new(hook)))
     }
 
     /// How long a connection may go without `connection_init` before it is
@@ -565,7 +571,7 @@ impl GraphQLWs {
     /// Run the `graphql-transport-ws` protocol on an upgraded socket until
     /// it closes. `parts` are the upgrade request's (for the hooks); the
     /// caller has selected the `graphql-transport-ws` subprotocol (see
-    /// [`PROTOCOL`]). Requires a tokio runtime (for timers).
+    /// [`SUBPROTOCOL`]). Requires a tokio runtime (for timers).
     ///
     /// The socket must wake the waker passed to its last `poll_next` when a
     /// message arrives, even if `Sink` methods were polled with another
@@ -576,7 +582,7 @@ impl GraphQLWs {
     /// (`spec/WsOpTable.tla`, `WsOpTableSharedWaker.cfg`).
     ///
     /// ```
-    /// use artemis_axum::ws::{GraphQLWs, PROTOCOL};
+    /// use artemis_axum::ws::{GraphQLWs, SUBPROTOCOL};
     /// use axum::extract::ws::WebSocketUpgrade;
     /// use axum::extract::{Request, State};
     /// use axum::response::Response;
@@ -586,7 +592,7 @@ impl GraphQLWs {
     /// async fn handler(State(ws): State<GraphQLWs>, upgrade: WebSocketUpgrade, request: Request) -> Response {
     ///     let (parts, _) = request.into_parts();
     ///     upgrade
-    ///         .protocols([PROTOCOL])
+    ///         .protocols([SUBPROTOCOL])
     ///         .on_upgrade(move |socket| async move { ws.serve(parts, socket).await })
     /// }
     ///
@@ -603,8 +609,8 @@ impl GraphQLWs {
     where
         S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
     {
-        let parts =
-            (self.config.init.is_some() || self.config.context.is_some()).then(|| Arc::new(parts));
+        let parts = (self.config.init.is_some() || self.config.on_operation.is_some())
+            .then(|| Arc::new(parts));
         connection::run(Arc::clone(&self.config), parts, socket, true)
     }
 
@@ -615,10 +621,10 @@ impl GraphQLWs {
             Ok(upgrade) => upgrade,
             Err(rejection) => return rejection.into_response(),
         };
-        let offered = upgrade.requested_protocols().any(|p| p == PROTOCOL);
+        let offered = upgrade.requested_protocols().any(|p| p == SUBPROTOCOL);
         let limit = self.config.max_message_size;
         let upgrade = upgrade
-            .protocols([PROTOCOL])
+            .protocols([SUBPROTOCOL])
             // Client-to-server GraphQL WS messages are small control/subscribe
             // frames; larger ones still grow `in_buffer` up to `max_message_size`.
             // Avoiding tungstenite's 128 KiB default cuts per-connection memory
@@ -627,7 +633,8 @@ impl GraphQLWs {
             .max_message_size(limit.saturating_mul(2))
             .max_frame_size(limit.saturating_mul(2));
         let config = Arc::clone(&self.config);
-        let parts = (config.init.is_some() || config.context.is_some()).then(|| Arc::new(parts));
+        let parts =
+            (config.init.is_some() || config.on_operation.is_some()).then(|| Arc::new(parts));
         upgrade.on_upgrade(move |socket| connection::run(config, parts, socket, offered))
     }
 }
@@ -663,13 +670,24 @@ mod tests {
     }
 
     #[allow(clippy::unnecessary_wraps)]
-    fn sync_init(_init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+    fn sync_init(_init: ConnectionInit) -> Result<ConnectionData, ConnectionRejection> {
         Ok(ConnectionData::new())
     }
 
     #[allow(clippy::unnecessary_wraps, clippy::unused_async)]
-    async fn async_init(_init: ConnectionInit) -> Result<ConnectionData, ConnectionRejected> {
+    async fn async_init(_init: ConnectionInit) -> Result<ConnectionData, ConnectionRejection> {
         Ok(ConnectionData::new())
+    }
+
+    #[test]
+    fn connection_rejection_traits() {
+        let from_str: ConnectionRejection = "denied".into();
+        let from_string: ConnectionRejection = String::from("denied").into();
+        assert_eq!(from_str, from_string);
+        assert_eq!(from_str.reason(), "denied");
+        assert_eq!(from_str.to_string(), "denied");
+        let err: &dyn std::error::Error = &from_str;
+        assert_eq!(err.to_string(), "denied");
     }
 
     #[test]

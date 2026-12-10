@@ -1,4 +1,4 @@
-// Async-list methods are typed too: `posts` (configured with
+// List-stream methods are typed too: `posts` (configured with
 // `list_stream_async`) is missing from one implementation, and the other
 // returns the whole list instead of the stream of its items.
 #[allow(dead_code)]

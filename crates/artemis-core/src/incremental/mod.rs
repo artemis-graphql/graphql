@@ -110,6 +110,7 @@ use crate::instrumentation::{
     start_request_mut,
 };
 use crate::map::OrderedMap;
+use crate::resolver::BoxFuture;
 use crate::subscription::{ResponseStream, StreamResult};
 use crate::timeout::{
     CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
@@ -148,14 +149,29 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE: &str = "The operation is a 
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
-pub async fn execute_incremental<'s, S>(
-    schema: S,
-    mut request: ExecutionRequest,
-) -> StreamResult<'s>
+pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        return execute_incremental_timed(schema, request, budget).await;
+    }
+    let mut no_cancel = None;
+    execute_incremental_inner(schema, request, None, &mut no_cancel).await
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::result_large_err)]
+fn execute_incremental_timed<'s, S>(
+    schema: S,
+    mut request: ExecutionRequest,
+    budget: TimeoutBudget,
+) -> BoxFuture<'s, StreamResult<'s>>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    Box::pin(async move {
         if budget.is_expired() {
             return Err(request_timeout_response());
         }
@@ -171,7 +187,7 @@ where
         let setup =
             execute_incremental_inner(schema, request, Some((budget, timer)), &mut cancel_slot);
         let result = TimeoutFuture::new(setup, setup_budget, setup_timer).await;
-        return match result {
+        match result {
             Ok(Ok(stream)) => {
                 // If non-incremental fallback completed normally, disarm the
                 // guard; if incremental, `IncrementalStream` already took it.
@@ -200,10 +216,8 @@ where
                 }
                 Err(request_timeout_response())
             }
-        };
-    }
-    let mut no_cancel = None;
-    execute_incremental_inner(schema, request, None, &mut no_cancel).await
+        }
+    })
 }
 
 #[allow(clippy::result_large_err, clippy::too_many_lines)]
@@ -240,7 +254,10 @@ where
         parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
     } else {
         (
-            ParsedDoc::Owned(parse_query_uninstrumented(&request.query)?),
+            ParsedDoc::Owned(parse_query_uninstrumented(
+                &request.query,
+                request.parse_options,
+            )?),
             None,
         )
     };

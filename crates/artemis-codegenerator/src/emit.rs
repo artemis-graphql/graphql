@@ -595,7 +595,7 @@ impl Emitter<'_> {
     fn field_docs(c: &mut Code, f: &FieldItem<'_>, fallback: &str, what: &str) {
         if f.extra_doc {
             c.begin_line();
-            c.push("/// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` key `");
+            c.push("/// Not in the schema: carried on this struct for resolvers to read (`Config::extra_field` name `");
             c.push(f.key);
             c.push("`).");
             c.end_line();
@@ -712,7 +712,7 @@ impl Emitter<'_> {
         c.push(" {");
         c.end_open();
         c.line("/// The GraphQL name of this value.");
-        c.open("pub const fn graphql_name(self) -> &'static str {");
+        c.open("pub const fn as_str(self) -> &'static str {");
         if values.is_empty() {
             c.line("match self {}");
         } else {
@@ -812,7 +812,7 @@ impl Emitter<'_> {
         c.end_open();
         c.begin_line();
         c.push(value);
-        c.push("::Enum(self.graphql_name().to_owned())");
+        c.push("::Enum(self.as_str().to_owned())");
         c.end_line();
         c.close("}");
         c.close("}");
@@ -833,7 +833,7 @@ impl Emitter<'_> {
         c.end_open();
         c.begin_line();
         c.push(obj_field);
-        c.push("::Enum(self.graphql_name())");
+        c.push("::Enum(self.as_str())");
         c.end_line();
         c.close("}");
         c.close("}");
@@ -1561,7 +1561,7 @@ impl Emitter<'_> {
         c.push(" {");
         c.end_open();
         c.line("/// The concrete GraphQL type of this value.");
-        c.open("pub const fn typename(&self) -> &'static str {");
+        c.open("pub const fn type_name(&self) -> &'static str {");
         if members.is_empty() {
             c.line("match *self {}");
         } else {
@@ -1624,7 +1624,7 @@ impl Emitter<'_> {
         if members.is_empty() {
             c.line("match self {}");
         } else {
-            c.line("let typename = self.typename();");
+            c.line("let type_name = self.type_name();");
             c.open("let value = match self {");
             for &(_, variant_sym) in members {
                 c.begin_line();
@@ -1634,7 +1634,7 @@ impl Emitter<'_> {
                 c.end_line();
             }
             c.close("};");
-            c.line("with_typename(value, typename)");
+            c.line("with_typename(value, type_name)");
         }
         c.close("}");
         c.close("}");
@@ -2354,7 +2354,7 @@ impl Emitter<'_> {
                 c.push(m.field);
                 c.push(": ");
                 push_type_ref(c, m.graphql_ty, model_arena);
-                c.push("` as an async list: returns the stream of its items (`");
+                c.push("` as a list stream: returns the stream of its items (`");
                 push_type_ref(c, item_ty, model_arena);
                 c.push("`). With `@stream` the first `initialCount` items go in the initial result and each later one in its own payload as the stream produces it; otherwise the stream is collected into the list. An `Err` item ends the list with that field error.");
             }
@@ -2408,7 +2408,7 @@ impl Emitter<'_> {
                 c.push(if *is_root {
                     "every root field"
                 } else {
-                    "the fields that take arguments or are configured with `Config::resolve`; the others are fields of the struct, read by the default property resolver"
+                    "the fields that take arguments or are configured with `Config::resolver`; the others are fields of the struct, read by the default property resolver"
                 });
                 c.push(". A method missing from the implementation, or with the wrong signature, is a compile error.");
                 c.end_line();
@@ -2784,14 +2784,18 @@ impl Emitter<'_> {
 
     #[allow(clippy::too_many_lines)]
     fn register_trait(&mut self, c: &mut Code, t: &TraitItem<'_>) {
-        let (builder, arc) = (self.rt(Rt::ServerBuilder), self.rt(Rt::Arc));
+        let (builder, arc, registration) = (
+            self.rt(Rt::ServerBuilder),
+            self.rt(Rt::Arc),
+            self.rt(Rt::Registration),
+        );
         let t_rust = self.s(t.rust);
         let t_fn = self.s(t.register_fn);
         c.blank();
         c.begin_line();
         c.push("/// Register the resolvers of [`");
         c.push(t_rust);
-        c.push("`] with `builder`.");
+        c.push("`] as a [`Registration`].");
         c.end_line();
         let deprecated = matches!(&t.kind, TraitKind::Fields { methods, .. } if self.plan.methods(*methods).iter().any(|m| m.deprecated.is_some()));
         if deprecated {
@@ -2801,20 +2805,16 @@ impl Emitter<'_> {
             + t_fn.len()
             + "<R>(resolvers: ".len()
             + arc.len()
-            + "<R>, builder: ".len()
-            + builder.len()
-            + ") -> ".len()
-            + builder.len();
+            + "<R>) -> impl ".len()
+            + registration.len();
         if c.fits_len(sig_len) {
             c.begin_line();
             c.push("pub fn ");
             c.push(t_fn);
             c.push("<R>(resolvers: ");
             c.push(arc);
-            c.push("<R>, builder: ");
-            c.push(builder);
-            c.push(") -> ");
-            c.push(builder);
+            c.push("<R>) -> impl ");
+            c.push(registration);
             c.end_line();
         } else {
             c.begin_line();
@@ -2827,15 +2827,10 @@ impl Emitter<'_> {
             c.push(arc);
             c.push("<R>,");
             c.end_line();
-            c.begin_line();
-            c.push("builder: ");
-            c.push(builder);
-            c.push_char(',');
-            c.end_line();
             c.dedent();
             c.begin_line();
-            c.push(") -> ");
-            c.push(builder);
+            c.push(") -> impl ");
+            c.push(registration);
             c.end_line();
         }
         c.line("where");
@@ -2851,6 +2846,11 @@ impl Emitter<'_> {
         c.end_line();
         c.dedent();
         c.open("{");
+        c.begin_line();
+        c.push("move |builder: ");
+        c.push(builder);
+        c.push("| {");
+        c.end_open();
         match &t.kind {
             TraitKind::Fields {
                 parent, methods, ..
@@ -2949,6 +2949,7 @@ impl Emitter<'_> {
                 }
             }
         }
+        c.close("}");
         c.close("}");
     }
 
@@ -3331,22 +3332,23 @@ impl Emitter<'_> {
             c.push(arc);
             c.push("::new(resolvers);");
             c.end_line();
-            c.line("let builder = register_schema(builder);");
+            c.line("register_schema(builder)");
+            c.indent();
             let n = self.plan.traits.len();
             for (i, t) in self.plan.traits.iter().enumerate() {
                 c.begin_line();
+                c.push(".register(");
+                c.push(self.s(t.register_fn));
                 if i + 1 == n {
-                    c.push(self.s(t.register_fn));
-                    c.push("(resolvers, builder)");
+                    c.push("(resolvers))");
                 } else {
-                    c.push("let builder = ");
-                    c.push(self.s(t.register_fn));
                     c.push_char('(');
                     c.push(arc);
-                    c.push("::clone(&resolvers), builder);");
+                    c.push("::clone(&resolvers)))");
                 }
                 c.end_line();
             }
+            c.dedent();
         }
         c.close("}");
         c.close("}");

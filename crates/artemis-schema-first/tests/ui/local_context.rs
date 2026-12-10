@@ -22,7 +22,7 @@ impl BatchLoader for OrgLoader {
     type Value = Value;
     type Error = String;
 
-    async fn load(&self, _keys: &[String]) -> Result<HashMap<String, Value>, String> {
+    async fn load_batch(&self, _keys: &[String]) -> Result<HashMap<String, Value>, String> {
         Ok(HashMap::new())
     }
 }

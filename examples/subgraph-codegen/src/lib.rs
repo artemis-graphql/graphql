@@ -67,7 +67,7 @@ impl schema::QueryResolvers for InventoryResolvers {
         Ok(ctx.loader::<ProductLoader>()?.load(args.sku).await?)
     }
 
-    /// An async list (`Config::list_stream`): the stream of its items.
+    /// A list stream (`Config::list_stream`): the stream of its items.
     fn products(
         &self,
         ctx: &Ctx<'_>,

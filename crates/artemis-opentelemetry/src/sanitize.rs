@@ -39,11 +39,7 @@ pub fn sanitize_document(document: &ast::Document) -> String {
 
 fn write_operation(out: &mut String, op: &ast::OperationDefinition) {
     if !op.shorthand {
-        out.push_str(match op.operation_type {
-            ast::OperationType::Query => "query",
-            ast::OperationType::Mutation => "mutation",
-            ast::OperationType::Subscription => "subscription",
-        });
+        out.push_str(op.operation_type.as_str());
         if let Some(name) = &op.name {
             out.push(' ');
             out.push_str(name.as_str());
