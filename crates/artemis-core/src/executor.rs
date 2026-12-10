@@ -6099,7 +6099,6 @@ fn execute_all_leaf_fields_borrowed<'a>(
     execute_all_leaf_borrowed_slow(ctx, object_type, parent_map, collected, hints, path)
 }
 
-#[cold]
 #[inline(never)]
 fn execute_all_leaf_borrowed_slow<'a>(
     ctx: &'a ExecCtx<'a>,
@@ -6324,6 +6323,19 @@ impl TypedAccess<'_> {
                 .map_or(Value::Null, ObjectField::into_value),
         }
     }
+
+    /// Read a nested (non-leaf) field as a [`ValueInput`]: moves it out when
+    /// uniquely owned, otherwise borrows it from the shared object instead of
+    /// deep-cloning the whole subtree.
+    #[inline]
+    fn read_input(&mut self, field_name: &str) -> ValueInput<'_> {
+        match self {
+            Self::Unique(obj) => {
+                ValueInput::Owned(obj.take_field(field_name).unwrap_or(Value::Null))
+            }
+            Self::Shared(obj) => typed_default_field(*obj, field_name),
+        }
+    }
 }
 
 /// Fast path for owned [`Value::Typed`] objects whose collected fields are all
@@ -6433,9 +6445,8 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
             continue;
         }
 
-        let mut raw_val = typed_access.read(cf.field_name);
-
         if !has_inst && !matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+            let mut raw_val = typed_access.read(cf.field_name);
             if !is_valid_leaf_fast(cf.leaf_kind, &raw_val)
                 && finish_leaf_slow(ctx, object_type, cf, path, &mut raw_val)
             {
@@ -6451,6 +6462,7 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
         }
 
         let field_def = cf.field_def.expect("AllDefault guarantees field_def");
+        let child_input = typed_access.read_input(cf.field_name);
         let step = path.with_field(cf.response_name, |field_path| {
             let inst_states = if has_inst {
                 let p = field_path.as_cow();
@@ -6487,7 +6499,7 @@ fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
                 field_path,
                 local,
                 inst_states,
-                Ok((ValueInput::Owned(raw_val), local_tree)),
+                Ok((child_input, local_tree)),
             )
         });
         let key = if bubbled {
@@ -8473,64 +8485,62 @@ fn execute_compiled_fields_hybrid_typed_raw<'a>(
                 Value::String(object_type.name.clone())
             };
             raw.push((key, val));
+        } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+            let field_def = cf
+                .field_def
+                .expect("HybridCustomAndDefault guarantees field_def");
+            let child_input = typed_access.read_input(cf.field_name);
+            let step = path.with_field(cf.response_name, |field_path| {
+                let local_tree =
+                    RootFieldLocal::for_default_field(ctx.root_field_local, cf.field_name, || {
+                        field_path.field_depth()
+                    });
+                finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    InstStates::None,
+                    Ok((child_input, local_tree)),
+                )
+            });
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            match step {
+                StepResult::Ready(FieldOutcome::Value(val)) => {
+                    raw.push((key, val));
+                }
+                StepResult::Ready(FieldOutcome::Omit) => {
+                    raw.push((key, Value::Null));
+                }
+                StepResult::Ready(FieldOutcome::NullBubble) => {
+                    bubbled = true;
+                    raw.push((String::new(), Value::Null));
+                }
+                StepResult::Pending(fut) => {
+                    raw.push((key, Value::Null));
+                    let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
+                    pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
+                }
+            }
         } else {
             let mut raw_val = typed_access.read(cf.field_name);
-            if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
-                let field_def = cf
-                    .field_def
-                    .expect("HybridCustomAndDefault guarantees field_def");
-                let step = path.with_field(cf.response_name, |field_path| {
-                    let local_tree = RootFieldLocal::for_default_field(
-                        ctx.root_field_local,
-                        cf.field_name,
-                        || field_path.field_depth(),
-                    );
-                    finish_resolved_value_step(
-                        ctx,
-                        object_type,
-                        field_def,
-                        cf,
-                        field_path,
-                        local,
-                        InstStates::None,
-                        Ok((ValueInput::Owned(raw_val), local_tree)),
-                    )
-                });
-                let key = if bubbled {
-                    String::new()
-                } else {
-                    cf.response_name.to_owned()
-                };
-                match step {
-                    StepResult::Ready(FieldOutcome::Value(val)) => {
-                        raw.push((key, val));
-                    }
-                    StepResult::Ready(FieldOutcome::Omit) => {
-                        raw.push((key, Value::Null));
-                    }
-                    StepResult::Ready(FieldOutcome::NullBubble) => {
-                        bubbled = true;
-                        raw.push((String::new(), Value::Null));
-                    }
-                    StepResult::Pending(fut) => {
-                        raw.push((key, Value::Null));
-                        let slot_idx = if bubbled { DISCARDED_SLOT } else { idx };
-                        pending.push_future(ctx, slot_idx, fut, &mut pending_detached);
-                    }
-                }
-            } else {
-                if !is_valid_leaf_fast(cf.leaf_kind, &raw_val)
-                    && finish_leaf_slow(ctx, object_type, cf, path, &mut raw_val)
-                {
-                    bubbled = true;
-                }
-                let key = if bubbled {
-                    String::new()
-                } else {
-                    cf.response_name.to_owned()
-                };
-                raw.push((key, raw_val));
+            if !is_valid_leaf_fast(cf.leaf_kind, &raw_val)
+                && finish_leaf_slow(ctx, object_type, cf, path, &mut raw_val)
+            {
+                bubbled = true;
             }
+            let key = if bubbled {
+                String::new()
+            } else {
+                cf.response_name.to_owned()
+            };
+            raw.push((key, raw_val));
         }
     }
 
