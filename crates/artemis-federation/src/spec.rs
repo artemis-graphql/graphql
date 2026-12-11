@@ -791,10 +791,7 @@ impl FederationSpec {
 
         let name = |s: &str| ast::Name::new(s, SPAN);
         let named = |s: &str| ast::Type::Named(ast::Name::new(s, SPAN));
-        let non_null = |inner: ast::Type| ast::Type::NonNull {
-            inner: Box::new(inner),
-            span: SPAN,
-        };
+        let non_null = |inner: ast::Type| ast::Type::non_null(inner, SPAN);
         let list = |inner: ast::Type| ast::Type::List {
             inner: Box::new(inner),
             span: SPAN,

@@ -768,7 +768,8 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The parent object's raw [`Value`] (`Value::Null` for root fields).
+    /// The parent object's raw [`Value`] (`Value::Null` for root fields unless
+    /// [`crate::Request::root_value`] was set).
     #[inline]
     pub const fn parent_value(&self) -> &'a Value {
         self.inner.parent()

@@ -164,6 +164,11 @@ Tester::new(server)
   them.
 - Request data is attached per request with `Request::data` (a transport's
   context hook does this) and read with `ctx.data::<T>()`.
+- An initial root value can be attached per request with `Request::root_value`
+  (accepting any `IntoValue`, including raw `Value::object` or typed
+  `TypedObject` values) and read from query, mutation, and subscription
+  source-stream resolvers with `ctx.parent_value()`, `ctx.parent_field`, or
+  `ctx.parent::<T>()` / `ctx.parent_arc::<T>()`.
 
 ## Local context
 

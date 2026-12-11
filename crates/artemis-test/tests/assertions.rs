@@ -100,8 +100,8 @@ fn typed_extraction() {
     assert_eq!(r.get::<Vec<String>>("products.0.tags"), ["space"]);
     assert_eq!(r.get::<Option<i64>>("products.1.stock"), Some(0));
     assert_eq!(r.get_ref::<&str>("products.0.sku"), "apollo-1");
-    assert_eq!(r.list_at("products").len(), 2);
-    assert_eq!(r.value_at("products.0.stock"), &Value::Int(3));
+    assert_eq!(r.get_ref::<&[Value]>("products").len(), 2);
+    assert_eq!(r.get_value("products.0.stock"), &Value::Int(3));
     assert!(r.try_get::<bool>("products.0.sku").is_err());
 }
 
@@ -110,7 +110,7 @@ fn extraction_failures_say_where_and_why() {
     let r = tester().execute_blocking("{ products { sku stock } }");
     assert_eq!(
         panic_message(|| {
-            r.value_at("products.2.sku");
+            r.get_value("products.2.sku");
         }),
         "no value at `products.2.sku`: `products` resolved, then index 2 is out of bounds (the list has 2 items)\n\
          response: {\"data\":{\"products\":[{\"sku\":\"apollo-1\",\"stock\":3},{\"sku\":\"gemini-7\",\"stock\":0}]}}"
@@ -125,7 +125,7 @@ fn extraction_failures_say_where_and_why() {
         "{message}"
     );
     let message = panic_message(|| {
-        r.value_at("products.0.price");
+        r.get_value("products.0.price");
     });
     assert!(
         message.starts_with(
@@ -144,18 +144,18 @@ fn error_assertions() {
             .path("product")
             .code("NOT_FOUND"),
     )
-    .assert_error(ExpectedError::containing("no product"))
+    .assert_error(ExpectedError::message_containing("no product"))
     .assert_error(ExpectedError::any().path("product"))
     .assert_errors(&[ExpectedError::any().code("NOT_FOUND")])
     .assert_data(r#"{"product":null,"version":2}"#)
-    .assert_at("version", "2")
+    .assert_data_at("version", "2")
     .assert_json(
         r#"{"errors":[{"message":"no product \"nope\"","locations":[{"line":1,"column":3}],"path":["product"],"extensions":{"code":"NOT_FOUND"}}],
             "data":{"product":null,"version":2}}"#,
     );
     t.execute_blocking("{ product { sku } }")
         .assert_request_error()
-        .assert_error(ExpectedError::containing("argument \"sku\"").path(""));
+        .assert_error(ExpectedError::message_containing("argument \"sku\"").path(""));
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn assert_error_says_which_parts_mismatched() {
         "{message}"
     );
     let message = panic_message(|| {
-        r.assert_errors(&[ExpectedError::containing("product").code("X")]);
+        r.assert_errors(&[ExpectedError::message_containing("product").code("X")]);
     });
     assert!(
         message.starts_with(
@@ -233,7 +233,7 @@ fn data_assertions_show_the_first_difference() {
     );
     // Key order is part of the result.
     let message = panic_message(|| {
-        r.assert_at("products.0", r#"{"stock":3,"sku":"apollo-1"}"#);
+        r.assert_data_at("products.0", r#"{"stock":3,"sku":"apollo-1"}"#);
     });
     assert!(
         message.starts_with("the value at `products.0` differs\n"),
@@ -284,5 +284,5 @@ async fn works_under_tokio_with_await() {
         .data(Viewer("bob"))
         .execute()
         .await
-        .assert_at("me", r#""bob""#);
+        .assert_data_at("me", r#""bob""#);
 }

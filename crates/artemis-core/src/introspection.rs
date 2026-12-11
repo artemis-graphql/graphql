@@ -87,7 +87,7 @@ fn include_deprecated_arg() -> OrderedMap<String, InputValueDef> {
         InputValueDef {
             name: "includeDeprecated".to_owned(),
             description: None,
-            ty: TypeRef::named("Boolean"),
+            ty: TypeRef::non_null(TypeRef::named("Boolean")),
             default_value: Some(Value::Boolean(false)),
             default_value_ast: Some(ast::Value::new(
                 ast::ValueKind::Boolean(false),
@@ -130,11 +130,18 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
             simple_field("queryType", TypeRef::non_null(TypeRef::named("__Type"))),
             simple_field("mutationType", TypeRef::named("__Type")),
             simple_field("subscriptionType", TypeRef::named("__Type")),
-            simple_field(
-                "directives",
-                TypeRef::non_null(TypeRef::list(TypeRef::non_null(TypeRef::named(
-                    "__Directive",
-                )))),
+            (
+                "directives".to_owned(),
+                FieldDef {
+                    name: "directives".to_owned(),
+                    description: None,
+                    arguments: include_deprecated_arg(),
+                    ty: TypeRef::non_null(TypeRef::list(TypeRef::non_null(TypeRef::named(
+                        "__Directive",
+                    )))),
+                    deprecation: None,
+                    directives: Vec::new(),
+                },
             ),
         ]),
         directives: Vec::new(),
@@ -286,6 +293,8 @@ pub(crate) fn introspection_types() -> Vec<TypeDef> {
                 directives: Vec::new(),
             },
         ),
+        simple_field("isDeprecated", TypeRef::non_null(TypeRef::named("Boolean"))),
+        simple_field("deprecationReason", TypeRef::named("String")),
     ]);
 
     let directive_obj = ObjectType {
@@ -483,14 +492,14 @@ pub(crate) fn resolve_introspection_field(
         if field_name == "__type" {
             let name = arguments.get("name").and_then(Value::as_str);
             return Some(match name {
-                Some(n) if schema.type_def(n).is_some() => named_type_descriptor(n),
+                Some(n) if schema.introspectable_type_def(n).is_some() => named_type_descriptor(n),
                 _ => Value::Null,
             });
         }
     }
 
     match parent_type_name {
-        "__Schema" => Some(resolve_schema_field(schema, field_name)),
+        "__Schema" => Some(resolve_schema_field(schema, field_name, arguments)),
         "__Type" => Some(resolve_type_field(schema, field_name, parent, arguments)),
         "__Field" => Some(resolve_field_meta(schema, field_name, parent, arguments)),
         "__InputValue" | "__EnumValue" => Some(
@@ -507,7 +516,11 @@ pub(crate) fn resolve_introspection_field(
     }
 }
 
-fn resolve_schema_field(schema: &Schema, field_name: &str) -> Value {
+fn resolve_schema_field(
+    schema: &Schema,
+    field_name: &str,
+    arguments: &OrderedMap<String, Value>,
+) -> Value {
     match field_name {
         "description" => schema
             .description()
@@ -515,8 +528,9 @@ fn resolve_schema_field(schema: &Schema, field_name: &str) -> Value {
         "types" => Value::List(
             schema
                 .types()
-                .keys()
-                .map(|name| named_type_descriptor(name))
+                .values()
+                .filter(|td| schema.is_type_visible_to_introspection(td))
+                .map(|td| named_type_descriptor(td.name()))
                 .collect(),
         ),
         "queryType" => named_type_descriptor(schema.query_type_name()),
@@ -526,13 +540,20 @@ fn resolve_schema_field(schema: &Schema, field_name: &str) -> Value {
         "subscriptionType" => schema
             .subscription_type_name()
             .map_or(Value::Null, named_type_descriptor),
-        "directives" => Value::List(
-            schema
-                .directives()
-                .values()
-                .map(directive_descriptor)
-                .collect(),
-        ),
+        "directives" => {
+            let include_deprecated = arguments
+                .get("includeDeprecated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Value::List(
+                schema
+                    .directives()
+                    .values()
+                    .filter(|d| include_deprecated || d.deprecation.is_none())
+                    .map(directive_descriptor)
+                    .collect(),
+            )
+        }
         _ => Value::Null,
     }
 }
@@ -747,6 +768,12 @@ fn resolve_directive_meta(
                 .map(input_value_descriptor)
                 .collect(),
         ),
+        "isDeprecated" => Value::Boolean(def.deprecation.is_some()),
+        "deprecationReason" => def
+            .deprecation
+            .as_ref()
+            .and_then(|d| d.reason.as_ref())
+            .map_or(Value::Null, |r| Value::String(r.clone())),
         _ => Value::Null,
     }
 }
@@ -888,6 +915,8 @@ pub(crate) enum IntroFieldOp {
     DirectiveIsRepeatable,
     DirectiveLocations,
     DirectiveArgs,
+    DirectiveIsDeprecated,
+    DirectiveDeprecationReason,
     Null,
 }
 
@@ -952,6 +981,8 @@ impl IntroFieldOp {
                 "isRepeatable" => Self::DirectiveIsRepeatable,
                 "locations" => Self::DirectiveLocations,
                 "args" => Self::DirectiveArgs,
+                "isDeprecated" => Self::DirectiveIsDeprecated,
+                "deprecationReason" => Self::DirectiveDeprecationReason,
                 _ => Self::Null,
             },
         }

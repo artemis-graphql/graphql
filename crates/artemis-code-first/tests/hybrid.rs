@@ -448,7 +448,7 @@ async fn hybrid_shared_struct_between_sdl_resolvers_and_code_first() {
         .await;
     resp.assert_ok();
     assert_eq!(
-        resp.json(),
+        resp.to_json_string(),
         concat!(
             r#"{"data":{"book":{"id":"b1","title":"Dune","genre":"SCI_FI","isbn":"ISBN:978-0441172719","#,
             r#""byline":"Dune by Frank Herbert","reviews":[{"id":"rev-b1","rating":5,"#,

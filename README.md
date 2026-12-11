@@ -138,8 +138,8 @@ See [schema-first resolvers](docs/resolvers.md) and
 | `artemis-axum` | `sse` | **on** | GraphQL over SSE on the `GraphQL` service (adds tokio's timer) |
 | `artemis-axum` | `ws` | off | `artemis_axum::ws`: `graphql-transport-ws` (adds axum's WebSocket stack) |
 | `artemis-axum` | `graphiql` | off | a GraphiQL page for browsers (loaded from a CDN) |
-| `artemis-test` | `axum` | off | `artemis_test::http`: in-process HTTP, SSE and multipart |
-| `artemis-test` | `ws` | off | `artemis_test::ws`: an in-memory WebSocket client (implies `axum`) |
+| `artemis-test` | `http` | off | `artemis_test::http`: in-process HTTP, SSE and multipart |
+| `artemis-test` | `ws` | off | `artemis_test::ws`: an in-memory WebSocket client (implies `http`) |
 
 Incremental delivery (`@defer` / `@stream`) is a runtime option,
 `ServerBuilder::incremental_delivery(true)`, and is off by default.
@@ -180,5 +180,6 @@ cargo check --workspace --benches --profile profiling
 ```
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the full list of
-checks, including the feature combinations. The concurrency-heavy state
+checks, including the feature combinations and the `graphql-tla` conformance
+suite (`./conformance/graphql-tla/run.sh`). The concurrency-heavy state
 machines are model-checked with TLA+; see [specs](docs/specs.md).

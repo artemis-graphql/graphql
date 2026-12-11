@@ -17,7 +17,7 @@ use crate::entity::{
 use crate::error::{Diagnostic, DiagnosticCode, FederationError};
 use crate::metadata::SubgraphMetadata;
 use crate::transform::{TransformedSubgraph, parse_sdl};
-use crate::validate::validate_subgraph;
+use crate::validate::{check_unknown_directives_ast, validate_subgraph};
 
 /// Builds a [`Subgraph`].
 ///
@@ -286,6 +286,14 @@ impl SubgraphBuilder {
                         format!("Entity type \"{}\" has no entity resolver", e.name),
                     ));
                 }
+            }
+        }
+
+        if metadata.spec.is_v2() {
+            let before = diagnostics.len();
+            check_unknown_directives_ast(&transformed.document, &metadata, &mut diagnostics);
+            if diagnostics.len() > before {
+                return Err(FederationError::new(diagnostics));
             }
         }
 

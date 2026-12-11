@@ -1,0 +1,23 @@
+[package]
+name = "artemis-conformance-graphql-tla"
+description = "Adapter that lets the graphql-tla conformance kit drive artemis-server; not published"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "artemis-graphql-tla-adapter"
+path = "src/main.rs"
+
+[dependencies]
+artemis-core = { workspace = true }
+artemis-parser = { workspace = true }
+artemis-server = { workspace = true }
+# Oneshot and unbounded channels between the kit's messages and the pending
+# resolvers. Already in the lock file through the transport crates.
+futures-channel = "0.3"
+futures-util = { workspace = true }

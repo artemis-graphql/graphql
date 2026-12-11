@@ -354,3 +354,164 @@ fn from_object_field_matches_from_value_on_typed_parents() {
     assert!(object_field::<i64>(&val, "Item", "name").is_err());
     assert!(object_field::<String>(&val, "Item", "count").is_err());
 }
+
+#[derive(Debug)]
+struct RootObj {
+    tag: String,
+}
+
+impl artemis_server::TypedObject for RootObj {
+    fn type_name(&self) -> &'static str {
+        "RootObj"
+    }
+
+    fn field(&self, name: &str) -> Option<artemis_server::ObjectField<'_>> {
+        match name {
+            "tag" => Some(artemis_server::ObjectField::Str(&self.tag)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        OrderedMap::new()
+    }
+
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync + 'static> {
+        self
+    }
+}
+
+#[test]
+fn request_root_value_reaches_query_and_mutation_roots() {
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query {
+                rawParent: String
+                typedTag: String!
+            }
+            type Mutation {
+                echoRoot: String
+            }
+            ",
+        )
+        .query("rawParent", |ctx| {
+            Ok(match ctx.parent_value() {
+                Value::Null => None,
+                _ => ctx.parent_field::<Option<String>>("token")?,
+            })
+        })
+        .query("typedTag", |ctx| Ok(ctx.parent::<RootObj>()?.tag.clone()))
+        .mutation("echoRoot", |ctx| {
+            Ok(match ctx.parent_value() {
+                Value::Null => None,
+                _ => ctx.parent_field::<Option<String>>("token")?,
+            })
+        })
+        .build()
+        .unwrap();
+
+    // Without root_value, root resolvers still see Value::Null.
+    assert_eq!(
+        data(&server, Request::new("{ rawParent }")),
+        r#"{"rawParent":null}"#
+    );
+
+    // Query root sees Value::Object passed via Request::root_value.
+    assert_eq!(
+        data(
+            &server,
+            Request::new("{ rawParent }")
+                .root_value(Value::object([("token", Value::from("q-root"))])),
+        ),
+        r#"{"rawParent":"q-root"}"#
+    );
+
+    // Query root also sees typed TypedObject values via Ctx::parent::<T>().
+    assert_eq!(
+        data(
+            &server,
+            Request::new("{ typedTag }").root_value(Arc::new(RootObj {
+                tag: "typed-root".into(),
+            })),
+        ),
+        r#"{"typedTag":"typed-root"}"#
+    );
+
+    // Mutation root sees Request::root_value.
+    assert_eq!(
+        data(
+            &server,
+            Request::new("mutation { echoRoot }")
+                .root_value(Value::object([("token", Value::from("m-root"))])),
+        ),
+        r#"{"echoRoot":"m-root"}"#
+    );
+}
+
+#[test]
+fn request_root_value_reaches_subscription_root() {
+    use artemis_server::stream;
+
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query { ok: Boolean }
+            type Subscription { ticks: String! }
+            ",
+        )
+        .query("ok", |_| Ok(true))
+        .subscription("ticks", |ctx| {
+            let setup_root = ctx
+                .parent_field_value("token")
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_owned();
+            Ok(stream::iter(vec![
+                Value::object([("from_setup", Value::String(setup_root)), ("seq", 1.into())]),
+                Value::object([
+                    ("from_setup", Value::String("second".into())),
+                    ("seq", 2.into()),
+                ]),
+            ]))
+        })
+        .subscription_event("ticks", |ctx| {
+            let from_setup: String = ctx.parent_field("from_setup")?;
+            let seq: i64 = ctx.parent_field("seq")?;
+            Ok(format!("{from_setup}:{seq}"))
+        })
+        .build()
+        .unwrap();
+
+    // Subscription subscribe resolver sees Request::root_value while each event
+    // resolver sees the event value emitted by the source stream.
+    let events = artemis_test::block_on(async {
+        let mut s = server
+            .subscribe(
+                Request::new("subscription { ticks }")
+                    .root_value(Value::object([("token", Value::from("s-root"))])),
+            )
+            .await
+            .expect("subscribed");
+        let mut out = Vec::new();
+        while let Some(resp) = s.next().await {
+            out.push(resp);
+        }
+        out
+    });
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].errors, []);
+    assert_eq!(
+        events[0].data.as_ref().unwrap().to_json_string(),
+        r#"{"ticks":"s-root:1"}"#
+    );
+    assert_eq!(events[1].errors, []);
+    assert_eq!(
+        events[1].data.as_ref().unwrap().to_json_string(),
+        r#"{"ticks":"second:2"}"#
+    );
+}

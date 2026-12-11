@@ -1,7 +1,7 @@
-//! The HTTP (feature `axum`) and WebSocket (feature `ws`) helpers against
+//! The HTTP (feature `http`) and WebSocket (feature `ws`) helpers against
 //! `artemis-axum`.
 
-#![cfg(feature = "axum")]
+#![cfg(feature = "http")]
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -102,7 +102,7 @@ async fn post_and_get() {
     r.assert_status(400);
     r.graphql()
         .assert_request_error()
-        .assert_error(ExpectedError::containing("Cannot query field"));
+        .assert_error(ExpectedError::message_containing("Cannot query field"));
 
     // A malformed body.
     http.post("").raw_body("{").send().await.assert_status(400);
@@ -154,7 +154,7 @@ async fn server_sent_events() {
         .await
         .unwrap()
         .assert_data(r#"{"count":1}"#);
-    let rest = sse.rest().await;
+    let rest = sse.collect().await;
     assert_eq!(rest.len(), 3, "{rest:?}");
     assert_eq!(rest[2].event.as_deref(), Some("complete"));
 
@@ -186,16 +186,19 @@ async fn multipart_incremental_delivery() {
         .unwrap()
         .collect_incremental()
         .await;
-    assert_eq!(incremental.payloads_json(), in_process.payloads_json());
+    assert_eq!(
+        incremental.payloads_to_json_strings(),
+        in_process.payloads_to_json_strings()
+    );
 
     // And over SSE.
     let r = http.post(query).accept("text/event-stream").send().await;
     let sse: Vec<String> = r
         .sse_responses()
         .iter()
-        .map(artemis_test::TestResponse::json)
+        .map(artemis_test::TestResponse::to_json_string)
         .collect();
-    assert_eq!(sse, in_process.payloads_json());
+    assert_eq!(sse, in_process.payloads_to_json_strings());
 }
 
 #[cfg(feature = "ws")]
@@ -223,9 +226,9 @@ mod ws {
         client.subscribe("a", "subscription { count(to: 2) }");
         client.subscribe("b", "{ me }");
         // Collect `b` first: `a`'s messages are kept for later.
-        let b = client.operation("b").await.unwrap();
+        let b = client.collect_for("b").await.unwrap();
         b[0].assert_data(r#"{"me":"ada"}"#);
-        let a = client.operation("a").await.unwrap();
+        let a = client.collect_for("a").await.unwrap();
         assert_eq!(a.len(), 2);
         a[1].assert_data(r#"{"count":2}"#);
 
@@ -234,7 +237,7 @@ mod ws {
             "subscription($to: Int!) { count(to: $to) }",
             Some(Value::object([("to", Value::from(true))])),
         );
-        match client.operation("c").await {
+        match client.collect_for("c").await {
             Err(OperationError::Error(e)) => {
                 e.assert_request_error();
             }
@@ -268,18 +271,18 @@ mod ws {
         // `complete` JSON cleanly (no 4400 invalid JSON close) and cancelled
         // the earlier operation (no 4409 duplicate subscriber close).
         client.subscribe(id, "{ me }");
-        let responses = client.operation(id).await.expect("operation succeeded");
+        let responses = client.collect_for(id).await.expect("operation succeeded");
         assert_eq!(responses.len(), 1);
         responses[0].assert_data(r#"{"me":"ada"}"#);
         client.close().await;
     }
 
     #[tokio::test]
-    async fn operation_unsubscribed_panic_names_operation() {
+    async fn collect_for_unsubscribed_panic_names_collect_for() {
         let mut client = WsClient::connect(&ws());
         assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
         let err = tokio::spawn(async move {
-            let _ = client.operation("missing").await;
+            let _ = client.collect_for("missing").await;
         })
         .await
         .expect_err("expected panic for unsubscribed id")
@@ -287,7 +290,7 @@ mod ws {
         let message = err.downcast_ref::<String>().cloned().unwrap_or_default();
         assert!(
             message.starts_with(
-                r#"operation("missing"): operation "missing" has no active subscription"#
+                r#"collect_for("missing"): operation "missing" has no active subscription"#
             ),
             "{message}"
         );

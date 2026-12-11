@@ -1487,35 +1487,51 @@ impl<'src> Parser<'src> {
         Some(ObjectField { name, value, span })
     }
 
+    #[inline]
     fn parse_type(&mut self) -> Option<Type> {
-        let base = if self.at(TokenKind::Name) {
+        if self.at(TokenKind::Name) {
             let tok = self.advance();
-            Type::Named(self.name_from_tok(tok))
-        } else if self.at(TokenKind::BracketL) {
-            self.parse_list_type()?
-        } else {
-            let tok = self.current;
-            self.error_unexpected(tok, TokenKind::Name.as_str());
-            return None;
-        };
-
-        if let Some(bang) = self.eat(TokenKind::Bang) {
-            let span = Span::new(base.span().start, bang.span().end);
-            // Reject double non-null (`T!!`) with a clear error.
             if self.at(TokenKind::Bang) {
-                self.error_double_non_null();
+                let bang = self.advance();
+                // Reject double non-null (`T!!`) with a clear error.
+                if self.at(TokenKind::Bang) {
+                    self.error_double_non_null();
+                }
+                let span = Span::new(tok.span().start, bang.span().end);
+                return Some(Type::NonNullNamed {
+                    name: self.name_from_tok(tok),
+                    span,
+                });
             }
-            Some(Type::NonNull {
-                inner: Box::new(base),
-                span,
-            })
-        } else {
-            Some(base)
+            return Some(Type::Named(self.name_from_tok(tok)));
         }
+        self.parse_non_named_type()
     }
 
     #[inline(never)]
-    fn parse_list_type(&mut self) -> Option<Type> {
+    fn parse_non_named_type(&mut self) -> Option<Type> {
+        if self.at(TokenKind::BracketL) {
+            let (inner, list_span) = self.parse_list_type()?;
+            if let Some(bang) = self.eat(TokenKind::Bang) {
+                let span = Span::new(list_span.start, bang.span().end);
+                // Reject double non-null (`[T]!!`) with a clear error.
+                if self.at(TokenKind::Bang) {
+                    self.error_double_non_null();
+                }
+                return Some(Type::NonNullList { inner, span });
+            }
+            return Some(Type::List {
+                inner,
+                span: list_span,
+            });
+        }
+        let tok = self.current;
+        self.error_unexpected(tok, TokenKind::Name.as_str());
+        None
+    }
+
+    #[inline(never)]
+    fn parse_list_type(&mut self) -> Option<(Box<Type>, Span)> {
         let open = self.advance();
         if !self.enter_nested(open, TokenKind::BracketR) {
             return None;
@@ -1525,10 +1541,7 @@ impl<'src> Parser<'src> {
         self.leave_nested();
         let inner = inner?;
         let close_span = close.map_or(inner.span(), RawToken::span);
-        Some(Type::List {
-            inner: Box::new(inner),
-            span: open.span().merge(close_span),
-        })
+        Some((Box::new(inner), open.span().merge(close_span)))
     }
 
     #[cold]

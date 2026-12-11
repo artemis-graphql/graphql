@@ -1,0 +1,11 @@
+{
+  "name": "artemis-conformance-graphql-tla",
+  "private": true,
+  "description": "Pinned @0no-co/graphql-tla conformance kit install for Artemis",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@0no-co/graphql-tla": "https://codeload.github.com/JoviDeCroock/graphql-tla/tar.gz/28655edaf38f1a1c3fe20c0796678e83b095889e"
+  }
+}

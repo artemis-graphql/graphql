@@ -28,8 +28,11 @@ impl Incremental {
     }
 
     /// The payloads as compact JSON, one per payload.
-    pub fn payloads_json(&self) -> Vec<String> {
-        self.payloads.iter().map(TestResponse::json).collect()
+    pub fn payloads_to_json_strings(&self) -> Vec<String> {
+        self.payloads
+            .iter()
+            .map(TestResponse::to_json_string)
+            .collect()
     }
 
     /// The complete result the payloads add up to (see
@@ -80,14 +83,14 @@ impl std::error::Error for MergeError {}
 /// payload has `hasNext: false`; every pending id completes.
 ///
 /// ```
-/// use artemis_core::ExecutionResponse;
+/// use artemis_server::Response;
 /// use artemis_test::merge_incremental;
 ///
 /// let payloads = [
 ///     r#"{"data":{"a":1,"list":[1]},"pending":[{"id":"0","path":[]},{"id":"1","path":["list"]}],"hasNext":true}"#,
 ///     r#"{"incremental":[{"id":"0","data":{"b":2}},{"id":"1","items":[2,3]}],"completed":[{"id":"0"},{"id":"1"}],"hasNext":false}"#,
 /// ];
-/// let payloads: Vec<ExecutionResponse> = payloads
+/// let payloads: Vec<Response> = payloads
 ///     .iter()
 ///     .map(|p| artemis_test::decode::response_from_json(p).unwrap())
 ///     .collect();

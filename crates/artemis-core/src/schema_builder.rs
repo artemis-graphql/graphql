@@ -17,8 +17,8 @@ use crate::resolver::{FieldResolver, ResolverRegistry, TypeResolver};
 use crate::types::{
     AppliedDirective, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef, InputObjectType,
     InputValueDef, InterfaceType, ObjectType, ScalarCoercer, ScalarType, Schema, TypeDef, TypeRef,
-    UnionType, builtin_directive_defs, builtin_scalar_defs, incremental_directive_defs,
-    is_builtin_scalar, is_introspection_type,
+    UnionType, builtin_directive_defs, builtin_scalar_bit, builtin_scalar_defs,
+    incremental_directive_defs, is_builtin_scalar, is_introspection_type,
 };
 use crate::value::Value;
 
@@ -47,6 +47,8 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
     let mut directives: OrderedMap<String, DirectiveDef> = OrderedMap::with_capacity(8);
     let mut type_extensions: Vec<&ast::TypeExtension> = Vec::new();
     let mut schema_extensions: Vec<&ast::SchemaExtension> = Vec::new();
+    let mut directive_extensions: Vec<&ast::DirectiveExtension> = Vec::new();
+    let mut pending_dir_args: Vec<PendingDirectiveArgs<'_>> = Vec::new();
 
     for def in &document.definitions {
         match def {
@@ -67,7 +69,7 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
                     description = Some(d.value.as_str().to_owned());
                 }
                 for dir in &sd.directives {
-                    schema_directives.push(convert_applied_directive(dir));
+                    schema_directives.push(convert_applied_directive(dir, &mut pending_dir_args));
                 }
                 for root in &sd.root_operation_types {
                     apply_root_op_ref(
@@ -90,12 +92,18 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
                     )));
                     continue;
                 }
+                if is_builtin_scalar(name) {
+                    errors.push(GraphQLError::new(format!(
+                        "Type \"{name}\" cannot redefine built-in scalar type."
+                    )));
+                    continue;
+                }
                 if is_introspection_type(name) || name.starts_with("__") {
                     errors.push(GraphQLError::new(format!(
                         "Name \"{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
                     )));
                 }
-                let converted = convert_type_def_ref(td, &mut errors);
+                let converted = convert_type_def_ref(td, &mut pending_dir_args, &mut errors);
                 let key = converted.name().to_owned();
                 types.push_unique(key, converted);
             }
@@ -115,17 +123,19 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
                         "Directive name \"@{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
                     )));
                 }
-                let converted = convert_directive_def_ref(dd, &mut errors);
+                let converted = convert_directive_def_ref(dd, &mut pending_dir_args, &mut errors);
                 let key = converted.name.clone();
                 directives.push_unique(key, converted);
             }
-            ast::Definition::DirectiveExtension(_) => {}
+            ast::Definition::DirectiveExtension(ext) => {
+                directive_extensions.push(ext);
+            }
         }
     }
 
     for ext in schema_extensions {
         for dir in &ext.directives {
-            schema_directives.push(convert_applied_directive(dir));
+            schema_directives.push(convert_applied_directive(dir, &mut pending_dir_args));
         }
         for root in &ext.root_operation_types {
             apply_root_op_ref(
@@ -146,7 +156,13 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
     }
 
     for ext in type_extensions {
-        apply_type_extension_ref(&mut types, ext, &mut errors);
+        apply_type_extension_ref(&mut types, ext, &mut pending_dir_args, &mut errors);
+    }
+
+    register_builtin_directives(&mut directives);
+
+    for ext in directive_extensions {
+        apply_directive_extension_ref(&mut directives, ext, &mut pending_dir_args, &mut errors);
     }
 
     finalize_schema(
@@ -160,6 +176,7 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
         directives,
         ResolverRegistry::new(),
         false,
+        &pending_dir_args,
         errors,
     )
 }
@@ -523,6 +540,8 @@ impl SchemaBuilder {
         // Keep AST directives and raw locations for schema directive validation.
         let mut type_extensions: Vec<ast::TypeExtension> = Vec::new();
         let mut schema_extensions: Vec<ast::SchemaExtension> = Vec::new();
+        let mut directive_extensions: Vec<ast::DirectiveExtension> = Vec::new();
+        let mut pending_dir_args: Vec<PendingDirectiveArgs<'static>> = Vec::new();
 
         // Collect all SDL definitions by moving out of owned AST nodes (deferring extensions until base types exist).
         for doc in self.sdl_docs {
@@ -545,7 +564,8 @@ impl SchemaBuilder {
                             description = Some(String::from(d.value));
                         }
                         for dir in sd.directives {
-                            schema_directives.push(convert_applied_directive_owned(dir));
+                            schema_directives
+                                .push(convert_applied_directive_owned(dir, &mut pending_dir_args));
                         }
                         for root in sd.root_operation_types {
                             apply_root_op_owned(
@@ -568,12 +588,19 @@ impl SchemaBuilder {
                             )));
                             continue;
                         }
+                        if is_builtin_scalar(name) {
+                            errors.push(GraphQLError::new(format!(
+                                "Type \"{name}\" cannot redefine built-in scalar type."
+                            )));
+                            continue;
+                        }
                         if is_introspection_type(name) || name.starts_with("__") {
                             errors.push(GraphQLError::new(format!(
                                 "Name \"{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
                             )));
                         }
-                        let converted = convert_type_def_owned(td, &mut errors);
+                        let converted =
+                            convert_type_def_owned(td, &mut pending_dir_args, &mut errors);
                         let key = converted.name().to_owned();
                         types.push_unique(key, converted);
                     }
@@ -593,11 +620,14 @@ impl SchemaBuilder {
                                 "Directive name \"@{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
                             )));
                         }
-                        let converted = convert_directive_def_owned(dd, &mut errors);
+                        let converted =
+                            convert_directive_def_owned(dd, &mut pending_dir_args, &mut errors);
                         let key = converted.name.clone();
                         directives.push_unique(key, converted);
                     }
-                    ast::Definition::DirectiveExtension(_) => {}
+                    ast::Definition::DirectiveExtension(ext) => {
+                        directive_extensions.push(ext);
+                    }
                 }
             }
         }
@@ -611,12 +641,19 @@ impl SchemaBuilder {
                 )));
                 continue;
             }
+            if is_builtin_scalar(name) {
+                errors.push(GraphQLError::new(format!(
+                    "Type \"{name}\" cannot redefine built-in scalar type."
+                )));
+                continue;
+            }
             if is_introspection_type(name) || name.starts_with("__") {
                 errors.push(GraphQLError::new(format!(
                     "Name \"{name}\" must not begin with \"__\", which is reserved by GraphQL introspection."
                 )));
                 continue;
             }
+            collect_programmatic_type_directives(&td, &mut pending_dir_args);
             let key = td.name().to_owned();
             types.push_unique(key, td);
         }
@@ -634,6 +671,7 @@ impl SchemaBuilder {
                 )));
                 continue;
             }
+            collect_programmatic_directive_directives(&dd, &mut pending_dir_args);
             let key = dd.name.clone();
             directives.push_unique(key, dd);
         }
@@ -641,7 +679,7 @@ impl SchemaBuilder {
         // Apply schema extensions.
         for ext in schema_extensions {
             for dir in ext.directives {
-                schema_directives.push(convert_applied_directive_owned(dir));
+                schema_directives.push(convert_applied_directive_owned(dir, &mut pending_dir_args));
             }
             for root in ext.root_operation_types {
                 apply_root_op_owned(
@@ -654,7 +692,7 @@ impl SchemaBuilder {
             }
         }
 
-        // Apply built-in scalars (preserving user-specified descriptions/coercers if redefined).
+        // Apply built-in scalars.
         for scalar in builtin_scalar_defs() {
             if !types.contains_key(&scalar.name) {
                 let key = scalar.name.clone();
@@ -664,7 +702,7 @@ impl SchemaBuilder {
 
         // Apply type extensions (after built-in scalars exist so `extend scalar` works).
         for ext in type_extensions {
-            apply_type_extension(&mut types, ext, &mut errors);
+            apply_type_extension(&mut types, ext, &mut pending_dir_args, &mut errors);
         }
 
         // Attach custom scalar coercers.
@@ -693,7 +731,15 @@ impl SchemaBuilder {
             }
         }
 
-        // Register built-in directives, introspection types, roots, defaults & validation.
+        // Register built-in directives before applying directive extensions so extending
+        // a built-in directive resolves against its definition.
+        register_builtin_directives(&mut directives);
+
+        for ext in directive_extensions {
+            apply_directive_extension(&mut directives, ext, &mut pending_dir_args, &mut errors);
+        }
+
+        // Register introspection types, roots, defaults & validation.
         finalize_schema(
             description,
             explicit_schema_def,
@@ -705,8 +751,137 @@ impl SchemaBuilder {
             directives,
             self.resolvers,
             self.incremental_delivery,
+            &pending_dir_args,
             errors,
         )
+    }
+}
+
+enum PendingArgValues<'a> {
+    AstBorrowed(&'a [ast::Argument]),
+    AstOwned(Vec<ast::Argument>),
+    Programmatic(OrderedMap<String, Value>),
+}
+
+struct PendingDirectiveArgs<'a> {
+    directive_name: String,
+    arguments: PendingArgValues<'a>,
+}
+
+fn register_builtin_directives(directives: &mut OrderedMap<String, DirectiveDef>) {
+    for dir in builtin_directive_defs() {
+        if !directives.contains_key(&dir.name) {
+            let key = dir.name.clone();
+            directives.push_unique(key, dir);
+        }
+    }
+}
+
+fn collect_programmatic_directives(
+    directives: &[AppliedDirective],
+    out: &mut Vec<PendingDirectiveArgs<'static>>,
+) {
+    for d in directives {
+        out.push(PendingDirectiveArgs {
+            directive_name: d.name.clone(),
+            arguments: PendingArgValues::Programmatic(d.arguments.clone()),
+        });
+    }
+}
+
+fn collect_programmatic_type_directives(
+    td: &TypeDef,
+    out: &mut Vec<PendingDirectiveArgs<'static>>,
+) {
+    match td {
+        TypeDef::Scalar(s) => collect_programmatic_directives(&s.directives, out),
+        TypeDef::Object(o) => {
+            collect_programmatic_directives(&o.directives, out);
+            for f in o.fields.values() {
+                collect_programmatic_directives(&f.directives, out);
+                for a in f.arguments.values() {
+                    collect_programmatic_directives(&a.directives, out);
+                }
+            }
+        }
+        TypeDef::Interface(i) => {
+            collect_programmatic_directives(&i.directives, out);
+            for f in i.fields.values() {
+                collect_programmatic_directives(&f.directives, out);
+                for a in f.arguments.values() {
+                    collect_programmatic_directives(&a.directives, out);
+                }
+            }
+        }
+        TypeDef::Union(u) => collect_programmatic_directives(&u.directives, out),
+        TypeDef::Enum(e) => {
+            collect_programmatic_directives(&e.directives, out);
+            for v in e.values.values() {
+                collect_programmatic_directives(&v.directives, out);
+            }
+        }
+        TypeDef::InputObject(io) => {
+            collect_programmatic_directives(&io.directives, out);
+            for f in io.fields.values() {
+                collect_programmatic_directives(&f.directives, out);
+            }
+        }
+    }
+}
+
+fn collect_programmatic_directive_directives(
+    dd: &DirectiveDef,
+    out: &mut Vec<PendingDirectiveArgs<'static>>,
+) {
+    collect_programmatic_directives(&dd.directives, out);
+    for a in dd.arguments.values() {
+        collect_programmatic_directives(&a.directives, out);
+    }
+}
+
+fn apply_directive_extension(
+    directives: &mut OrderedMap<String, DirectiveDef>,
+    ext: ast::DirectiveExtension,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
+    errors: &mut Vec<GraphQLError>,
+) {
+    let name = ext.name.as_str();
+    let Some(existing) = directives.get_mut(name) else {
+        errors.push(GraphQLError::new(format!(
+            "Cannot extend directive \"@{name}\" because it is not defined."
+        )));
+        return;
+    };
+    if existing.deprecation.is_none() {
+        existing.deprecation = extract_deprecation(&ext.directives);
+    }
+    for dir in ext.directives {
+        existing
+            .directives
+            .push(convert_applied_directive_owned(dir, pending_dir_args));
+    }
+}
+
+fn apply_directive_extension_ref<'a>(
+    directives: &mut OrderedMap<String, DirectiveDef>,
+    ext: &'a ast::DirectiveExtension,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
+    errors: &mut Vec<GraphQLError>,
+) {
+    let name = ext.name.as_str();
+    let Some(existing) = directives.get_mut(name) else {
+        errors.push(GraphQLError::new(format!(
+            "Cannot extend directive \"@{name}\" because it is not defined."
+        )));
+        return;
+    };
+    if existing.deprecation.is_none() {
+        existing.deprecation = extract_deprecation(&ext.directives);
+    }
+    for dir in &ext.directives {
+        existing
+            .directives
+            .push(convert_applied_directive(dir, pending_dir_args));
     }
 }
 
@@ -719,19 +894,12 @@ fn finalize_schema(
     mut subscription_type: Option<String>,
     schema_directives: Vec<AppliedDirective>,
     mut types: OrderedMap<String, TypeDef>,
-    mut directives: OrderedMap<String, DirectiveDef>,
+    directives: OrderedMap<String, DirectiveDef>,
     resolvers: ResolverRegistry,
     incremental_delivery: bool,
+    pending_dir_args: &[PendingDirectiveArgs<'_>],
     mut errors: Vec<GraphQLError>,
 ) -> Result<Schema, SchemaError> {
-    // Register built-in directives if not explicitly overridden.
-    for dir in builtin_directive_defs() {
-        if !directives.contains_key(&dir.name) {
-            let key = dir.name.clone();
-            directives.push_unique(key, dir);
-        }
-    }
-
     // Register built-in introspection types.
     let no_user_dunder_errors = errors.is_empty();
     for intro_ty in introspection_types() {
@@ -765,6 +933,8 @@ fn finalize_schema(
     let (implementations_objects, implementations_interfaces, possible_type_sets) =
         compute_implementations(&types);
 
+    let referenced_builtin_scalars = compute_referenced_builtin_scalars(&types, &directives);
+
     let mut schema = Schema {
         description,
         query_type: query_type_name,
@@ -778,19 +948,73 @@ fn finalize_schema(
         possible_type_sets,
         resolvers,
         incremental_delivery,
+        referenced_builtin_scalars,
     };
 
     // Coerce AST default values for all input values once the schema types are assembled.
     coerce_schema_defaults(&mut schema, &mut errors);
 
     // Run comprehensive spec schema validation.
-    validate_schema(&schema, &mut errors);
+    validate_schema(&schema, pending_dir_args, &mut errors);
 
     if errors.is_empty() {
         Ok(schema)
     } else {
         Err(SchemaError::new(errors))
     }
+}
+
+/// Compute the bitmask of built-in scalars referenced by any field, argument,
+/// input field, or directive argument in the schema (including introspection
+/// types and built-in directives).
+fn compute_referenced_builtin_scalars(
+    types: &OrderedMap<String, TypeDef>,
+    directives: &OrderedMap<String, DirectiveDef>,
+) -> u8 {
+    let mut referenced: u8 = 0;
+    let mut mark = |name: &str| {
+        if let Some(bit) = builtin_scalar_bit(name) {
+            referenced |= bit;
+        }
+    };
+
+    for ty in types.values() {
+        match ty {
+            TypeDef::Object(o) => {
+                for field in o.fields.values() {
+                    mark(field.ty.type_name());
+                    for arg in field.arguments.values() {
+                        mark(arg.ty.type_name());
+                    }
+                }
+            }
+            TypeDef::Interface(i) => {
+                for field in i.fields.values() {
+                    mark(field.ty.type_name());
+                    for arg in field.arguments.values() {
+                        mark(arg.ty.type_name());
+                    }
+                }
+            }
+            TypeDef::InputObject(io) => {
+                for field in io.fields.values() {
+                    mark(field.ty.type_name());
+                }
+            }
+            TypeDef::Scalar(_) | TypeDef::Union(_) | TypeDef::Enum(_) => {}
+        }
+    }
+
+    for dir in directives.values() {
+        for arg in dir.arguments.values() {
+            mark(arg.ty.type_name());
+        }
+    }
+
+    // Meta-fields (`__typename: String!`, `__type(name: String!)`) always reference `String`.
+    mark("String");
+
+    referenced
 }
 
 fn apply_root_op_ref(
@@ -837,30 +1061,40 @@ fn apply_root_op_owned(
     }
 }
 
-fn convert_applied_directive(dir: &ast::Directive) -> AppliedDirective {
+fn convert_applied_directive<'a>(
+    dir: &'a ast::Directive,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
+) -> AppliedDirective {
     let mut arguments = OrderedMap::with_capacity(dir.arguments.len());
     for arg in &dir.arguments {
         if let Some(val) = Value::from_const_ast(&arg.value) {
             arguments.insert(arg.name.as_str().to_owned(), val);
         }
     }
-    AppliedDirective {
-        name: dir.name.as_str().to_owned(),
-        arguments,
-    }
+    let name = dir.name.as_str().to_owned();
+    pending_dir_args.push(PendingDirectiveArgs {
+        directive_name: name.clone(),
+        arguments: PendingArgValues::AstBorrowed(&dir.arguments),
+    });
+    AppliedDirective { name, arguments }
 }
 
-fn convert_applied_directive_owned(dir: ast::Directive) -> AppliedDirective {
+fn convert_applied_directive_owned(
+    dir: ast::Directive,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
+) -> AppliedDirective {
     let mut arguments = OrderedMap::with_capacity(dir.arguments.len());
-    for arg in dir.arguments {
+    for arg in &dir.arguments {
         if let Some(val) = Value::from_const_ast(&arg.value) {
-            arguments.insert(String::from(arg.name.value), val);
+            arguments.insert(arg.name.as_str().to_owned(), val);
         }
     }
-    AppliedDirective {
-        name: String::from(dir.name.value),
-        arguments,
-    }
+    let name = String::from(dir.name.value);
+    pending_dir_args.push(PendingDirectiveArgs {
+        directive_name: name.clone(),
+        arguments: PendingArgValues::AstOwned(dir.arguments),
+    });
+    AppliedDirective { name, arguments }
 }
 
 fn extract_deprecation(directives: &[ast::Directive]) -> Option<Deprecation> {
@@ -900,14 +1134,17 @@ fn extract_specified_by_url(directives: &[ast::Directive]) -> Option<String> {
         })
 }
 
-fn convert_input_value_owned(iv: ast::InputValueDefinition) -> InputValueDef {
+fn convert_input_value_owned(
+    iv: ast::InputValueDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
+) -> InputValueDef {
     let deprecation = extract_deprecation(&iv.directives);
     let directives = if iv.directives.is_empty() {
         Vec::new()
     } else {
         iv.directives
             .into_iter()
-            .map(convert_applied_directive_owned)
+            .map(|d| convert_applied_directive_owned(d, pending_dir_args))
             .collect()
     };
     InputValueDef {
@@ -925,6 +1162,7 @@ fn convert_input_value_owned(iv: ast::InputValueDefinition) -> InputValueDef {
 fn convert_field_owned(
     parent_name: &str,
     f: ast::FieldDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
     errors: &mut Vec<GraphQLError>,
 ) -> FieldDef {
     let mut arguments = OrderedMap::with_capacity(f.arguments.len());
@@ -943,7 +1181,7 @@ fn convert_field_owned(
             )));
             continue;
         }
-        let iv = convert_input_value_owned(arg);
+        let iv = convert_input_value_owned(arg, pending_dir_args);
         let key = iv.name.clone();
         arguments.push_unique(key, iv);
     }
@@ -953,7 +1191,7 @@ fn convert_field_owned(
     } else {
         f.directives
             .into_iter()
-            .map(convert_applied_directive_owned)
+            .map(|d| convert_applied_directive_owned(d, pending_dir_args))
             .collect()
     };
     FieldDef {
@@ -967,7 +1205,11 @@ fn convert_field_owned(
 }
 
 #[allow(clippy::too_many_lines)]
-fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError>) -> TypeDef {
+fn convert_type_def_owned(
+    td: ast::TypeDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
+    errors: &mut Vec<GraphQLError>,
+) -> TypeDef {
     match td {
         ast::TypeDefinition::Scalar(s) => {
             let specified_by_url = extract_specified_by_url(&s.directives);
@@ -976,7 +1218,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
             } else {
                 s.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned)
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                     .collect()
             };
             TypeDef::Scalar(ScalarType {
@@ -1004,7 +1246,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
                     )));
                     continue;
                 }
-                let fdef = convert_field_owned(o.name.as_str(), f, errors);
+                let fdef = convert_field_owned(o.name.as_str(), f, pending_dir_args, errors);
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
@@ -1036,7 +1278,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
             } else {
                 o.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned)
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                     .collect()
             };
             TypeDef::Object(ObjectType {
@@ -1064,7 +1306,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
                     )));
                     continue;
                 }
-                let fdef = convert_field_owned(i.name.as_str(), f, errors);
+                let fdef = convert_field_owned(i.name.as_str(), f, pending_dir_args, errors);
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
@@ -1096,7 +1338,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
             } else {
                 i.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned)
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                     .collect()
             };
             TypeDef::Interface(InterfaceType {
@@ -1136,7 +1378,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
             } else {
                 u.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned)
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                     .collect()
             };
             TypeDef::Union(UnionType {
@@ -1169,7 +1411,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
                 } else {
                     v.directives
                         .into_iter()
-                        .map(convert_applied_directive_owned)
+                        .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                         .collect()
                 };
                 let name = String::from(v.name.value);
@@ -1189,7 +1431,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
             } else {
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned)
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                     .collect()
             };
             TypeDef::Enum(EnumType {
@@ -1216,7 +1458,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
                     )));
                     continue;
                 }
-                let iv = convert_input_value_owned(f);
+                let iv = convert_input_value_owned(f, pending_dir_args);
                 let key = iv.name.clone();
                 fields.push_unique(key, iv);
             }
@@ -1226,7 +1468,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
             } else {
                 io.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned)
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                     .collect()
             };
             TypeDef::InputObject(InputObjectType {
@@ -1242,6 +1484,7 @@ fn convert_type_def_owned(td: ast::TypeDefinition, errors: &mut Vec<GraphQLError
 
 fn convert_directive_def_owned(
     dd: ast::DirectiveDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
     errors: &mut Vec<GraphQLError>,
 ) -> DirectiveDef {
     let mut arguments = OrderedMap::with_capacity(dd.arguments.len());
@@ -1260,16 +1503,27 @@ fn convert_directive_def_owned(
             )));
             continue;
         }
-        let iv = convert_input_value_owned(arg);
+        let iv = convert_input_value_owned(arg, pending_dir_args);
         let key = iv.name.clone();
         arguments.push_unique(key, iv);
     }
+    let deprecation = extract_deprecation(&dd.directives);
+    let directives = if dd.directives.is_empty() {
+        Vec::new()
+    } else {
+        dd.directives
+            .into_iter()
+            .map(|d| convert_applied_directive_owned(d, pending_dir_args))
+            .collect()
+    };
     DirectiveDef {
         name: String::from(dd.name.value),
         description: dd.description.map(|d| String::from(d.value)),
         arguments,
         is_repeatable: dd.repeatable,
         locations: dd.locations.into_iter().map(|l| l.kind).collect(),
+        deprecation,
+        directives,
     }
 }
 
@@ -1277,6 +1531,7 @@ fn convert_directive_def_owned(
 fn apply_type_extension(
     types: &mut OrderedMap<String, TypeDef>,
     ext: ast::TypeExtension,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'static>>,
     errors: &mut Vec<GraphQLError>,
 ) {
     let name = ext.name().as_str().to_owned();
@@ -1289,13 +1544,13 @@ fn apply_type_extension(
 
     match (existing, ext) {
         (TypeDef::Scalar(s), ast::TypeExtension::Scalar(e)) => {
-            if s.specified_by_url.is_none() {
+            if !is_builtin_scalar(&s.name) && s.specified_by_url.is_none() {
                 s.specified_by_url = extract_specified_by_url(&e.directives);
             }
             s.directives.extend(
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned),
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args)),
             );
         }
         (TypeDef::Object(o), ast::TypeExtension::Object(e)) => {
@@ -1321,7 +1576,7 @@ fn apply_type_extension(
                         "Field \"{name}.{fname}\" already exists in the schema. It cannot also be defined in this type extension."
                     )));
                 } else {
-                    let fdef = convert_field_owned(&name, f, errors);
+                    let fdef = convert_field_owned(&name, f, pending_dir_args, errors);
                     let key = fdef.name.clone();
                     o.fields.push_unique(key, fdef);
                 }
@@ -1329,7 +1584,7 @@ fn apply_type_extension(
             o.directives.extend(
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned),
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args)),
             );
         }
         (TypeDef::Interface(i), ast::TypeExtension::Interface(e)) => {
@@ -1358,7 +1613,7 @@ fn apply_type_extension(
                         "Field \"{name}.{fname}\" already exists in the schema."
                     )));
                 } else {
-                    let fdef = convert_field_owned(&name, f, errors);
+                    let fdef = convert_field_owned(&name, f, pending_dir_args, errors);
                     let key = fdef.name.clone();
                     i.fields.push_unique(key, fdef);
                 }
@@ -1366,7 +1621,7 @@ fn apply_type_extension(
             i.directives.extend(
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned),
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args)),
             );
         }
         (TypeDef::Union(u), ast::TypeExtension::Union(e)) => {
@@ -1386,7 +1641,7 @@ fn apply_type_extension(
             u.directives.extend(
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned),
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args)),
             );
         }
         (TypeDef::Enum(en), ast::TypeExtension::Enum(e)) => {
@@ -1408,7 +1663,7 @@ fn apply_type_extension(
                     } else {
                         v.directives
                             .into_iter()
-                            .map(convert_applied_directive_owned)
+                            .map(|d| convert_applied_directive_owned(d, pending_dir_args))
                             .collect()
                     };
                     let val_name = String::from(v.name.value);
@@ -1427,12 +1682,14 @@ fn apply_type_extension(
             en.directives.extend(
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned),
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args)),
             );
         }
         (TypeDef::InputObject(io), ast::TypeExtension::InputObject(e)) => {
             if e.directives.iter().any(|d| d.name.as_str() == "oneOf") {
-                io.is_one_of = true;
+                errors.push(GraphQLError::new(format!(
+                    "Input Object extension \"{name}\" cannot apply the \"@oneOf\" directive."
+                )));
             }
             for f in e.fields {
                 let fname = f.name.as_str();
@@ -1446,7 +1703,7 @@ fn apply_type_extension(
                         "Input field \"{name}.{fname}\" already exists in the schema."
                     )));
                 } else {
-                    let iv = convert_input_value_owned(f);
+                    let iv = convert_input_value_owned(f, pending_dir_args);
                     let key = iv.name.clone();
                     io.fields.push_unique(key, iv);
                 }
@@ -1454,7 +1711,7 @@ fn apply_type_extension(
             io.directives.extend(
                 e.directives
                     .into_iter()
-                    .map(convert_applied_directive_owned),
+                    .map(|d| convert_applied_directive_owned(d, pending_dir_args)),
             );
         }
         (existing_ty, _) => {
@@ -1466,14 +1723,17 @@ fn apply_type_extension(
     }
 }
 
-fn convert_input_value_ref(iv: &ast::InputValueDefinition) -> InputValueDef {
+fn convert_input_value_ref<'a>(
+    iv: &'a ast::InputValueDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
+) -> InputValueDef {
     let deprecation = extract_deprecation(&iv.directives);
     let directives = if iv.directives.is_empty() {
         Vec::new()
     } else {
         iv.directives
             .iter()
-            .map(convert_applied_directive)
+            .map(|d| convert_applied_directive(d, pending_dir_args))
             .collect()
     };
     InputValueDef {
@@ -1487,9 +1747,10 @@ fn convert_input_value_ref(iv: &ast::InputValueDefinition) -> InputValueDef {
     }
 }
 
-fn convert_field_ref(
+fn convert_field_ref<'a>(
     parent_name: &str,
-    f: &ast::FieldDefinition,
+    f: &'a ast::FieldDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
     errors: &mut Vec<GraphQLError>,
 ) -> FieldDef {
     let mut arguments = OrderedMap::with_capacity(f.arguments.len());
@@ -1508,7 +1769,7 @@ fn convert_field_ref(
             )));
             continue;
         }
-        let iv = convert_input_value_ref(arg);
+        let iv = convert_input_value_ref(arg, pending_dir_args);
         let key = iv.name.clone();
         arguments.push_unique(key, iv);
     }
@@ -1516,7 +1777,10 @@ fn convert_field_ref(
     let directives = if f.directives.is_empty() {
         Vec::new()
     } else {
-        f.directives.iter().map(convert_applied_directive).collect()
+        f.directives
+            .iter()
+            .map(|d| convert_applied_directive(d, pending_dir_args))
+            .collect()
     };
     FieldDef {
         name: f.name.as_str().to_owned(),
@@ -1529,14 +1793,21 @@ fn convert_field_ref(
 }
 
 #[allow(clippy::too_many_lines)]
-fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>) -> TypeDef {
+fn convert_type_def_ref<'a>(
+    td: &'a ast::TypeDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
+    errors: &mut Vec<GraphQLError>,
+) -> TypeDef {
     match td {
         ast::TypeDefinition::Scalar(s) => {
             let specified_by_url = extract_specified_by_url(&s.directives);
             let directives = if s.directives.is_empty() {
                 Vec::new()
             } else {
-                s.directives.iter().map(convert_applied_directive).collect()
+                s.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args))
+                    .collect()
             };
             TypeDef::Scalar(ScalarType {
                 name: s.name.as_str().to_owned(),
@@ -1562,7 +1833,7 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
                     )));
                     continue;
                 }
-                let fdef = convert_field_ref(oname, f, errors);
+                let fdef = convert_field_ref(oname, f, pending_dir_args, errors);
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
@@ -1585,7 +1856,10 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
             let directives = if o.directives.is_empty() {
                 Vec::new()
             } else {
-                o.directives.iter().map(convert_applied_directive).collect()
+                o.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args))
+                    .collect()
             };
             TypeDef::Object(ObjectType {
                 name: oname.to_owned(),
@@ -1611,7 +1885,7 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
                     )));
                     continue;
                 }
-                let fdef = convert_field_ref(iname, f, errors);
+                let fdef = convert_field_ref(iname, f, pending_dir_args, errors);
                 let key = fdef.name.clone();
                 fields.push_unique(key, fdef);
             }
@@ -1640,7 +1914,10 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
             let directives = if i.directives.is_empty() {
                 Vec::new()
             } else {
-                i.directives.iter().map(convert_applied_directive).collect()
+                i.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args))
+                    .collect()
             };
             TypeDef::Interface(InterfaceType {
                 name: iname.to_owned(),
@@ -1674,7 +1951,10 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
             let directives = if u.directives.is_empty() {
                 Vec::new()
             } else {
-                u.directives.iter().map(convert_applied_directive).collect()
+                u.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args))
+                    .collect()
             };
             TypeDef::Union(UnionType {
                 name: uname.to_owned(),
@@ -1703,7 +1983,10 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
                 let directives = if v.directives.is_empty() {
                     Vec::new()
                 } else {
-                    v.directives.iter().map(convert_applied_directive).collect()
+                    v.directives
+                        .iter()
+                        .map(|d| convert_applied_directive(d, pending_dir_args))
+                        .collect()
                 };
                 let name = vname.to_owned();
                 let key = name.clone();
@@ -1720,7 +2003,10 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
             let directives = if e.directives.is_empty() {
                 Vec::new()
             } else {
-                e.directives.iter().map(convert_applied_directive).collect()
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args))
+                    .collect()
             };
             TypeDef::Enum(EnumType {
                 name: ename.to_owned(),
@@ -1745,7 +2031,7 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
                     )));
                     continue;
                 }
-                let iv = convert_input_value_ref(f);
+                let iv = convert_input_value_ref(f, pending_dir_args);
                 let key = iv.name.clone();
                 fields.push_unique(key, iv);
             }
@@ -1755,7 +2041,7 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
             } else {
                 io.directives
                     .iter()
-                    .map(convert_applied_directive)
+                    .map(|d| convert_applied_directive(d, pending_dir_args))
                     .collect()
             };
             TypeDef::InputObject(InputObjectType {
@@ -1769,8 +2055,9 @@ fn convert_type_def_ref(td: &ast::TypeDefinition, errors: &mut Vec<GraphQLError>
     }
 }
 
-fn convert_directive_def_ref(
-    dd: &ast::DirectiveDefinition,
+fn convert_directive_def_ref<'a>(
+    dd: &'a ast::DirectiveDefinition,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
     errors: &mut Vec<GraphQLError>,
 ) -> DirectiveDef {
     let dname = dd.name.as_str();
@@ -1788,23 +2075,35 @@ fn convert_directive_def_ref(
             )));
             continue;
         }
-        let iv = convert_input_value_ref(arg);
+        let iv = convert_input_value_ref(arg, pending_dir_args);
         let key = iv.name.clone();
         arguments.push_unique(key, iv);
     }
+    let deprecation = extract_deprecation(&dd.directives);
+    let directives = if dd.directives.is_empty() {
+        Vec::new()
+    } else {
+        dd.directives
+            .iter()
+            .map(|d| convert_applied_directive(d, pending_dir_args))
+            .collect()
+    };
     DirectiveDef {
         name: dname.to_owned(),
         description: dd.description.as_ref().map(|d| d.value.as_str().to_owned()),
         arguments,
         is_repeatable: dd.repeatable,
         locations: dd.locations.iter().map(|l| l.kind).collect(),
+        deprecation,
+        directives,
     }
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_type_extension_ref(
+fn apply_type_extension_ref<'a>(
     types: &mut OrderedMap<String, TypeDef>,
-    ext: &ast::TypeExtension,
+    ext: &'a ast::TypeExtension,
+    pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
     errors: &mut Vec<GraphQLError>,
 ) {
     let name = ext.name().as_str();
@@ -1817,11 +2116,14 @@ fn apply_type_extension_ref(
 
     match (existing, ext) {
         (TypeDef::Scalar(s), ast::TypeExtension::Scalar(e)) => {
-            if s.specified_by_url.is_none() {
+            if !is_builtin_scalar(&s.name) && s.specified_by_url.is_none() {
                 s.specified_by_url = extract_specified_by_url(&e.directives);
             }
-            s.directives
-                .extend(e.directives.iter().map(convert_applied_directive));
+            s.directives.extend(
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args)),
+            );
         }
         (TypeDef::Object(o), ast::TypeExtension::Object(e)) => {
             for iface in &e.interfaces {
@@ -1846,13 +2148,16 @@ fn apply_type_extension_ref(
                         "Field \"{name}.{fname}\" already exists in the schema. It cannot also be defined in this type extension."
                     )));
                 } else {
-                    let fdef = convert_field_ref(name, f, errors);
+                    let fdef = convert_field_ref(name, f, pending_dir_args, errors);
                     let key = fdef.name.clone();
                     o.fields.push_unique(key, fdef);
                 }
             }
-            o.directives
-                .extend(e.directives.iter().map(convert_applied_directive));
+            o.directives.extend(
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args)),
+            );
         }
         (TypeDef::Interface(i), ast::TypeExtension::Interface(e)) => {
             for iface in &e.interfaces {
@@ -1877,13 +2182,16 @@ fn apply_type_extension_ref(
                         "Field \"{name}.{fname}\" already exists in the schema."
                     )));
                 } else {
-                    let fdef = convert_field_ref(name, f, errors);
+                    let fdef = convert_field_ref(name, f, pending_dir_args, errors);
                     let key = fdef.name.clone();
                     i.fields.push_unique(key, fdef);
                 }
             }
-            i.directives
-                .extend(e.directives.iter().map(convert_applied_directive));
+            i.directives.extend(
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args)),
+            );
         }
         (TypeDef::Union(u), ast::TypeExtension::Union(e)) => {
             for m in &e.member_types {
@@ -1899,8 +2207,11 @@ fn apply_type_extension_ref(
                     u.possible_types.push(mname.to_owned());
                 }
             }
-            u.directives
-                .extend(e.directives.iter().map(convert_applied_directive));
+            u.directives.extend(
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args)),
+            );
         }
         (TypeDef::Enum(en), ast::TypeExtension::Enum(e)) => {
             for v in &e.values {
@@ -1919,7 +2230,10 @@ fn apply_type_extension_ref(
                     let directives = if v.directives.is_empty() {
                         Vec::new()
                     } else {
-                        v.directives.iter().map(convert_applied_directive).collect()
+                        v.directives
+                            .iter()
+                            .map(|d| convert_applied_directive(d, pending_dir_args))
+                            .collect()
                     };
                     let val_name = vname.to_owned();
                     let key = val_name.clone();
@@ -1937,12 +2251,17 @@ fn apply_type_extension_ref(
                     );
                 }
             }
-            en.directives
-                .extend(e.directives.iter().map(convert_applied_directive));
+            en.directives.extend(
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args)),
+            );
         }
         (TypeDef::InputObject(io), ast::TypeExtension::InputObject(e)) => {
             if e.directives.iter().any(|d| d.name.as_str() == "oneOf") {
-                io.is_one_of = true;
+                errors.push(GraphQLError::new(format!(
+                    "Input Object extension \"{name}\" cannot apply the \"@oneOf\" directive."
+                )));
             }
             for f in &e.fields {
                 let fname = f.name.as_str();
@@ -1956,13 +2275,16 @@ fn apply_type_extension_ref(
                         "Input field \"{name}.{fname}\" already exists in the schema."
                     )));
                 } else {
-                    let iv = convert_input_value_ref(f);
+                    let iv = convert_input_value_ref(f, pending_dir_args);
                     let key = iv.name.clone();
                     io.fields.push_unique(key, iv);
                 }
             }
-            io.directives
-                .extend(e.directives.iter().map(convert_applied_directive));
+            io.directives.extend(
+                e.directives
+                    .iter()
+                    .map(|d| convert_applied_directive(d, pending_dir_args)),
+            );
         }
         (existing_ty, _) => {
             errors.push(GraphQLError::new(format!(
@@ -2286,9 +2608,14 @@ fn coerce_schema_defaults(schema: &mut Schema, errors: &mut Vec<GraphQLError>) {
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_lines)]
-fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
+fn validate_schema(
+    schema: &Schema,
+    pending_dir_args: &[PendingDirectiveArgs<'_>],
+    errors: &mut Vec<GraphQLError>,
+) {
     // 1. Validate root operation types.
-    match schema.type_def(schema.query_type_name()) {
+    let query_name = schema.query_type_name();
+    match schema.type_def(query_name) {
         Some(TypeDef::Object(_)) => {}
         Some(other) => errors.push(GraphQLError::new(format!(
             "Query root type must be Object type, it cannot be {} \"{}\".",
@@ -2296,12 +2623,16 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
             other.name()
         ))),
         None => errors.push(GraphQLError::new(format!(
-            "Query root type \"{}\" is not defined in the schema.",
-            schema.query_type_name()
+            "Query root type \"{query_name}\" is not defined in the schema."
         ))),
     }
 
     if let Some(mname) = schema.mutation_type_name() {
+        if mname == query_name {
+            errors.push(GraphQLError::new(format!(
+                "Schema root types must be unique; query and mutation root types cannot both be \"{mname}\"."
+            )));
+        }
         match schema.type_def(mname) {
             Some(TypeDef::Object(_)) => {}
             Some(other) => errors.push(GraphQLError::new(format!(
@@ -2315,6 +2646,16 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
     }
 
     if let Some(sname) = schema.subscription_type_name() {
+        if sname == query_name {
+            errors.push(GraphQLError::new(format!(
+                "Schema root types must be unique; query and subscription root types cannot both be \"{sname}\"."
+            )));
+        }
+        if schema.mutation_type_name() == Some(sname) {
+            errors.push(GraphQLError::new(format!(
+                "Schema root types must be unique; mutation and subscription root types cannot both be \"{sname}\"."
+            )));
+        }
         match schema.type_def(sname) {
             Some(TypeDef::Object(_)) => {}
             Some(other) => errors.push(GraphQLError::new(format!(
@@ -2327,6 +2668,13 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
         }
     }
 
+    validate_applied_directives(
+        schema,
+        schema.applied_directives(),
+        ast::DirectiveLocationKind::Schema,
+        errors,
+    );
+
     // 2. Validate directive definitions.
     for (dname, dir) in schema.directives() {
         if dir.locations.is_empty() {
@@ -2334,6 +2682,12 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                 "Directive \"@{dname}\" must define one or more locations."
             )));
         }
+        validate_applied_directives(
+            schema,
+            &dir.directives,
+            ast::DirectiveLocationKind::DirectiveDefinition,
+            errors,
+        );
         for (aname, arg) in &dir.arguments {
             validate_input_type_ref(schema, &arg.ty, || format!("@{dname}({aname}:)"), errors);
             validate_deprecated_input_value(
@@ -2341,17 +2695,45 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                 arg,
                 errors,
             );
+            validate_applied_directives(
+                schema,
+                &arg.directives,
+                ast::DirectiveLocationKind::ArgumentDefinition,
+                errors,
+            );
         }
     }
+    validate_directive_cycles(schema, errors);
 
-    // 3. Validate all user-defined types.
+    // 3. Validate all user-defined types (and built-in scalar extensions).
     for (tname, ty) in schema.types() {
         if is_introspection_type(tname) {
             continue;
         }
         match ty {
-            TypeDef::Scalar(_) => {}
+            TypeDef::Scalar(s) => {
+                validate_applied_directives(
+                    schema,
+                    &s.directives,
+                    ast::DirectiveLocationKind::Scalar,
+                    errors,
+                );
+                if is_builtin_scalar(tname)
+                    && (s.specified_by_url.is_some()
+                        || s.directives.iter().any(|d| d.name == "specifiedBy"))
+                {
+                    errors.push(GraphQLError::new(format!(
+                        "Built-in scalar \"{tname}\" cannot have a \"@specifiedBy\" directive."
+                    )));
+                }
+            }
             TypeDef::Object(o) => {
+                validate_applied_directives(
+                    schema,
+                    &o.directives,
+                    ast::DirectiveLocationKind::Object,
+                    errors,
+                );
                 if o.fields.is_empty() {
                     errors.push(GraphQLError::new(format!(
                         "Type \"{tname}\" must define one or more fields."
@@ -2368,6 +2750,12 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                 );
             }
             TypeDef::Interface(i) => {
+                validate_applied_directives(
+                    schema,
+                    &i.directives,
+                    ast::DirectiveLocationKind::Interface,
+                    errors,
+                );
                 if i.fields.is_empty() {
                     errors.push(GraphQLError::new(format!(
                         "Interface type \"{tname}\" must define one or more fields."
@@ -2384,6 +2772,12 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                 );
             }
             TypeDef::Union(u) => {
+                validate_applied_directives(
+                    schema,
+                    &u.directives,
+                    ast::DirectiveLocationKind::Union,
+                    errors,
+                );
                 if u.possible_types.is_empty() {
                     errors.push(GraphQLError::new(format!(
                         "Union type \"{tname}\" must define one or more member types."
@@ -2402,13 +2796,33 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                 }
             }
             TypeDef::Enum(e) => {
+                validate_applied_directives(
+                    schema,
+                    &e.directives,
+                    ast::DirectiveLocationKind::Enum,
+                    errors,
+                );
                 if e.values.is_empty() {
                     errors.push(GraphQLError::new(format!(
                         "Enum type \"{tname}\" must define one or more values."
                     )));
                 }
+                for ev in e.values.values() {
+                    validate_applied_directives(
+                        schema,
+                        &ev.directives,
+                        ast::DirectiveLocationKind::EnumValue,
+                        errors,
+                    );
+                }
             }
             TypeDef::InputObject(io) => {
+                validate_applied_directives(
+                    schema,
+                    &io.directives,
+                    ast::DirectiveLocationKind::InputObject,
+                    errors,
+                );
                 if io.fields.is_empty() {
                     errors.push(GraphQLError::new(format!(
                         "Input Object type \"{tname}\" must define one or more fields."
@@ -2424,6 +2838,12 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
                     validate_deprecated_input_value(
                         || format!("input field \"{tname}.{fname}\""),
                         field,
+                        errors,
+                    );
+                    validate_applied_directives(
+                        schema,
+                        &field.directives,
+                        ast::DirectiveLocationKind::InputFieldDefinition,
                         errors,
                     );
                     if io.is_one_of {
@@ -2443,8 +2863,302 @@ fn validate_schema(schema: &Schema, errors: &mut Vec<GraphQLError>) {
         }
     }
 
-    // 4. Detect non-null input object cycles (e.g. `input A { a: A! }`).
+    // 4. Validate arguments of applied directives in the schema.
+    validate_pending_directive_args(schema, pending_dir_args, errors);
+
+    // 5. Detect unbreakable input object cycles (both non-null and `@oneOf`).
     validate_input_object_cycles(schema, errors);
+}
+
+fn validate_applied_directives(
+    schema: &Schema,
+    directives: &[AppliedDirective],
+    location: ast::DirectiveLocationKind,
+    errors: &mut Vec<GraphQLError>,
+) {
+    if directives.is_empty() {
+        return;
+    }
+    for (idx, applied) in directives.iter().enumerate() {
+        let Some(def) = schema.directive(&applied.name) else {
+            errors.push(GraphQLError::new(format!(
+                "Unknown directive \"@{}\".",
+                applied.name
+            )));
+            continue;
+        };
+        if !def.locations.contains(&location) {
+            errors.push(GraphQLError::new(format!(
+                "Directive \"@{}\" may not be used on {location}.",
+                applied.name
+            )));
+        }
+        if !def.is_repeatable
+            && directives[..idx]
+                .iter()
+                .any(|prev| prev.name == applied.name)
+        {
+            errors.push(GraphQLError::new(format!(
+                "The directive \"@{}\" can only be used once at this location.",
+                applied.name
+            )));
+        }
+    }
+}
+
+fn validate_pending_directive_args(
+    schema: &Schema,
+    pending_dir_args: &[PendingDirectiveArgs<'_>],
+    errors: &mut Vec<GraphQLError>,
+) {
+    if pending_dir_args.is_empty() {
+        return;
+    }
+    let empty_vars = OrderedMap::new();
+    for entry in pending_dir_args {
+        let dname = entry.directive_name.as_str();
+        let Some(def) = schema.directive(dname) else {
+            continue;
+        };
+        match &entry.arguments {
+            PendingArgValues::AstBorrowed(args) => {
+                validate_ast_directive_args(schema, dname, def, args, &empty_vars, errors);
+            }
+            PendingArgValues::AstOwned(args) => {
+                validate_ast_directive_args(schema, dname, def, args, &empty_vars, errors);
+            }
+            PendingArgValues::Programmatic(args) => {
+                for (aname, val) in args {
+                    let Some(arg_def) = def.arguments.get(aname) else {
+                        errors.push(GraphQLError::new(format!(
+                            "Unknown argument \"{aname}\" on directive \"@{dname}\"."
+                        )));
+                        continue;
+                    };
+                    let path = format!("@{dname}({aname}:)");
+                    if let Err(errs) = coerce_input_value(schema, val, &arg_def.ty, &path) {
+                        errors.push(GraphQLError::new(format!(
+                            "Invalid argument \"{aname}\" on directive \"@{dname}\": {}",
+                            errs.join("; ")
+                        )));
+                    }
+                }
+                for (def_arg_name, arg_def) in &def.arguments {
+                    if arg_def.ty.is_non_null()
+                        && arg_def.default_value.is_none()
+                        && arg_def.default_value_ast.is_none()
+                        && !args.contains_key(def_arg_name)
+                    {
+                        errors.push(GraphQLError::new(format!(
+                            "Directive \"@{dname}\" argument \"{def_arg_name}\" of type \"{}\" is required, but it was not provided.",
+                            arg_def.ty
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_ast_directive_args(
+    schema: &Schema,
+    dname: &str,
+    def: &DirectiveDef,
+    args: &[ast::Argument],
+    empty_vars: &OrderedMap<String, Value>,
+    errors: &mut Vec<GraphQLError>,
+) {
+    for (idx, arg) in args.iter().enumerate() {
+        let aname = arg.name.as_str();
+        if args[..idx].iter().any(|prev| prev.name.as_str() == aname) {
+            errors.push(GraphQLError::new(format!(
+                "There can be only one argument named \"{aname}\" on directive \"@{dname}\"."
+            )));
+            continue;
+        }
+        let Some(arg_def) = def.arguments.get(aname) else {
+            errors.push(GraphQLError::new(format!(
+                "Unknown argument \"{aname}\" on directive \"@{dname}\"."
+            )));
+            continue;
+        };
+        if let Err(msg) = coerce_ast_value(schema, &arg.value, &arg_def.ty, empty_vars) {
+            errors.push(GraphQLError::new(format!(
+                "Invalid argument \"{aname}\" on directive \"@{dname}\": {msg}"
+            )));
+        }
+    }
+    for (def_arg_name, arg_def) in &def.arguments {
+        if arg_def.ty.is_non_null()
+            && arg_def.default_value.is_none()
+            && arg_def.default_value_ast.is_none()
+            && !args.iter().any(|a| a.name.as_str() == def_arg_name)
+        {
+            errors.push(GraphQLError::new(format!(
+                "Directive \"@{dname}\" argument \"{def_arg_name}\" of type \"{}\" is required, but it was not provided.",
+                arg_def.ty
+            )));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DirectiveRefNode<'a> {
+    Directive(&'a str),
+    Type(&'a str),
+}
+
+fn visit_directive_refs<'a>(dir: &'a DirectiveDef, mut f: impl FnMut(DirectiveRefNode<'a>)) {
+    for applied in &dir.directives {
+        f(DirectiveRefNode::Directive(applied.name.as_str()));
+    }
+    for arg in dir.arguments.values() {
+        f(DirectiveRefNode::Type(arg.ty.type_name()));
+        for applied in &arg.directives {
+            f(DirectiveRefNode::Directive(applied.name.as_str()));
+        }
+    }
+}
+
+fn visit_node_refs<'a>(
+    schema: &'a Schema,
+    node: DirectiveRefNode<'a>,
+    mut f: impl FnMut(DirectiveRefNode<'a>),
+) {
+    match node {
+        DirectiveRefNode::Directive(dname) => {
+            if let Some(dir) = schema.directive(dname) {
+                visit_directive_refs(dir, f);
+            }
+        }
+        DirectiveRefNode::Type(tname) => {
+            let Some(ty) = schema.type_def(tname) else {
+                return;
+            };
+            match ty {
+                TypeDef::Scalar(s) => {
+                    for applied in &s.directives {
+                        f(DirectiveRefNode::Directive(applied.name.as_str()));
+                    }
+                }
+                TypeDef::Object(o) => {
+                    for applied in &o.directives {
+                        f(DirectiveRefNode::Directive(applied.name.as_str()));
+                    }
+                    for iface in &o.interfaces {
+                        f(DirectiveRefNode::Type(iface.as_str()));
+                    }
+                    for field in o.fields.values() {
+                        f(DirectiveRefNode::Type(field.ty.type_name()));
+                        for applied in &field.directives {
+                            f(DirectiveRefNode::Directive(applied.name.as_str()));
+                        }
+                        for arg in field.arguments.values() {
+                            f(DirectiveRefNode::Type(arg.ty.type_name()));
+                            for applied in &arg.directives {
+                                f(DirectiveRefNode::Directive(applied.name.as_str()));
+                            }
+                        }
+                    }
+                }
+                TypeDef::Interface(i) => {
+                    for applied in &i.directives {
+                        f(DirectiveRefNode::Directive(applied.name.as_str()));
+                    }
+                    for iface in &i.interfaces {
+                        f(DirectiveRefNode::Type(iface.as_str()));
+                    }
+                    for field in i.fields.values() {
+                        f(DirectiveRefNode::Type(field.ty.type_name()));
+                        for applied in &field.directives {
+                            f(DirectiveRefNode::Directive(applied.name.as_str()));
+                        }
+                        for arg in field.arguments.values() {
+                            f(DirectiveRefNode::Type(arg.ty.type_name()));
+                            for applied in &arg.directives {
+                                f(DirectiveRefNode::Directive(applied.name.as_str()));
+                            }
+                        }
+                    }
+                }
+                TypeDef::Union(u) => {
+                    for applied in &u.directives {
+                        f(DirectiveRefNode::Directive(applied.name.as_str()));
+                    }
+                    for member in &u.possible_types {
+                        f(DirectiveRefNode::Type(member.as_str()));
+                    }
+                }
+                TypeDef::Enum(e) => {
+                    for applied in &e.directives {
+                        f(DirectiveRefNode::Directive(applied.name.as_str()));
+                    }
+                    for ev in e.values.values() {
+                        for applied in &ev.directives {
+                            f(DirectiveRefNode::Directive(applied.name.as_str()));
+                        }
+                    }
+                }
+                TypeDef::InputObject(io) => {
+                    for applied in &io.directives {
+                        f(DirectiveRefNode::Directive(applied.name.as_str()));
+                    }
+                    for field in io.fields.values() {
+                        f(DirectiveRefNode::Type(field.ty.type_name()));
+                        for applied in &field.directives {
+                            f(DirectiveRefNode::Directive(applied.name.as_str()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn validate_directive_cycles(schema: &Schema, errors: &mut Vec<GraphQLError>) {
+    for (dname, dir) in schema.directives() {
+        let dname_str = dname.as_str();
+        // Fast skip: a directive with no applied directives on itself or its arguments
+        // and whose argument types are all built-in scalars with no applied directives
+        // cannot reach itself.
+        let has_direct_self = dir.directives.iter().any(|d| d.name == dname_str)
+            || dir
+                .arguments
+                .values()
+                .any(|a| a.directives.iter().any(|d| d.name == dname_str));
+        if has_direct_self {
+            errors.push(GraphQLError::new(format!(
+                "Directive \"@{dname_str}\" cannot reference itself directly."
+            )));
+        }
+
+        let target = DirectiveRefNode::Directive(dname_str);
+        let mut stack: Vec<DirectiveRefNode<'_>> = Vec::new();
+        let mut visited: HashSet<DirectiveRefNode<'_>> = HashSet::new();
+
+        visit_directive_refs(dir, |neighbor| {
+            if neighbor != target && visited.insert(neighbor) {
+                stack.push(neighbor);
+            }
+        });
+
+        while let Some(node) = stack.pop() {
+            let mut found_cycle = false;
+            visit_node_refs(schema, node, |neighbor| {
+                if neighbor == target {
+                    found_cycle = true;
+                } else if visited.insert(neighbor) {
+                    stack.push(neighbor);
+                }
+            });
+            if found_cycle {
+                errors.push(GraphQLError::new(format!(
+                    "Directive \"@{dname_str}\" cannot reference itself indirectly."
+                )));
+                break;
+            }
+        }
+    }
 }
 
 fn validate_deprecated_input_value(
@@ -2517,6 +3231,12 @@ fn validate_output_fields(
             || format!("{owner_name}.{fname}"),
             errors,
         );
+        validate_applied_directives(
+            schema,
+            &field.directives,
+            ast::DirectiveLocationKind::FieldDefinition,
+            errors,
+        );
         for (aname, arg) in &field.arguments {
             validate_input_type_ref(
                 schema,
@@ -2527,6 +3247,12 @@ fn validate_output_fields(
             validate_deprecated_input_value(
                 || format!("argument \"{owner_name}.{fname}({aname}:)\""),
                 arg,
+                errors,
+            );
+            validate_applied_directives(
+                schema,
+                &arg.directives,
+                ast::DirectiveLocationKind::ArgumentDefinition,
                 errors,
             );
         }
@@ -2607,6 +3333,13 @@ fn validate_implemented_interfaces(
                 )));
             }
 
+            if impl_field.deprecation.is_some() && ifield.deprecation.is_none() {
+                errors.push(GraphQLError::new(format!(
+                    "{} field \"{type_name}.{ifield_name}\" cannot be deprecated because interface field \"{iface_name}.{ifield_name}\" is not deprecated.",
+                    if is_interface { "Interface" } else { "Object" }
+                )));
+            }
+
             // Every interface argument must exist with identical type.
             for (iarg_name, iarg) in &ifield.arguments {
                 let Some(impl_arg) = impl_field.arguments.get(iarg_name) else {
@@ -2647,30 +3380,151 @@ enum CycleVisitState {
     Visited,
 }
 
+fn find_unbreakable_input_objects(schema: &Schema) -> Vec<usize> {
+    let types = schema.types.as_slice();
+    // O(V + E) Horn-SAT fixed point for `InputObjectHasUnbreakableCycle` (GraphQL spec §3.10):
+    // - A regular InputObject is inhabited iff every Non-Null non-List InputObject field is inhabited.
+    // - A `@oneOf` InputObject is inhabited iff at least one field is non-InputObject/List or an inhabited InputObject.
+    // An InputObject has an unbreakable cycle iff it is not inhabited in the least fixed point.
+    let mut remaining_deps = vec![0usize; types.len()];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); types.len()];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut seen_targets: Vec<usize> = Vec::new();
+
+    for (idx, (_, ty)) in types.iter().enumerate() {
+        let TypeDef::InputObject(io) = ty else {
+            continue;
+        };
+        if io.fields.is_empty() {
+            // Empty input objects are already reported by `INPUT_FIELDS_DEFINED`.
+            continue;
+        }
+        seen_targets.clear();
+        if io.is_one_of {
+            let mut immediately_inhabited = false;
+            for (_, field) in &io.fields {
+                if let TypeRef::Named(target_name) = field.ty.nullable_type()
+                    && let Some((target_idx, TypeDef::InputObject(_))) =
+                        schema.types.get_full(target_name)
+                {
+                    if !seen_targets.contains(&target_idx) {
+                        seen_targets.push(target_idx);
+                        dependents[target_idx].push(idx);
+                    }
+                } else {
+                    immediately_inhabited = true;
+                    break;
+                }
+            }
+            if immediately_inhabited {
+                queue.push(idx);
+            } else {
+                remaining_deps[idx] = 1;
+            }
+        } else {
+            for (_, field) in &io.fields {
+                if let TypeRef::NonNull(inner) = &field.ty
+                    && let TypeRef::Named(target_name) = inner.as_ref()
+                    && let Some((target_idx, TypeDef::InputObject(_))) =
+                        schema.types.get_full(target_name)
+                    && !seen_targets.contains(&target_idx)
+                {
+                    seen_targets.push(target_idx);
+                    dependents[target_idx].push(idx);
+                    remaining_deps[idx] += 1;
+                }
+            }
+            if remaining_deps[idx] == 0 {
+                queue.push(idx);
+            }
+        }
+    }
+
+    while let Some(v) = queue.pop() {
+        for &u in &dependents[v] {
+            if remaining_deps[u] > 0 {
+                remaining_deps[u] -= 1;
+                if remaining_deps[u] == 0 {
+                    queue.push(u);
+                }
+            }
+        }
+    }
+
+    remaining_deps
+}
+
 fn validate_input_object_cycles(schema: &Schema, errors: &mut Vec<GraphQLError>) {
     let types = schema.types.as_slice();
-    // Fast check: skip allocating DFS state if no InputObject has a direct
-    // non-null reference to another InputObject.
-    let has_non_null_input_edge = types.iter().any(|(_, ty)| {
+    // Fast check: skip allocating state if no InputObject references another InputObject
+    // via a Non-Null field (regular) or any non-List field (`@oneOf`).
+    let has_candidate_edge = types.iter().any(|(_, ty)| {
         let TypeDef::InputObject(io) = ty else {
             return false;
         };
-        io.fields.as_slice().iter().any(|(_, field)| {
-            matches!(&field.ty, TypeRef::NonNull(inner) if matches!(inner.as_ref(), TypeRef::Named(target) if matches!(schema.type_def(target), Some(TypeDef::InputObject(_)))))
-        })
+        if io.is_one_of {
+            io.fields.as_slice().iter().any(|(_, field)| {
+                matches!(
+                    field.ty.nullable_type(),
+                    TypeRef::Named(target)
+                        if matches!(schema.type_def(target), Some(TypeDef::InputObject(_)))
+                )
+            })
+        } else {
+            io.fields.as_slice().iter().any(|(_, field)| {
+                matches!(
+                    &field.ty,
+                    TypeRef::NonNull(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            TypeRef::Named(target)
+                                if matches!(schema.type_def(target), Some(TypeDef::InputObject(_)))
+                        )
+                )
+            })
+        }
     });
-    if !has_non_null_input_edge {
+    if !has_candidate_edge {
         return;
     }
 
+    let remaining_deps = find_unbreakable_input_objects(schema);
+    if remaining_deps.iter().all(|&d| d == 0) {
+        return;
+    }
+
+    // First report pure non-null cycles with the detailed field-chain diagnostic.
     let mut state = vec![CycleVisitState::Unvisited; types.len()];
-    let mut path: Vec<(&str, &str)> = Vec::new();
+    let mut path: Vec<(usize, &str, &str)> = Vec::new();
+    let mut reported = vec![false; types.len()];
 
     for (idx, (_, ty)) in types.iter().enumerate() {
         if let TypeDef::InputObject(io) = ty
+            && remaining_deps[idx] > 0
             && matches!(state[idx], CycleVisitState::Unvisited)
         {
-            detect_input_cycle(schema, idx, io, &mut state, &mut path, errors);
+            detect_input_cycle(
+                schema,
+                idx,
+                io,
+                &mut state,
+                &mut path,
+                &mut reported,
+                errors,
+            );
+        }
+    }
+
+    // Report any remaining unbreakable cycles (such as those involving `@oneOf`).
+    for (idx, (_, ty)) in types.iter().enumerate() {
+        if let TypeDef::InputObject(io) = ty
+            && remaining_deps[idx] > 0
+            && !reported[idx]
+        {
+            errors.push(GraphQLError::new(format!(
+                "Input Object \"{}\" cannot reference itself in an unbreakable cycle.",
+                io.name
+            )));
         }
     }
 }
@@ -2680,25 +3534,30 @@ fn detect_input_cycle<'a>(
     type_idx: usize,
     io: &'a InputObjectType,
     state: &mut [CycleVisitState],
-    path: &mut Vec<(&'a str, &'a str)>,
+    path: &mut Vec<(usize, &'a str, &'a str)>,
+    reported: &mut [bool],
     errors: &mut Vec<GraphQLError>,
 ) {
     let name = io.name.as_str();
     state[type_idx] = CycleVisitState::Visiting(path.len());
 
     for (fname, field) in &io.fields {
-        // Only direct non-null references (`T!`, NOT `[T!]!`) create unbreakable cycles.
+        // Only direct non-null references (`T!`, NOT `[T!]!`) create pure non-null cycles.
         if let TypeRef::NonNull(inner) = &field.ty
             && let TypeRef::Named(target_name) = inner.as_ref()
             && let Some((target_idx, TypeDef::InputObject(target_io))) =
                 schema.types.get_full(target_name)
         {
-            path.push((name, fname.as_str()));
+            path.push((type_idx, name, fname.as_str()));
             match state[target_idx] {
                 CycleVisitState::Visiting(cycle_start) => {
+                    for &(idx, _, _) in &path[cycle_start..] {
+                        reported[idx] = true;
+                    }
+                    reported[target_idx] = true;
                     let cycle_str = path[cycle_start..]
                         .iter()
-                        .map(|(t, f)| format!("{t}.{f}"))
+                        .map(|(_, t, f)| format!("{t}.{f}"))
                         .collect::<Vec<_>>()
                         .join(" -> ");
                     errors.push(GraphQLError::new(format!(
@@ -2708,7 +3567,9 @@ fn detect_input_cycle<'a>(
                 }
                 CycleVisitState::Visited => {}
                 CycleVisitState::Unvisited => {
-                    detect_input_cycle(schema, target_idx, target_io, state, path, errors);
+                    detect_input_cycle(
+                        schema, target_idx, target_io, state, path, reported, errors,
+                    );
                 }
             }
             path.pop();

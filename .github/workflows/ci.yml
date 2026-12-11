@@ -36,7 +36,7 @@ jobs:
           cargo clippy -p artemis-axum --all-targets --features ws -- -D warnings
           cargo clippy -p artemis-axum --all-targets --all-features -- -D warnings
           cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
-          cargo clippy -p artemis-test --all-targets --features axum -- -D warnings
+          cargo clippy -p artemis-test --all-targets --features http -- -D warnings
           cargo clippy -p artemis-test --all-targets --features ws -- -D warnings
 
       # The workspace build unifies `artemis-axum/ws` on (the examples
@@ -73,7 +73,7 @@ jobs:
           cargo test -p artemis-axum --all-features
           cargo test -p artemis-code-first --no-default-features
           cargo test -p artemis-test
-          cargo test -p artemis-test --features axum
+          cargo test -p artemis-test --features http
           cargo test -p artemis-test --features ws
 
       - name: Build documentation
@@ -107,3 +107,38 @@ jobs:
         env:
           RUSTFLAGS: ""
         run: cargo check --workspace --all-targets --all-features
+
+  conformance:
+    name: GraphQL conformance (graphql-tla)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: conformance/graphql-tla/package-lock.json
+
+      - name: Install conformance kit
+        run: npm ci --prefix conformance/graphql-tla
+
+      - name: Build conformance adapter
+        run: cargo build --release -p artemis-conformance-graphql-tla
+
+      - name: Run conformance suite
+        run: ./conformance/graphql-tla/run.sh --no-build --report-dir "$RUNNER_TEMP/graphql-tla-reports"
+
+      - name: Upload conformance reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: graphql-tla-reports
+          path: ${{ runner.temp }}/graphql-tla-reports/*.json
+          if-no-files-found: ignore
