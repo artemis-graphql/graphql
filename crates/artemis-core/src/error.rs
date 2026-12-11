@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use artemis_parser::SourceLocation;
 use artemis_parser::{ParseError, Span};
@@ -323,6 +324,7 @@ impl std::error::Error for SchemaError {}
 #[derive(Debug, Default)]
 pub struct ErrorSink<'s> {
     source: Option<&'s str>,
+    count: AtomicUsize,
     errors: Mutex<Vec<GraphQLError>>,
 }
 
@@ -332,16 +334,16 @@ impl<'s> ErrorSink<'s> {
     pub const fn new(source: Option<&'s str>) -> Self {
         Self {
             source,
+            count: AtomicUsize::new(0),
             errors: Mutex::new(Vec::new()),
         }
     }
 
     /// Record a fully-formed [`GraphQLError`].
     pub fn push(&self, error: GraphQLError) {
-        self.errors
-            .lock()
-            .expect("execution error mutex poisoned")
-            .push(error);
+        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        guard.push(error);
+        self.count.store(guard.len(), Ordering::Release);
     }
 
     /// Record a [`FieldError`] at `path`, located at `span` of the request document.
@@ -358,10 +360,39 @@ impl<'s> ErrorSink<'s> {
 
     /// Number of errors recorded so far.
     pub fn len(&self) -> usize {
-        self.errors
-            .lock()
-            .expect("execution error mutex poisoned")
-            .len()
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// Lock-free error count for same-thread synchronous phase checks.
+    #[inline]
+    pub(crate) fn count_fast(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Drain and return all errors recorded at or after index `from`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn truncate_and_drain(&self, from: usize) -> Vec<GraphQLError> {
+        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        let drained = if from < guard.len() {
+            guard.drain(from..).collect()
+        } else {
+            Vec::new()
+        };
+        self.count.store(guard.len(), Ordering::Release);
+        drained
+    }
+
+    /// Append a batch of previously deferred errors in order.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn extend(&self, errors: Vec<GraphQLError>) {
+        if errors.is_empty() {
+            return;
+        }
+        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        guard.extend(errors);
+        self.count.store(guard.len(), Ordering::Release);
     }
 
     /// Return `true` if no errors were recorded.

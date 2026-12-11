@@ -43,3 +43,17 @@ under `-continue`. Their READMEs give the exact commands.
 The models are small: a few keys, batches, events or operations. Some
 larger bounds were not run to completion. See
 [known limitations](known-limitations.md#verification-limits).
+
+## External specification conformance (`graphql-tla`)
+
+Separately from the internal state-machine models above, Artemis is checked in
+CI against the external `@0no-co/graphql-tla` conformance kit (TLA+ references
+for §2–§7 of the GraphQL specification, September 2026 profile) through the
+unpublished adapter in `conformance/graphql-tla/`. All six covered areas
+(`execution`, `validate`, `parse`, `schema`, `introspect`, `coerce`) run in
+strict mode via `./conformance/graphql-tla/run.sh`. The execution area also
+checks the incremental streams Artemis produces for `@defer` and `@stream`
+against the kit's reference for the incremental delivery proposal
+(graphql-spec#1110). Those two checks are informational in the kit, and
+`run.sh` fails on them itself. See `conformance/graphql-tla/README.md` for the current counts
+and what is not covered.

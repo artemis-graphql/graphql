@@ -353,3 +353,386 @@ fn attaches_custom_scalar_coercer() {
         .build();
     assert!(bad.is_err());
 }
+
+fn assert_valid_both(sdl: &str) {
+    let via_sdl = Schema::from_sdl(sdl);
+    assert!(
+        via_sdl.is_ok(),
+        "Schema::from_sdl unexpectedly rejected valid SDL:\n{sdl}\nerror: {:?}",
+        via_sdl.err()
+    );
+    let doc = artemis_parser::parse_type_system(sdl)
+        .into_result()
+        .expect("parse_type_system");
+    let via_ast = Schema::from_ast(&doc);
+    assert!(
+        via_ast.is_ok(),
+        "Schema::from_ast unexpectedly rejected valid SDL:\n{sdl}\nerror: {:?}",
+        via_ast.err()
+    );
+}
+
+fn assert_invalid_both(sdl: &str, expected_substr: &str) {
+    let err_sdl = Schema::from_sdl(sdl).unwrap_err_or_panic(sdl, "Schema::from_sdl");
+    assert!(
+        err_sdl.to_string().contains(expected_substr),
+        "Schema::from_sdl error did not contain {expected_substr:?}:\nactual: {err_sdl}\nsdl: {sdl}"
+    );
+    let doc = artemis_parser::parse_type_system(sdl)
+        .into_result()
+        .expect("parse_type_system");
+    let err_ast = Schema::from_ast(&doc).unwrap_err_or_panic(sdl, "Schema::from_ast");
+    assert!(
+        err_ast.to_string().contains(expected_substr),
+        "Schema::from_ast error did not contain {expected_substr:?}:\nactual: {err_ast}\nsdl: {sdl}"
+    );
+}
+
+trait ExpectErrExt<E> {
+    fn unwrap_err_or_panic(self, sdl: &str, path: &str) -> E;
+}
+
+impl<T, E> ExpectErrExt<E> for Result<T, E> {
+    fn unwrap_err_or_panic(self, sdl: &str, path: &str) -> E {
+        match self {
+            Ok(_) => panic!("{path} unexpectedly accepted invalid SDL:\n{sdl}"),
+            Err(e) => e,
+        }
+    }
+}
+
+#[test]
+fn rejects_builtin_type_redefinitions() {
+    assert_invalid_both(
+        "enum Boolean { YES NO } type Query { a: Int }",
+        "cannot redefine built-in scalar",
+    );
+    assert_invalid_both(
+        "type Int { a: String } type Query { a: String }",
+        "cannot redefine built-in scalar",
+    );
+    assert_invalid_both(
+        "scalar String type Query { a: Int }",
+        "cannot redefine built-in scalar",
+    );
+    assert_invalid_both(
+        "input ID { a: Int } type Query { f(i: ID): Int }",
+        "cannot redefine built-in scalar",
+    );
+
+    assert_valid_both("enum Bool { YES NO } type Query { a: Int }");
+    assert_valid_both("scalar Str type Query { a: Int }");
+}
+
+#[test]
+fn rejects_duplicate_root_operation_types() {
+    assert_invalid_both(
+        "schema { query: Q mutation: Q } type Q { a: Int }",
+        "root types must be unique",
+    );
+    assert_invalid_both(
+        "schema { query: Q subscription: Q } type Q { a: Int }",
+        "root types must be unique",
+    );
+    assert_invalid_both(
+        "schema { query: Q mutation: M subscription: M } type Q { a: Int } type M { a: Int }",
+        "root types must be unique",
+    );
+    assert_invalid_both(
+        "schema { query: Query } type Query { a: Int } extend schema { mutation: Query }",
+        "root types must be unique",
+    );
+
+    assert_valid_both(
+        "schema { query: Q mutation: M subscription: S } type Q { a: Int } type M { a: Int } type S { a: Int }",
+    );
+    assert_valid_both(
+        "schema { query: Query } type Query { a: Int } type M { a: Int } extend schema { mutation: M }",
+    );
+}
+
+#[test]
+fn rejects_deprecated_implementation_field_when_interface_field_is_not_deprecated() {
+    assert_invalid_both(
+        "interface I { f: Int } type Query implements I { f: Int @deprecated }",
+        "cannot be deprecated because interface field",
+    );
+    assert_invalid_both(
+        "interface J { f: Int } interface I implements J { f: Int @deprecated } type Query implements I & J { f: Int }",
+        "cannot be deprecated because interface field",
+    );
+
+    assert_valid_both(
+        "interface I { f: Int @deprecated } type Query implements I { f: Int @deprecated }",
+    );
+    assert_valid_both("interface I { f: Int @deprecated } type Query implements I { f: Int }");
+}
+
+#[test]
+fn rejects_one_of_on_input_object_extension() {
+    assert_invalid_both(
+        "input In { a: Int } type Query { f(i: In): Int } extend input In @oneOf",
+        "cannot apply the \"@oneOf\" directive",
+    );
+    assert_invalid_both(
+        "input In { a: Int b: String } type Query { f(i: In): Int } extend input In @oneOf { c: Int }",
+        "cannot apply the \"@oneOf\" directive",
+    );
+
+    assert_valid_both(
+        "input In @oneOf { a: Int } type Query { f(i: In): Int } extend input In { b: String }",
+    );
+}
+
+#[test]
+fn rejects_specified_by_on_builtin_scalars() {
+    assert_invalid_both(
+        r#"type Query { a: Int } extend scalar Int @specifiedBy(url: "https://example.com/int")"#,
+        "Built-in scalar \"Int\" cannot have a \"@specifiedBy\" directive",
+    );
+    assert_invalid_both(
+        r#"type Query { a: String } extend scalar String @specifiedBy(url: "https://example.com/string")"#,
+        "Built-in scalar \"String\" cannot have a \"@specifiedBy\" directive",
+    );
+
+    assert_valid_both(
+        r#"scalar Custom type Query { a: Custom } extend scalar Custom @specifiedBy(url: "https://example.com/custom")"#,
+    );
+}
+
+#[test]
+fn rejects_unbreakable_one_of_input_object_cycles() {
+    assert_invalid_both(
+        "input A @oneOf { b: B } input B @oneOf { a: A } type Query { f(a: A): Int }",
+        "unbreakable cycle",
+    );
+    assert_invalid_both(
+        "input First @oneOf { second: Second } input Second { first: First! } type Query { f(e: First): Int }",
+        "unbreakable cycle",
+    );
+    assert_invalid_both(
+        "input A @oneOf { b: B } input B { c: Int } type Query { f(a: A): Int } extend input B { a: A! }",
+        "unbreakable cycle",
+    );
+
+    assert_valid_both(
+        "input A @oneOf { b: B } input B @oneOf { a: [A] } type Query { f(a: A): Int }",
+    );
+    assert_valid_both(
+        "input First @oneOf { second: Second value: String } input Second { first: First! } type Query { f(e: First): Int }",
+    );
+    assert_valid_both(
+        "input A @oneOf { b: B } input B { c: Int } type Query { f(a: A): Int } extend input B { a: A }",
+    );
+}
+
+#[test]
+fn rejects_undefined_directives_in_sdl() {
+    assert_invalid_both(
+        "type Query @undefinedInThisSchema { a: Int }",
+        "Unknown directive \"@undefinedInThisSchema\"",
+    );
+    assert_invalid_both(
+        "type Query { a: Int } extend type Query @undefinedInThisSchema",
+        "Unknown directive \"@undefinedInThisSchema\"",
+    );
+
+    assert_valid_both(
+        "directive @definedInThisSchema on OBJECT type Query @definedInThisSchema { a: Int }",
+    );
+    assert_valid_both("type Query { a: Int @deprecated }");
+}
+
+#[test]
+fn rejects_directives_applied_in_invalid_locations() {
+    assert_invalid_both(
+        "directive @d on FIELD type Query { a: Int @d }",
+        "may not be used on FIELD_DEFINITION",
+    );
+    assert_invalid_both("type Query @oneOf { a: Int }", "may not be used on OBJECT");
+    assert_invalid_both(
+        "directive @d on FIELD directive @e @d on FIELD type Query { a: Int }",
+        "may not be used on DIRECTIVE_DEFINITION",
+    );
+    assert_invalid_both(
+        "directive @d on FIELD directive @e on FIELD type Query { a: Int } extend directive @d @e",
+        "may not be used on DIRECTIVE_DEFINITION",
+    );
+
+    assert_valid_both("directive @d on FIELD_DEFINITION type Query { a: Int @d }");
+    assert_valid_both("directive @d @deprecated on FIELD type Query { a: Int }");
+    assert_valid_both(
+        "directive @d on FIELD directive @e on DIRECTIVE_DEFINITION type Query { a: Int } extend directive @d @e",
+    );
+}
+
+#[test]
+fn rejects_repeated_and_reapplied_non_repeatable_directives() {
+    // Same definition / same extension (DIRECTIVE_NOT_REPEATED)
+    assert_invalid_both(
+        "type Query { a: Int @deprecated @deprecated }",
+        "can only be used once at this location",
+    );
+    assert_invalid_both(
+        "directive @d on OBJECT type Query @d @d { a: Int }",
+        "can only be used once at this location",
+    );
+    assert_invalid_both(
+        "directive @d on OBJECT type Query { a: Int } extend type Query @d @d",
+        "can only be used once at this location",
+    );
+
+    // Reapplied across definition and extension (EXTENSION_DIRECTIVES_NOT_REAPPLIED)
+    assert_invalid_both(
+        "directive @d on OBJECT type Query @d { a: Int } extend type Query @d",
+        "can only be used once at this location",
+    );
+    assert_invalid_both(
+        "directive @d on SCHEMA schema @d { query: Query } type Query { a: Int } extend schema @d",
+        "can only be used once at this location",
+    );
+    assert_invalid_both(
+        "directive @d on OBJECT type Query { a: Int } extend type Query @d extend type Query @d",
+        "can only be used once at this location",
+    );
+
+    // Reapplied on directive extension (DIRECTIVE_EXTENSION_NOT_REAPPLIED)
+    assert_invalid_both(
+        r#"directive @d @deprecated on FIELD type Query { a: Int } extend directive @d @deprecated(reason: "x")"#,
+        "can only be used once at this location",
+    );
+    assert_invalid_both(
+        "directive @e on DIRECTIVE_DEFINITION directive @d on FIELD type Query { a: Int } extend directive @d @e extend directive @d @e",
+        "can only be used once at this location",
+    );
+
+    // Near-misses with repeatable directives
+    assert_valid_both("directive @d repeatable on OBJECT type Query @d @d { a: Int }");
+    assert_valid_both(
+        "directive @d repeatable on OBJECT type Query @d { a: Int } extend type Query @d",
+    );
+    assert_valid_both(
+        "directive @e repeatable on DIRECTIVE_DEFINITION directive @d @e on FIELD type Query { a: Int } extend directive @d @e",
+    );
+}
+
+#[test]
+fn validates_applied_directive_arguments() {
+    assert_invalid_both(
+        "scalar S @specifiedBy type Query { a: S }",
+        "is required, but it was not provided",
+    );
+    assert_invalid_both(
+        "type Query { a: Int @deprecated(reason: null) }",
+        "Invalid argument \"reason\" on directive \"@deprecated\"",
+    );
+    assert_invalid_both(
+        "type Query { a: Int @deprecated(reason: 1) }",
+        "Invalid argument \"reason\" on directive \"@deprecated\"",
+    );
+    assert_invalid_both(
+        r#"type Query { a: Int @deprecated(why: "x") }"#,
+        "Unknown argument \"why\" on directive \"@deprecated\"",
+    );
+    assert_invalid_both(
+        r#"type Query { a: Int @deprecated(reason: "x", reason: "y") }"#,
+        "There can be only one argument named \"reason\" on directive \"@deprecated\"",
+    );
+    assert_invalid_both(
+        "input In { a: Int! } directive @d(x: In) on OBJECT type Query @d(x: {}) { a: Int }",
+        "Invalid argument \"x\" on directive \"@d\"",
+    );
+    assert_invalid_both(
+        r#"enum E { A } directive @d(e: E) on OBJECT type Query @d(e: "A") { a: Int }"#,
+        "Invalid argument \"e\" on directive \"@d\"",
+    );
+
+    assert_valid_both(r#"scalar S @specifiedBy(url: "https://example.com") type Query { a: S }"#);
+    assert_valid_both("type Query { a: Int @deprecated }");
+    assert_valid_both(
+        "input In { a: Int! } directive @d(x: In) on OBJECT type Query @d(x: { a: 1 }) { a: Int }",
+    );
+    assert_valid_both("enum E { A } directive @d(e: E) on OBJECT type Query @d(e: A) { a: Int }");
+}
+
+#[test]
+fn rejects_direct_and_indirect_directive_self_references() {
+    // DIRECTIVE_USES_ITSELF
+    assert_invalid_both(
+        "directive @d @d on DIRECTIVE_DEFINITION type Query { a: Int }",
+        "cannot reference itself directly",
+    );
+    assert_invalid_both(
+        "directive @d(arg: String @d) on ARGUMENT_DEFINITION type Query { a: Int }",
+        "cannot reference itself directly",
+    );
+
+    // DIRECTIVE_REFERENCES_ITSELF_INDIRECTLY
+    assert_invalid_both(
+        "directive @a @b on DIRECTIVE_DEFINITION directive @b @a on DIRECTIVE_DEFINITION type Query { a: Int }",
+        "cannot reference itself indirectly",
+    );
+    assert_invalid_both(
+        "directive @d(a: Int @e) on ARGUMENT_DEFINITION directive @e(b: Int @d) on ARGUMENT_DEFINITION type Query { a: Int }",
+        "cannot reference itself indirectly",
+    );
+    assert_invalid_both(
+        "directive @d(a: In) on INPUT_FIELD_DEFINITION input In { f: Int @d } type Query { a(x: In): Int }",
+        "cannot reference itself indirectly",
+    );
+    assert_invalid_both(
+        "directive @d(arg: Int @e) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION directive @e(arg: X) on ARGUMENT_DEFINITION directive @Y on INPUT_FIELD_DEFINITION input X { a: Y @Y } input Y { b: Int @d } type Query { a: Int }",
+        "cannot reference itself indirectly",
+    );
+
+    // Near-misses
+    assert_valid_both(
+        "directive @a @b on DIRECTIVE_DEFINITION directive @b on DIRECTIVE_DEFINITION type Query { a: Int }",
+    );
+    assert_valid_both(
+        "directive @d(a: In) on INPUT_FIELD_DEFINITION input In { f: Int } type Query { a(x: In): Int }",
+    );
+    assert_valid_both(
+        "directive @d(arg: Int @e) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION directive @e(arg: X) on ARGUMENT_DEFINITION directive @Y on INPUT_FIELD_DEFINITION input X { a: Y @Y } input Y { b: Int } type Query { a: Int }",
+    );
+}
+
+#[test]
+fn validates_directive_extensions() {
+    // DIRECTIVE_EXTENSION_DEFINED
+    assert_invalid_both(
+        "directive @e on DIRECTIVE_DEFINITION type Query { a: Int } extend directive @d @e",
+        "Cannot extend directive \"@d\" because it is not defined",
+    );
+
+    // DIRECTIVE_EXTENSION_USES_PREVIOUS
+    assert_invalid_both(
+        "directive @d on FIELD | DIRECTIVE_DEFINITION type Query { a: Int } extend directive @d @d",
+        "cannot reference itself directly",
+    );
+
+    // DIRECTIVE_EXTENSION_REFERENCES_PREVIOUS
+    assert_invalid_both(
+        "directive @d on FIELD | DIRECTIVE_DEFINITION directive @e @d on DIRECTIVE_DEFINITION type Query { a: Int } extend directive @d @e",
+        "cannot reference itself indirectly",
+    );
+    assert_invalid_both(
+        "directive @d on FIELD | DIRECTIVE_DEFINITION directive @e on DIRECTIVE_DEFINITION type Query { a: Int } extend directive @d @e extend directive @e @d",
+        "cannot reference itself indirectly",
+    );
+    assert_invalid_both(
+        "directive @d on FIELD | INPUT_FIELD_DEFINITION directive @e(x: In) on DIRECTIVE_DEFINITION input In { f: Int @d } type Query { a(i: In): Int } extend directive @d @e",
+        "cannot reference itself indirectly",
+    );
+
+    // Near-misses
+    assert_valid_both(
+        "directive @d on FIELD | DIRECTIVE_DEFINITION directive @e on DIRECTIVE_DEFINITION type Query { a: Int } extend directive @d @e",
+    );
+    assert_valid_both(
+        "directive @e on DIRECTIVE_DEFINITION type Query { a: Int } extend directive @deprecated @e",
+    );
+    assert_valid_both(
+        "directive @d on FIELD | INPUT_FIELD_DEFINITION directive @e(x: In) on DIRECTIVE_DEFINITION input In { f: Int } type Query { a(i: In): Int } extend directive @d @e",
+    );
+}

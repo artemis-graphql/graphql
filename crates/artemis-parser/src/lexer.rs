@@ -16,12 +16,11 @@ use crate::span::Span;
 /// building errors nobody reads made error-heavy documents quadratic.
 type LexError = Option<Box<ParseError>>;
 
-/// How a `#` comment ended, when it did not end cleanly.
-enum CommentError {
-    /// An invalid control character inside the comment.
-    Invalid(LexError),
-    /// `max_comments` exceeded: the stream is aborted. `span` is the `#`.
-    Limit(LexError, Span),
+/// Returned by [`Lexer::skip_comment`] when `max_comments` is exceeded.
+/// The stream is aborted and `span` covers the `#`.
+struct CommentLimitError {
+    err: LexError,
+    span: Span,
 }
 
 /// The syntactic kind of a GraphQL token.
@@ -354,32 +353,16 @@ fn scan_ascii_string_safe(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 /// Bytes that can be scanned unconditionally inside a single-line string literal.
+///
+/// Per GraphQL §2.10.4 (`StringCharacter`), every `SourceCharacter` (any
+/// Unicode scalar value) except `"`, `\`, and `LineTerminator` (`\n`, `\r`)
+/// may appear unescaped inside a single-line string.
 const STRING_SAFE: [bool; 256] = {
-    let mut table = [false; 256];
-    table[b'\t' as usize] = true;
-    let mut b = 0x20usize;
-    while b < 256 {
-        table[b] = true;
-        b += 1;
-    }
+    let mut table = [true; 256];
     table[b'"' as usize] = false;
     table[b'\\' as usize] = false;
-    table
-};
-
-/// Bytes that can be scanned unconditionally inside a block string literal.
-const BLOCK_STRING_SAFE: [bool; 256] = {
-    let mut table = [false; 256];
-    table[b'\t' as usize] = true;
-    table[b'\n' as usize] = true;
-    table[b'\r' as usize] = true;
-    let mut b = 0x20usize;
-    while b < 256 {
-        table[b] = true;
-        b += 1;
-    }
-    table[b'"' as usize] = false;
-    table[b'\\' as usize] = false;
+    table[b'\n' as usize] = false;
+    table[b'\r' as usize] = false;
     table
 };
 
@@ -548,11 +531,8 @@ impl<'src> Lexer<'src> {
             }
             if tag == D_HASH {
                 self.pos = pos;
-                match self.skip_comment() {
-                    Ok(()) => {}
-                    Err(CommentError::Invalid(err) | CommentError::Limit(err, _)) => {
-                        return Err(reported(err));
-                    }
+                if let Err(limit) = self.skip_comment() {
+                    return Err(reported(limit.err));
                 }
                 pos = self.pos;
                 continue;
@@ -675,7 +655,7 @@ impl<'src> Lexer<'src> {
             } else {
                 self.pos = pos;
                 debug_assert_eq!(self.report, diag.wants(), "report out of step with diag");
-                let res = if tag == D_HASH {
+                if tag == D_HASH {
                     match self.skip_comment() {
                         Ok(()) => {
                             pos = self.pos;
@@ -700,18 +680,15 @@ impl<'src> Lexer<'src> {
                             }
                             continue;
                         }
-                        Err(CommentError::Invalid(err)) => Err(err),
-                        Err(CommentError::Limit(err, span)) => {
-                            diag.record(err);
+                        Err(limit) => {
+                            diag.record(limit.err);
                             self.sync_report(diag);
-                            return RawToken::new(TokenKind::Eof, span);
+                            return RawToken::new(TokenKind::Eof, limit.span);
                         }
                     }
-                } else {
-                    self.lex_other(pos, tag)
-                };
+                }
 
-                match res {
+                match self.lex_other(pos, tag) {
                     Ok((kind, span)) => {
                         if *token_count >= token_limit {
                             return self.token_limit_exceeded(diag, token_limit, span);
@@ -805,7 +782,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn skip_comment(&mut self) -> Result<(), CommentError> {
+    fn skip_comment(&mut self) -> Result<(), CommentLimitError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let comment_start = self.pos;
@@ -816,24 +793,11 @@ impl<'src> Lexer<'src> {
             let err = self.error(ParseErrorKind::CommentLimitExceeded, span, || {
                 format!("document contains more than {limit} comments; parsing aborted")
             });
-            return Err(CommentError::Limit(err, span));
+            return Err(CommentLimitError { err, span });
         }
         self.comment_count += 1;
         let mut pos = comment_start + 1;
-        while pos < len {
-            let b = bytes[pos];
-            if b == b'\n' || b == b'\r' {
-                break;
-            }
-            if b < 0x20 && b != b'\t' {
-                let start = pos;
-                self.pos = pos + 1;
-                return Err(CommentError::Invalid(self.error(
-                    ParseErrorKind::UnexpectedCharacter,
-                    Span::from_usize(start, self.pos),
-                    || format!("invalid control character U+{b:04X} inside comment"),
-                )));
-            }
+        while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
             pos += 1;
         }
         self.pos = pos;
@@ -997,7 +961,7 @@ impl<'src> Lexer<'src> {
     }
 
     /// Scan a single-line string literal `"..."` starting at `start`, validating
-    /// escape sequences and control characters.
+    /// escape sequences.
     #[inline]
     fn lex_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
@@ -1018,7 +982,7 @@ impl<'src> Lexer<'src> {
     }
 
     /// Finish a single-line string that the fast path could not: one with an
-    /// escape, a control character, or no closing quote on its line.
+    /// escape or no closing quote on its line.
     ///
     /// One [`StringScan`] value holds the literal's state and
     /// [`string_scan_transition`] decides every event (`spec/StringScan.tla`).
@@ -1044,15 +1008,7 @@ impl<'src> Lexer<'src> {
                 );
                 (ScanEvent::End, err)
             } else {
-                let b = bytes[self.pos];
-                if STRING_SAFE[b as usize] {
-                    self.pos += 1;
-                    while self.pos < len && STRING_SAFE[bytes[self.pos] as usize] {
-                        self.pos += 1;
-                    }
-                    continue;
-                }
-                match b {
+                match bytes[self.pos] {
                     b'"' => {
                         self.pos += 1;
                         (ScanEvent::Close, None)
@@ -1073,15 +1029,11 @@ impl<'src> Lexer<'src> {
                         EscapeOutcome::Unterminated(err) => (ScanEvent::End, err),
                     },
                     _ => {
-                        let bad_start = self.pos;
                         self.pos += 1;
-                        let err = self.error_if(
-                            literal.builds(self.report),
-                            ParseErrorKind::UnexpectedCharacter,
-                            Span::from_usize(bad_start, self.pos),
-                            || format!("invalid character U+{b:04X} within string"),
-                        );
-                        (ScanEvent::Error, err)
+                        while self.pos < len && STRING_SAFE[bytes[self.pos] as usize] {
+                            self.pos += 1;
+                        }
+                        continue;
                     }
                 }
             };
@@ -1263,33 +1215,31 @@ impl<'src> Lexer<'src> {
 
         while pos < len {
             pos = scan_ascii_string_safe(bytes, pos);
-            while pos < len && BLOCK_STRING_SAFE[bytes[pos] as usize] {
+            while pos < len {
+                let b = bytes[pos];
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
                 pos += 1;
             }
             if pos >= len {
                 break;
             }
-            let b = bytes[pos];
-            if b == b'"' {
+            if bytes[pos] == b'"' {
                 if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
                     pos += 3;
                     self.pos = pos;
                     return Ok((TokenKind::BlockString, Span::from_usize(start, pos)));
                 }
                 pos += 1;
-            } else if b == b'\\' {
-                if pos + 3 < len
-                    && bytes[pos + 1] == b'"'
-                    && bytes[pos + 2] == b'"'
-                    && bytes[pos + 3] == b'"'
-                {
-                    pos += 4;
-                } else {
-                    pos += 1;
-                }
+            } else if pos + 3 < len
+                && bytes[pos + 1] == b'"'
+                && bytes[pos + 2] == b'"'
+                && bytes[pos + 3] == b'"'
+            {
+                pos += 4;
             } else {
-                self.pos = pos;
-                return self.lex_block_string_error();
+                pos += 1;
             }
         }
 
@@ -1306,44 +1256,6 @@ impl<'src> Lexer<'src> {
             span,
             || "unterminated block string literal",
         ))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn lex_block_string_error(&mut self) -> Result<(TokenKind, Span), LexError> {
-        let bytes = self.bytes;
-        let len = bytes.len();
-        let bad_start = self.pos;
-        let bad_b = bytes[bad_start];
-        self.pos += 1;
-        let first_error = self.error(
-            ParseErrorKind::UnexpectedCharacter,
-            Span::from_usize(bad_start, self.pos),
-            || format!("invalid character U+{bad_b:04X} within block string"),
-        );
-
-        while self.pos < len {
-            let b = bytes[self.pos];
-            if b == b'"'
-                && self.pos + 2 < len
-                && bytes[self.pos + 1] == b'"'
-                && bytes[self.pos + 2] == b'"'
-            {
-                self.pos += 3;
-                return Err(first_error);
-            }
-            if b == b'\\'
-                && self.pos + 3 < len
-                && bytes[self.pos + 1] == b'"'
-                && bytes[self.pos + 2] == b'"'
-                && bytes[self.pos + 3] == b'"'
-            {
-                self.pos += 4;
-                continue;
-            }
-            self.pos += 1;
-        }
-        Err(first_error)
     }
 }
 
@@ -1804,7 +1716,7 @@ enum ScanPhase {
 /// What one lexeme of a string literal is, for [`string_scan_transition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScanEvent {
-    /// An invalid escape or control character: keep scanning to find the end.
+    /// An invalid escape: keep scanning to find the end.
     Error,
     /// The closing `"`.
     Close,
