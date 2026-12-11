@@ -9696,6 +9696,15 @@ struct WrappedFieldTemplate<'a> {
     bypass_default: bool,
 }
 
+impl WrappedFieldTemplate<'_> {
+    /// `true` when this field enters `run_field_layer_root` and therefore needs
+    /// a path buffer and [`WrappedFieldBase`] entry.
+    #[inline]
+    const fn needs_wrapped_entry(&self) -> bool {
+        self.field_def.is_some() && !self.bypass_default
+    }
+}
+
 #[inline]
 fn map_get_hinted<'m>(
     map: &'m OrderedMap<String, Value>,
@@ -9967,7 +9976,7 @@ fn execute_list_objects_wrapped<'a>(
         let mut sync_paths: Vec<Vec<PathSegment>> = templates
             .iter()
             .map(|tpl| {
-                if tpl.bypass_default {
+                if !tpl.needs_wrapped_entry() {
                     return Vec::new();
                 }
                 let mut p = Vec::with_capacity(stride);
@@ -10153,14 +10162,14 @@ fn execute_list_objects_wrapped<'a>(
                         });
 
                         let active_per_item =
-                            templates.iter().filter(|t| !t.bypass_default).count();
+                            templates.iter().filter(|t| t.needs_wrapped_entry()).count();
                         let rem_non_null = parent_items[item_idx + 1..]
                             .iter()
                             .filter(|v| !v.is_null())
                             .count();
                         let rem_this_item = templates[first_f_idx + 1..]
                             .iter()
-                            .filter(|t| !t.bypass_default)
+                            .filter(|t| t.needs_wrapped_entry())
                             .count();
                         let rem_total = rem_this_item + rem_non_null * active_per_item;
 
@@ -10191,7 +10200,7 @@ fn execute_list_objects_wrapped<'a>(
                                 });
                             };
                         for t in &templates[first_f_idx + 1..] {
-                            if !t.bypass_default {
+                            if t.needs_wrapped_entry() {
                                 push_entry(&mut flat_paths, &mut bases, item_idx, t);
                             }
                         }
@@ -10202,7 +10211,7 @@ fn execute_list_objects_wrapped<'a>(
                                 continue;
                             }
                             for t in &templates {
-                                if !t.bypass_default {
+                                if t.needs_wrapped_entry() {
                                     push_entry(&mut flat_paths, &mut bases, rem_item_idx, t);
                                 }
                             }
@@ -10426,6 +10435,8 @@ fn execute_list_objects_wrapped<'a>(
                                     out.push(Value::Object(rmap));
                                 }
                             }
+                            debug_assert_eq!(base_cursor, rem_total);
+                            debug_assert!(bases_iter.next().is_none());
 
                             let mut end_field = |i: usize,
                                                  res: &Result<
