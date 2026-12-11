@@ -45,30 +45,58 @@ impl ParentTraceContext {
     /// [`W3cTraceContextPropagator`] when no global propagator yields a valid
     /// span context.
     ///
-    /// Returns `None` if no valid remote span context is present, so callers
-    /// can avoid inserting anything into request data (and preserve any
-    /// ambient [`Context::current()`]).
+    /// When the carrier yields a valid span context, the returned
+    /// [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
+    /// Returns `None` if no valid span context was extracted from `extractor`
+    /// (including when the ambient [`Context::current()`] already carries a
+    /// valid span), so callers can avoid inserting anything into request data
+    /// and let request execution fall back to the ambient context.
     pub fn extract(extractor: &dyn Extractor) -> Option<Self> {
-        let empty = Context::new();
-        let global_cx =
-            global::get_text_map_propagator(|p| p.extract_with_context(&empty, extractor));
-        if global_cx.span().span_context().is_valid() {
-            return Some(Self(global_cx));
-        }
-        W3cTraceContextPropagator::extract_span_context(extractor)
-            .map(|sc| Self(empty.with_remote_span_context(sc)))
+        Context::map_current(|ambient| {
+            let global_result = global::get_text_map_propagator(|p| {
+                Self::extract_from_ambient(ambient, extractor, p)
+            });
+            if global_result.is_some() {
+                return global_result;
+            }
+            W3cTraceContextPropagator::extract_span_context(extractor)
+                .map(|sc| Self(ambient.with_remote_span_context(sc)))
+        })
     }
 
     /// Extract a [`ParentTraceContext`] from any [`Extractor`] using an
     /// explicit [`TextMapPropagator`].
     ///
-    /// Returns `None` if `propagator` does not extract a valid span context.
+    /// When `propagator` extracts a valid span context from `extractor`, the
+    /// returned [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
+    /// Returns `None` if `propagator` does not extract a valid span context
+    /// from `extractor` (including when the ambient [`Context::current()`]
+    /// already carries a valid span).
     pub fn extract_with(
         extractor: &dyn Extractor,
         propagator: &dyn TextMapPropagator,
     ) -> Option<Self> {
-        let cx = propagator.extract_with_context(&Context::new(), extractor);
-        cx.span().span_context().is_valid().then_some(Self(cx))
+        Context::map_current(|ambient| Self::extract_from_ambient(ambient, extractor, propagator))
+    }
+
+    fn extract_from_ambient(
+        ambient: &Context,
+        extractor: &dyn Extractor,
+        propagator: &dyn TextMapPropagator,
+    ) -> Option<Self> {
+        let extracted = propagator.extract_with_context(ambient, extractor);
+        let extracted_new_span = {
+            let span = extracted.span();
+            let extracted_sc = span.span_context();
+            extracted_sc.is_valid() && extracted_sc != ambient.span().span_context()
+        };
+        extracted_new_span.then_some(Self(extracted))
     }
 
     /// Extract a [`ParentTraceContext`] from HTTP request headers (for example
@@ -76,8 +104,14 @@ impl ParentTraceContext {
     /// global [`TextMapPropagator`], falling back to
     /// [`W3cTraceContextPropagator`].
     ///
+    /// When a valid trace context header is present, the returned
+    /// [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
     /// Returns `None` when no valid trace context header (such as W3C
-    /// `traceparent`) is present.
+    /// `traceparent`) is present, even if the ambient [`Context::current()`]
+    /// already carries a valid span.
     #[cfg(feature = "http")]
     pub fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
         Self::extract(&HeaderMapExtractor(headers))
@@ -85,6 +119,15 @@ impl ParentTraceContext {
 
     /// Extract a [`ParentTraceContext`] from HTTP request headers using an
     /// explicit [`TextMapPropagator`].
+    ///
+    /// When `propagator` extracts a valid span context from `headers`, the
+    /// returned [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
+    /// Returns `None` when `propagator` does not extract a valid span context
+    /// from `headers`, even if the ambient [`Context::current()`] already
+    /// carries a valid span.
     #[cfg(feature = "http")]
     pub fn from_headers_with(
         headers: &http::HeaderMap,

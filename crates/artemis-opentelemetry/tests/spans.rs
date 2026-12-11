@@ -7,7 +7,8 @@ use std::sync::Arc;
 #[cfg(feature = "http")]
 use artemis_axum::GraphQL;
 use artemis_opentelemetry::{
-    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext, semconv,
+    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext,
+    W3cTraceContextPropagator, semconv,
 };
 #[cfg(feature = "http")]
 use artemis_opentelemetry::{
@@ -20,9 +21,14 @@ use axum::Router;
 use axum::body::Body;
 #[cfg(feature = "http")]
 use axum::http::{Request as HttpRequest, StatusCode};
+use opentelemetry::Context;
+use opentelemetry::propagation::text_map_propagator::FieldIter;
+use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 #[cfg(feature = "http")]
 use opentelemetry::trace::Span;
-use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId, Tracer, TracerProvider};
+use opentelemetry::trace::{
+    SpanId, SpanKind, Status, TraceContextExt, TraceId, Tracer, TracerProvider,
+};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use tokio::sync::Notify;
 #[cfg(feature = "http")]
@@ -567,6 +573,182 @@ async fn parent_trace_context_and_raw_otel_context_link_without_http() {
         root2.parent_span_id,
         SpanId::from_hex(incoming_parent_id).unwrap()
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct AmbientTag(&'static str);
+
+#[derive(Debug, PartialEq, Eq)]
+struct PropagatorTag(&'static str);
+
+#[derive(Debug)]
+struct TaggingW3cPropagator(W3cTraceContextPropagator);
+
+impl TextMapPropagator for TaggingW3cPropagator {
+    fn inject_context(&self, cx: &Context, injector: &mut dyn Injector) {
+        self.0.inject_context(cx, injector);
+    }
+
+    fn extract_with_context(&self, cx: &Context, extractor: &dyn Extractor) -> Context {
+        let next = self.0.extract_with_context(cx, extractor);
+        let extracted = {
+            let next_span = next.span();
+            let next_sc = next_span.span_context();
+            next_sc.is_valid() && next_sc != cx.span().span_context()
+        };
+        if extracted {
+            next.with_value(PropagatorTag("from-propagator"))
+        } else {
+            cx.clone()
+        }
+    }
+
+    fn fields(&self) -> FieldIter<'_> {
+        self.0.fields()
+    }
+}
+
+#[test]
+fn extract_preserves_ambient_context_values_with_valid_traceparent() {
+    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let incoming_parent_id = "b7ad6b7169203331";
+    let traceparent = format!("00-{incoming_trace_id}-{incoming_parent_id}-01");
+    let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
+    let expected_span = SpanId::from_hex(incoming_parent_id).unwrap();
+
+    let mut carrier = HashMap::new();
+    carrier.insert("traceparent".to_owned(), traceparent.clone());
+
+    let assert_remote_and_ambient = |parent: ParentTraceContext| {
+        let cx = parent.context();
+        assert_eq!(cx.get::<AmbientTag>(), Some(&AmbientTag("from-middleware")));
+        let span = cx.span();
+        let sc = span.span_context();
+        assert!(sc.is_valid());
+        assert!(sc.is_remote());
+        assert_eq!(sc.trace_id(), expected_trace);
+        assert_eq!(sc.span_id(), expected_span);
+    };
+
+    {
+        let _guard = Context::new()
+            .with_value(AmbientTag("from-middleware"))
+            .attach();
+
+        // W3C fallback via `extract`.
+        let extracted = ParentTraceContext::extract(&carrier).expect("valid traceparent");
+        assert_remote_and_ambient(extracted);
+
+        // Explicit propagator via `extract_with`.
+        let extracted_with =
+            ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
+                .expect("valid traceparent");
+        assert_remote_and_ambient(extracted_with);
+
+        // Arbitrary custom propagator adding its own context value alongside ambient ones.
+        let extracted_custom = ParentTraceContext::extract_with(
+            &carrier,
+            &TaggingW3cPropagator(W3cTraceContextPropagator::new()),
+        )
+        .expect("valid traceparent");
+        assert_eq!(
+            extracted_custom.context().get::<PropagatorTag>(),
+            Some(&PropagatorTag("from-propagator"))
+        );
+        assert_remote_and_ambient(extracted_custom);
+
+        #[cfg(feature = "http")]
+        {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("traceparent", traceparent.parse().unwrap());
+            assert_remote_and_ambient(
+                ParentTraceContext::from_headers(&headers).expect("valid traceparent"),
+            );
+            assert_remote_and_ambient(
+                ParentTraceContext::from_headers_with(&headers, &W3cTraceContextPropagator::new())
+                    .expect("valid traceparent"),
+            );
+        }
+    }
+
+    // Also when the ambient context already carries a valid local span plus custom values.
+    {
+        let (provider, _exporter) = test_tracer();
+        let ambient_span = provider.tracer("outer").start("http.request");
+        let _guard = Context::new()
+            .with_span(ambient_span)
+            .with_value(AmbientTag("from-middleware"))
+            .attach();
+
+        let extracted = ParentTraceContext::extract(&carrier).expect("valid traceparent");
+        assert_remote_and_ambient(extracted);
+
+        let extracted_with =
+            ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
+                .expect("valid traceparent");
+        assert_remote_and_ambient(extracted_with);
+    }
+}
+
+#[test]
+fn extract_returns_none_with_valid_ambient_span_and_no_headers() {
+    let (provider, _exporter) = test_tracer();
+    let ambient_span = provider.tracer("outer").start("http.request");
+    let _guard = Context::new()
+        .with_span(ambient_span)
+        .with_value(AmbientTag("outer"))
+        .attach();
+
+    let empty = HashMap::<String, String>::new();
+    assert!(ParentTraceContext::extract(&empty).is_none());
+    assert!(ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none());
+
+    #[cfg(feature = "http")]
+    {
+        let empty_headers = http::HeaderMap::new();
+        assert!(ParentTraceContext::from_headers(&empty_headers).is_none());
+        assert!(
+            ParentTraceContext::from_headers_with(
+                &empty_headers,
+                &W3cTraceContextPropagator::new()
+            )
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn extract_without_ambient_span_handles_empty_and_valid_headers() {
+    let _guard = Context::new().attach();
+
+    let empty = HashMap::<String, String>::new();
+    assert!(ParentTraceContext::extract(&empty).is_none());
+    assert!(ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none());
+
+    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let incoming_parent_id = "b7ad6b7169203331";
+    let mut carrier = HashMap::new();
+    carrier.insert(
+        "traceparent".to_owned(),
+        format!("00-{incoming_trace_id}-{incoming_parent_id}-01"),
+    );
+
+    let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
+    let expected_span = SpanId::from_hex(incoming_parent_id).unwrap();
+
+    for parent in [
+        ParentTraceContext::extract(&carrier).expect("valid traceparent"),
+        ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
+            .expect("valid traceparent"),
+    ] {
+        let span = parent.context().span();
+        let sc = span.span_context();
+        assert!(sc.is_valid());
+        assert!(sc.is_remote());
+        assert!(sc.is_sampled());
+        assert_eq!(sc.trace_id(), expected_trace);
+        assert_eq!(sc.span_id(), expected_span);
+    }
 }
 
 #[tokio::test]
