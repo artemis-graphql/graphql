@@ -37,7 +37,17 @@ use crate::value::Value;
 pub(crate) struct DeferUsage {
     pub(crate) label: Option<String>,
     pub(crate) parent: Option<Usage>,
+    /// The `@defer` directive node this usage is of. One directive has
+    /// several usages when its fragment is collected more than once.
+    directive: DeferKey,
 }
+
+/// What a fragment spread is collected under: the address of the `@defer`
+/// directive node of the innermost defer usage around it, or [`NOT_DEFERRED`].
+type DeferKey = usize;
+
+/// The [`DeferKey`] of a spread outside every `@defer`.
+const NOT_DEFERRED: DeferKey = 0;
 
 impl Drop for DeferUsage {
     fn drop(&mut self) {
@@ -445,33 +455,47 @@ pub(crate) fn collect_tagged<'a>(
     }
 }
 
+/// The proposal's visited fragment state: for each fragment, the `@defer`
+/// directives it was collected under ([`NOT_DEFERRED`] for none).
 enum VisitedFrags<'a> {
     Empty,
-    One(&'a str),
-    Many(HashSet<&'a str>),
+    One((&'a str, DeferKey)),
+    Many(HashSet<(&'a str, DeferKey)>),
 }
 
 impl<'a> VisitedFrags<'a> {
-    #[inline]
-    fn insert(&mut self, name: &'a str) -> bool {
+    fn contains(&self, visit: (&'a str, DeferKey)) -> bool {
         match self {
-            Self::Empty => {
-                *self = Self::One(name);
-                true
-            }
-            Self::One(first) => {
-                if *first == name {
-                    false
-                } else {
-                    let mut set = HashSet::with_capacity(4);
-                    set.insert(*first);
-                    set.insert(name);
-                    *self = Self::Many(set);
-                    true
-                }
-            }
-            Self::Many(set) => set.insert(name),
+            Self::Empty => false,
+            Self::One(first) => *first == visit,
+            Self::Many(set) => set.contains(&visit),
         }
+    }
+
+    /// Record a spread of the fragment `name` under `key`, and say whether
+    /// to collect it. It is skipped when the fragment was already collected
+    /// outside every `@defer`, which brought all its fields, or under the
+    /// same `@defer` directive. A fragment collected only under a `@defer`
+    /// is collected again by a spread outside one: its fields are then not
+    /// deferred.
+    #[inline]
+    fn visit(&mut self, name: &'a str, key: DeferKey) -> bool {
+        if self.contains((name, NOT_DEFERRED)) || self.contains((name, key)) {
+            return false;
+        }
+        match self {
+            Self::Empty => *self = Self::One((name, key)),
+            Self::One(first) => {
+                let mut set = HashSet::with_capacity(4);
+                set.insert(*first);
+                set.insert((name, key));
+                *self = Self::Many(set);
+            }
+            Self::Many(set) => {
+                set.insert((name, key));
+            }
+        }
+        true
     }
 }
 
@@ -490,22 +514,31 @@ struct Collector<'a> {
 }
 
 impl<'a> Collector<'a> {
-    fn new_usage(
-        &mut self,
+    /// The `@defer` among `directives` that makes a new defer usage, if any.
+    fn defer_of<'d>(
         env: &CollectEnv<'_, 'a>,
-        directives: &[ast::Directive],
-        tag: Option<&Usage>,
-    ) -> Option<Usage> {
+        directives: &'d [ast::Directive],
+    ) -> Option<&'d ast::Directive> {
         if !incremental_allowed(env.operation) {
             return None;
         }
-        let directive = active_defer(directives, env.variables)?;
+        active_defer(directives, env.variables)
+    }
+
+    /// A new usage of the `@defer` `directive`, found under `tag`.
+    fn new_usage(
+        &mut self,
+        env: &CollectEnv<'_, 'a>,
+        directive: &ast::Directive,
+        tag: Option<&Usage>,
+    ) -> Usage {
         let usage = Arc::new(DeferUsage {
             label: directive_label(directive, env.variables),
             parent: tag.cloned(),
+            directive: std::ptr::from_ref(directive).addr(),
         });
         self.new_usages.push(Arc::clone(&usage));
-        Some(usage)
+        usage
     }
 
     #[allow(clippy::too_many_lines)]
@@ -582,9 +615,10 @@ impl<'a> Collector<'a> {
                         {
                             continue;
                         }
-                        let next_tag = self
-                            .new_usage(env, &inline.directives, cur_tag.as_ref())
-                            .or_else(|| cur_tag.clone());
+                        let next_tag = match Self::defer_of(env, &inline.directives) {
+                            Some(defer) => Some(self.new_usage(env, defer, cur_tag.as_ref())),
+                            None => cur_tag.clone(),
+                        };
                         if cur_idx < cur_sels.len() || cur_pushed {
                             let saved = CollectFrame {
                                 sels: cur_sels,
@@ -624,26 +658,27 @@ impl<'a> Collector<'a> {
                         ) {
                             continue;
                         }
-                        // A deferred spread does not consult `visited` (the same
-                        // fragment may be collected again under another defer
-                        // usage), so a spread of a fragment that is being
+                        // A fragment may be collected again under another
+                        // `@defer`, so a spread of a fragment that is being
                         // expanded here is a cycle (only in a document that was
-                        // not validated): skip it, as `visited` skips a plain
-                        // spread of it. A cycle through a field never reaches
-                        // execution (`fragment_cycles`).
+                        // not validated): skip it. A cycle through a field never
+                        // reaches execution (`fragment_cycles`).
                         let fname = frag.name.as_str();
                         if expanding.contains(&fname) {
                             continue;
                         }
-                        let next_tag = if let Some(usage) =
-                            self.new_usage(env, &spread.directives, cur_tag.as_ref())
-                        {
-                            Some(usage)
-                        } else {
-                            if !self.visited.insert(fname) {
-                                continue;
-                            }
-                            cur_tag.clone()
+                        let defer = Self::defer_of(env, &spread.directives);
+                        let key = match (defer, &cur_tag) {
+                            (Some(defer), _) => std::ptr::from_ref(defer).addr(),
+                            (None, Some(usage)) => usage.directive,
+                            (None, None) => NOT_DEFERRED,
+                        };
+                        if !self.visited.visit(fname, key) {
+                            continue;
+                        }
+                        let next_tag = match defer {
+                            Some(defer) => Some(self.new_usage(env, defer, cur_tag.as_ref())),
+                            None => cur_tag.clone(),
                         };
                         if cur_idx < cur_sels.len() || cur_pushed {
                             let saved = CollectFrame {
