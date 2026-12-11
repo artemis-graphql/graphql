@@ -198,6 +198,10 @@ impl<H: SpanSlot> SpanGuard<H> {
         }
     }
 
+    pub(crate) const fn slot(&self) -> &H {
+        &self.slot
+    }
+
     pub(crate) const fn slot_mut(&mut self) -> &mut H {
         &mut self.slot
     }

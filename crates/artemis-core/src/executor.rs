@@ -9690,12 +9690,181 @@ struct WrappedFieldTemplate<'a> {
     location: Option<SourceLocation>,
     is_introspection: bool,
     resolver: Option<&'a Arc<dyn FieldResolver>>,
+    /// `true` when this field needs no wrapper and no field callbacks, is a
+    /// plain default property lookup with no arguments, and can be read
+    /// directly from the parent object without entering `run_field_layer_root`.
+    bypass_default: bool,
+}
+
+impl WrappedFieldTemplate<'_> {
+    /// `true` when this field enters `run_field_layer_root` and therefore needs
+    /// a path buffer and [`WrappedFieldBase`] entry.
+    #[inline]
+    const fn needs_wrapped_entry(&self) -> bool {
+        self.field_def.is_some() && !self.bypass_default
+    }
+}
+
+#[inline]
+fn map_get_hinted<'m>(
+    map: &'m OrderedMap<String, Value>,
+    key: &str,
+    hint: &mut usize,
+) -> Option<&'m Value> {
+    if let Some((k, v)) = map.get_index(*hint)
+        && k.as_str() == key
+    {
+        return Some(v);
+    }
+    let (idx, v) = map.get_full(key)?;
+    *hint = idx;
+    Some(v)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_wrapped_list_ready<'a>(
+    ctx: &'a ExecCtx<'a>,
+    item_obj: &'a ObjectType,
+    list_borrowed: &[BorrowedPathSeg<'a>],
+    item_idx: usize,
+    item_local: &LocalContext,
+    tpl: &WrappedFieldTemplate<'a>,
+    field_def: &'a FieldDef,
+    res: Result<ResolvedValue, crate::error::FieldError>,
+    result_map: &mut OrderedMap<String, Value>,
+    item_bubbled: &mut bool,
+    pending_comp_meta: &mut Vec<(usize, usize)>,
+    pending_comps: &mut Vec<BoxFuture<'a, FieldOutcome>>,
+) {
+    if let Ok(rv) = &res
+        && !matches!(tpl.leaf_kind, LeafKind::NotLeaf)
+        && is_valid_leaf_fast(tpl.leaf_kind, &rv.value)
+    {
+        if !*item_bubbled {
+            let Ok(rv) = res else { unreachable!() };
+            result_map.push_unique(tpl.response_name.to_owned(), rv.value);
+        }
+        return;
+    }
+    let list_node = PathNode::Saved(list_borrowed);
+    let item_node = PathNode::Index(&list_node, item_idx);
+    let mut field_path = ExecPath::Lazy(PathNode::Field(&item_node, tpl.response_name));
+    let step = complete_wrapped_field_result(
+        ctx,
+        item_obj,
+        field_def,
+        tpl.field_name,
+        &tpl.nodes,
+        tpl.named_return_type,
+        tpl.leaf_kind,
+        tpl.child_selection.as_deref(),
+        tpl.location,
+        &mut field_path,
+        item_local,
+        res,
+    );
+    match step {
+        StepResult::Ready(FieldOutcome::Value(val)) => {
+            if !*item_bubbled {
+                result_map.push_unique(tpl.response_name.to_owned(), val);
+            }
+        }
+        StepResult::Ready(FieldOutcome::Omit) => {}
+        StepResult::Ready(FieldOutcome::NullBubble) => {
+            *item_bubbled = true;
+        }
+        StepResult::Pending(fut) => {
+            let slot_idx = if *item_bubbled {
+                DISCARDED_SLOT
+            } else {
+                let s = result_map.len();
+                result_map.push_unique(tpl.response_name.to_owned(), Value::Null);
+                s
+            };
+            pending_comp_meta.push((item_idx, slot_idx));
+            pending_comps.push(fut);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn resolve_bypass_default_list_field<'a>(
+    ctx: &'a ExecCtx<'a>,
+    item_obj: &'a ObjectType,
+    list_borrowed: &[BorrowedPathSeg<'a>],
+    item_idx: usize,
+    parent_val: &Value,
+    item_local: &LocalContext,
+    tpl: &WrappedFieldTemplate<'a>,
+    field_def: &'a FieldDef,
+    hint: &mut usize,
+    result_map: &mut OrderedMap<String, Value>,
+    item_bubbled: &mut bool,
+    pending_comp_meta: &mut Vec<(usize, usize)>,
+    pending_comps: &mut Vec<BoxFuture<'a, FieldOutcome>>,
+) {
+    let raw_val = match parent_val {
+        Value::Object(map) => map_get_hinted(map, tpl.field_name, hint)
+            .cloned()
+            .unwrap_or(Value::Null),
+        Value::Typed(obj) => obj
+            .field(tpl.field_name)
+            .map_or(Value::Null, ObjectField::into_value),
+        _ => Value::Null,
+    };
+    apply_wrapped_list_ready(
+        ctx,
+        item_obj,
+        list_borrowed,
+        item_idx,
+        item_local,
+        tpl,
+        field_def,
+        Ok(ResolvedValue::new(raw_val)),
+        result_map,
+        item_bubbled,
+        pending_comp_meta,
+        pending_comps,
+    );
+}
+
+#[inline]
+fn apply_list_comp_outcomes(
+    out: &mut [Value],
+    item_non_null: bool,
+    list_bubbled: &mut bool,
+    comp_meta: Vec<(usize, usize)>,
+    outcomes: Vec<FieldOutcome>,
+) {
+    for ((item_idx, slot_idx), outcome) in comp_meta.into_iter().zip(outcomes) {
+        match outcome {
+            FieldOutcome::Value(val) => {
+                if slot_idx != DISCARDED_SLOT
+                    && let Value::Object(map) = &mut out[item_idx]
+                {
+                    map.set_value_at(slot_idx, val);
+                }
+            }
+            FieldOutcome::Omit => {}
+            FieldOutcome::NullBubble => {
+                out[item_idx] = Value::Null;
+                if item_non_null {
+                    *list_bubbled = true;
+                }
+            }
+        }
+    }
 }
 
 /// List-level field-wrapper execution path: runs all `len` objects in a single
 /// `Box::pin(async move { ... })`, sharing one `WrappedFieldTemplate` slice,
-/// one flat `flat_paths` buffer, one flat `bases` buffer, and one `JoinAll`
-/// across the entire list instead of boxing per element.
+/// reusing `n` per-field path buffers while fields resolve synchronously (only
+/// allocating `flat_paths` / `bases` for remaining fields if a field returns
+/// `Pending`), bypassing unwrapped default fields when no field callbacks are
+/// active, and sharing one `JoinAll` across the entire list instead of boxing
+/// per element.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -9728,15 +9897,33 @@ fn execute_list_objects_wrapped<'a>(
         v
     });
     let saved_list_path = path.to_saved();
-    let list_borrowed = saved_list_path.as_slice();
-    let stride = list_borrowed.len() + 2; // [list_path..., Index(i), Field(resp)]
+    let list_len = saved_list_path.as_slice().len();
+    let stride = list_len + 2; // [list_path..., Index(i), Field(resp)]
+    let field_depth = path.field_depth() + 1;
 
     let mut templates = Vec::with_capacity(n);
     let mut any_args = false;
     for cf in collected {
-        if cf.field_def.is_some_and(|fd| !fd.arguments.is_empty()) {
+        let has_args = cf.field_def.is_some_and(|fd| !fd.arguments.is_empty());
+        if has_args {
             any_args = true;
         }
+        let is_wrapped = cf.field_def.is_some_and(|fd| {
+            any_wrapper_wraps_field(
+                ctx.instrumentations,
+                ctx.request_states,
+                ctx.field_mask,
+                item_obj,
+                fd,
+                cf.resolver.is_some(),
+                field_depth,
+            )
+        });
+        let bypass_default = !is_wrapped
+            && !ctx.has_field_callbacks
+            && cf.resolver.is_none()
+            && !cf.is_introspection
+            && !has_args;
         templates.push(WrappedFieldTemplate {
             response_name: cf.response_name,
             field_name: cf.field_name,
@@ -9748,39 +9935,8 @@ fn execute_list_objects_wrapped<'a>(
             location: ctx.location(cf.nodes.first().span),
             is_introspection: cf.is_introspection,
             resolver: cf.resolver,
+            bypass_default,
         });
-    }
-
-    let mut non_null_count = 0usize;
-    for item in &parent_items {
-        if !item.is_null() {
-            non_null_count += 1;
-        }
-    }
-    let mut flat_paths = Vec::with_capacity(non_null_count * n * stride);
-    let mut bases = Vec::with_capacity(non_null_count * n);
-    for (item_idx, item) in parent_items.iter().enumerate() {
-        if item.is_null() {
-            continue;
-        }
-        for tpl in &templates {
-            for &seg in list_borrowed {
-                match seg {
-                    BorrowedPathSeg::Field(name) => {
-                        flat_paths.push(PathSegment::Field(name.to_owned()));
-                    }
-                    BorrowedPathSeg::Index(idx) => flat_paths.push(PathSegment::Index(idx)),
-                }
-            }
-            flat_paths.push(PathSegment::Index(item_idx));
-            flat_paths.push(PathSegment::Field(tpl.response_name.to_owned()));
-            bases.push(WrappedFieldBase {
-                field_name: tpl.field_name,
-                is_introspection: tpl.is_introspection,
-                resolver: tpl.resolver,
-                root_field_local: ctx.root_field_local,
-            });
-        }
     }
 
     StepResult::Pending(Box::pin(async move {
@@ -9816,381 +9972,660 @@ fn execute_list_objects_wrapped<'a>(
         };
 
         let empty_args = EMPTY_ARGS;
+        let list_borrowed = saved_list_path.as_slice();
+        let mut sync_paths: Vec<Vec<PathSegment>> = templates
+            .iter()
+            .map(|tpl| {
+                if !tpl.needs_wrapped_entry() {
+                    return Vec::new();
+                }
+                let mut p = Vec::with_capacity(stride);
+                for &seg in list_borrowed {
+                    match seg {
+                        BorrowedPathSeg::Field(name) => {
+                            p.push(PathSegment::Field(name.to_owned()));
+                        }
+                        BorrowedPathSeg::Index(idx) => p.push(PathSegment::Index(idx)),
+                    }
+                }
+                p.push(PathSegment::Index(0));
+                p.push(PathSegment::Field(tpl.response_name.to_owned()));
+                p
+            })
+            .collect();
+        let mut sync_bases: Vec<WrappedFieldBase<'a>> = templates
+            .iter()
+            .map(|tpl| WrappedFieldBase {
+                field_name: tpl.field_name,
+                is_introspection: tpl.is_introspection,
+                resolver: tpl.resolver,
+                root_field_local: ctx.root_field_local,
+            })
+            .collect();
+
+        let mut slot_hints = SlotHints::new(n);
+        let hints = slot_hints.as_mut_slice(n);
+
         let mut out: Vec<Value> = Vec::with_capacity(len);
         let mut list_bubbled = false;
         let mut pending_comp_meta: Vec<(usize, usize)> = Vec::new();
         let mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
-        // (item_idx, field_slot_idx, tpl_idx, flat_idx, Option<PendingFieldEnd>)
-        let mut pending_resolve_meta: Vec<(
-            usize,
-            usize,
-            usize,
-            usize,
-            Option<PendingFieldEnd<'a>>,
-        )> = Vec::new();
 
-        let resolved_vals = {
-            let mut pending_resolves: Vec<
-                BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>,
-            > = Vec::new();
-            let mut base_cursor = 0usize;
-            let mut bases_iter = bases.iter_mut();
+        for (item_idx, parent_val) in parent_items.iter().enumerate() {
+            if parent_val.is_null() {
+                if item_non_null {
+                    let list_node = PathNode::Saved(list_borrowed);
+                    let item_path = PathNode::Index(&list_node, item_idx);
+                    push_non_null_error(
+                        ctx,
+                        parent_type_name,
+                        field_name,
+                        field_span,
+                        item_path.to_vec(),
+                    );
+                    list_bubbled = true;
+                }
+                out.push(Value::Null);
+                continue;
+            }
 
-            for (item_idx, parent_val) in parent_items.iter().enumerate() {
-                if parent_val.is_null() {
-                    if item_non_null {
-                        let list_node = PathNode::Saved(saved_list_path.as_slice());
-                        let item_path = PathNode::Index(&list_node, item_idx);
-                        push_non_null_error(
-                            ctx,
-                            parent_type_name,
-                            field_name,
-                            field_span,
-                            item_path.to_vec(),
-                        );
-                        list_bubbled = true;
-                    }
-                    out.push(Value::Null);
+            let item_local = resolved_item_locals
+                .as_ref()
+                .and_then(|v| v.get(item_idx))
+                .and_then(Option::as_ref)
+                .unwrap_or(&owned_local);
+            let mut result_map = OrderedMap::with_capacity(n);
+            let mut item_bubbled = false;
+
+            for (f_idx, tpl) in templates.iter().enumerate() {
+                let Some(field_def) = tpl.field_def else {
+                    continue;
+                };
+
+                if tpl.bypass_default {
+                    resolve_bypass_default_list_field(
+                        ctx,
+                        item_obj,
+                        list_borrowed,
+                        item_idx,
+                        parent_val,
+                        item_local,
+                        tpl,
+                        field_def,
+                        &mut hints[f_idx],
+                        &mut result_map,
+                        &mut item_bubbled,
+                        &mut pending_comp_meta,
+                        &mut pending_comps,
+                    );
                     continue;
                 }
 
-                let item_local = resolved_item_locals
-                    .as_ref()
-                    .and_then(|v| v.get(item_idx))
-                    .and_then(Option::as_ref)
-                    .unwrap_or(&owned_local);
-                let mut result_map = OrderedMap::with_capacity(n);
-                let mut item_bubbled = false;
-
-                for (f_idx, tpl) in templates.iter().enumerate() {
-                    let flat_idx = base_cursor;
-                    base_cursor += 1;
-                    let base = bases_iter
-                        .next()
-                        .expect("bases length matches non-null items * n");
-                    let Some(field_def) = tpl.field_def else {
-                        continue;
-                    };
-                    let field_path_slice = &flat_paths[flat_idx * stride..(flat_idx + 1) * stride];
-                    let arguments: &OrderedMap<String, Value> = if field_def.arguments.is_empty() {
-                        &empty_args
-                    } else if let Some(Some(res)) = coerced_args.as_ref().and_then(|v| v.get(f_idx))
-                    {
-                        match res {
-                            Ok(args) => args,
-                            Err(err_template) => {
-                                let mut err = err_template.clone();
-                                err.path = field_path_slice.to_vec();
-                                if err.locations.is_empty()
-                                    && let Some(loc) = tpl.location
-                                {
-                                    err.locations.push(loc);
-                                }
-                                ctx.push_error(err);
-                                if field_def.ty.is_non_null() {
-                                    item_bubbled = true;
-                                } else if !item_bubbled {
-                                    result_map
-                                        .push_unique(tpl.response_name.to_owned(), Value::Null);
-                                }
-                                continue;
+                sync_paths[f_idx][list_len] = PathSegment::Index(item_idx);
+                let arguments: &OrderedMap<String, Value> = if field_def.arguments.is_empty() {
+                    &empty_args
+                } else if let Some(Some(res)) = coerced_args.as_ref().and_then(|v| v.get(f_idx)) {
+                    match res {
+                        Ok(args) => args,
+                        Err(err_template) => {
+                            let mut err = err_template.clone();
+                            err.path.clone_from(&sync_paths[f_idx]);
+                            if err.locations.is_empty()
+                                && let Some(loc) = tpl.location
+                            {
+                                err.locations.push(loc);
                             }
-                        }
-                    } else {
-                        &empty_args
-                    };
-
-                    let rctx = ResolveContext {
-                        schema: ctx.schema,
-                        parent: parent_val,
-                        parent_type: item_obj,
-                        field_def,
-                        field_node: tpl.nodes.first(),
-                        field_nodes: tpl.nodes.as_slice(),
-                        arguments,
-                        variables: ctx.variables,
-                        path: field_path_slice,
-                        data: ctx.data,
-                        local_context: item_local,
-                        operation: ctx.operation,
-                        fragments: ctx.fragments,
-                        errors: &ctx.errors,
-                    };
-                    let has_custom_resolver = base.resolver.is_some();
-                    let wrap_ctx = FieldWrapContext {
-                        execution_id: ctx.execution_id,
-                        response_name: tpl.response_name,
-                        has_custom_resolver,
-                        resolve: rctx,
-                        extensions: ctx.extensions,
-                        request_state: None,
-                    };
-                    match run_field_layer_root(
-                        ctx.instrumentations,
-                        ctx.request_states,
-                        ctx.field_mask,
-                        ctx.field_cb_mask,
-                        tpl.location,
-                        wrap_ctx,
-                        base,
-                    ) {
-                        (ResolveFuture::Ready(Ok(rv)), _)
-                            if !matches!(tpl.leaf_kind, LeafKind::NotLeaf)
-                                && is_valid_leaf_fast(tpl.leaf_kind, &rv.value) =>
-                        {
-                            if !item_bubbled {
-                                result_map.push_unique(tpl.response_name.to_owned(), rv.value);
-                            }
-                        }
-                        (ResolveFuture::Ready(res), _) => {
-                            let list_node = PathNode::Saved(saved_list_path.as_slice());
-                            let item_node = PathNode::Index(&list_node, item_idx);
-                            let mut field_path =
-                                ExecPath::Lazy(PathNode::Field(&item_node, tpl.response_name));
-                            let step = complete_wrapped_field_result(
-                                ctx,
-                                item_obj,
-                                field_def,
-                                tpl.field_name,
-                                &tpl.nodes,
-                                tpl.named_return_type,
-                                tpl.leaf_kind,
-                                tpl.child_selection.as_deref(),
-                                tpl.location,
-                                &mut field_path,
-                                item_local,
-                                res,
-                            );
-                            match step {
-                                StepResult::Ready(FieldOutcome::Value(val)) => {
-                                    if !item_bubbled {
-                                        result_map.push_unique(tpl.response_name.to_owned(), val);
-                                    }
-                                }
-                                StepResult::Ready(FieldOutcome::Omit) => {}
-                                StepResult::Ready(FieldOutcome::NullBubble) => {
-                                    item_bubbled = true;
-                                }
-                                StepResult::Pending(fut) => {
-                                    let slot_idx = if item_bubbled {
-                                        DISCARDED_SLOT
-                                    } else {
-                                        let s = result_map.len();
-                                        result_map
-                                            .push_unique(tpl.response_name.to_owned(), Value::Null);
-                                        s
-                                    };
-                                    pending_comp_meta.push((item_idx, slot_idx));
-                                    pending_comps.push(fut);
-                                }
-                            }
-                        }
-                        (ResolveFuture::Pending(fut), deferred) => {
-                            if pending_resolves.is_empty() && non_null_count * n > 4 {
-                                let rem = (non_null_count * n).saturating_sub(flat_idx);
-                                pending_resolves.reserve(rem);
-                                pending_resolve_meta.reserve(rem);
-                            }
-                            let slot_idx = if item_bubbled {
-                                DISCARDED_SLOT
-                            } else {
-                                let s = result_map.len();
+                            ctx.push_error(err);
+                            if field_def.ty.is_non_null() {
+                                item_bubbled = true;
+                            } else if !item_bubbled {
                                 result_map.push_unique(tpl.response_name.to_owned(), Value::Null);
-                                s
-                            };
-                            let end = deferred.map(|ends| PendingFieldEnd {
-                                ends,
-                                location: tpl.location,
-                                field_def,
-                                response_name: tpl.response_name,
-                                has_custom_resolver,
-                            });
-                            pending_resolve_meta.push((item_idx, slot_idx, f_idx, flat_idx, end));
-                            pending_resolves.push(fut);
+                            }
+                            continue;
                         }
                     }
-                }
-
-                if item_bubbled {
-                    if item_non_null {
-                        list_bubbled = true;
-                    }
-                    out.push(Value::Null);
                 } else {
-                    out.push(Value::Object(result_map));
-                }
-            }
+                    &empty_args
+                };
 
-            let mut end_field =
-                |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
-                    let (item_idx, _, _, flat_idx, end) = &mut pending_resolve_meta[i];
-                    if let Some(end) = end.take() {
-                        let field_path_slice =
-                            &flat_paths[*flat_idx * stride..(*flat_idx + 1) * stride];
-                        let item_local = resolved_item_locals
-                            .as_ref()
-                            .and_then(|v| v.get(*item_idx))
-                            .and_then(Option::as_ref)
-                            .unwrap_or(&owned_local);
-                        end.ends.finish(
-                            ctx.instrumentations,
-                            ctx.request_states,
-                            ctx.field_cb_mask,
-                            end.location,
-                            ctx.execution_id,
+                let base = &mut sync_bases[f_idx];
+                let has_custom_resolver = base.resolver.is_some();
+                let rctx = ResolveContext {
+                    schema: ctx.schema,
+                    parent: parent_val,
+                    parent_type: item_obj,
+                    field_def,
+                    field_node: tpl.nodes.first(),
+                    field_nodes: tpl.nodes.as_slice(),
+                    arguments,
+                    variables: ctx.variables,
+                    path: &sync_paths[f_idx],
+                    data: ctx.data,
+                    local_context: item_local,
+                    operation: ctx.operation,
+                    fragments: ctx.fragments,
+                    errors: &ctx.errors,
+                };
+                let wrap_ctx = FieldWrapContext {
+                    execution_id: ctx.execution_id,
+                    response_name: tpl.response_name,
+                    has_custom_resolver,
+                    resolve: rctx,
+                    extensions: ctx.extensions,
+                    request_state: None,
+                };
+                match run_field_layer_root(
+                    ctx.instrumentations,
+                    ctx.request_states,
+                    ctx.field_mask,
+                    ctx.field_cb_mask,
+                    tpl.location,
+                    wrap_ctx,
+                    base,
+                ) {
+                    (ResolveFuture::Ready(res), _) => {
+                        apply_wrapped_list_ready(
+                            ctx,
                             item_obj,
-                            end.field_def,
-                            end.response_name,
-                            end.has_custom_resolver,
-                            field_path_slice,
-                            ctx.data,
+                            list_borrowed,
+                            item_idx,
                             item_local,
-                            ctx.extensions,
+                            tpl,
+                            field_def,
                             res,
+                            &mut result_map,
+                            &mut item_bubbled,
+                            &mut pending_comp_meta,
+                            &mut pending_comps,
                         );
                     }
-                };
-            if pending_resolves.is_empty() {
-                Vec::new()
-            } else if pending_comps.is_empty() {
-                let mut res_join = JoinAll::new(pending_resolves);
-                std::future::poll_fn(|cx| res_join.poll_with(cx, &mut end_field)).await
-            } else {
-                let mut res_join = JoinAll::new(pending_resolves);
-                let mut comp_join = JoinAll::new(std::mem::take(&mut pending_comps));
-                let mut res_out = None;
-                let mut comp_out = None;
-                std::future::poll_fn(|cx| {
-                    if res_out.is_none()
-                        && let std::task::Poll::Ready(v) = res_join.poll_with(cx, &mut end_field)
-                    {
-                        res_out = Some(v);
-                    }
-                    if comp_out.is_none()
-                        && let std::task::Poll::Ready(v) =
-                            std::pin::Pin::new(&mut comp_join).poll(cx)
-                    {
-                        comp_out = Some(v);
-                    }
-                    if res_out.is_some() && comp_out.is_some() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                let comp_meta = std::mem::take(&mut pending_comp_meta);
-                for ((item_idx, slot_idx), outcome) in comp_meta.into_iter().zip(comp_out.unwrap())
-                {
-                    match outcome {
-                        FieldOutcome::Value(val) => {
-                            if slot_idx != DISCARDED_SLOT
-                                && let Value::Object(map) = &mut out[item_idx]
-                            {
-                                map.set_value_at(slot_idx, val);
-                            }
-                        }
-                        FieldOutcome::Omit => {}
-                        FieldOutcome::NullBubble => {
-                            out[item_idx] = Value::Null;
-                            if item_non_null {
-                                list_bubbled = true;
-                            }
-                        }
-                    }
-                }
-                res_out.unwrap()
-            }
-        };
+                    (ResolveFuture::Pending(first_fut), first_deferred) => {
+                        // First async field encountered: keep `sync_paths[f_idx]`
+                        // and `sync_bases[f_idx]` borrowed by `first_fut`,
+                        // allocate `flat_paths` / `bases` only for the
+                        // remaining fields, drive all pending fields
+                        // concurrently, and return directly.
+                        let first_f_idx = f_idx;
+                        let first_slot_idx = if item_bubbled {
+                            DISCARDED_SLOT
+                        } else {
+                            let s = result_map.len();
+                            result_map.push_unique(tpl.response_name.to_owned(), Value::Null);
+                            s
+                        };
+                        let first_end = first_deferred.map(|ends| PendingFieldEnd {
+                            ends,
+                            location: tpl.location,
+                            field_def,
+                            response_name: tpl.response_name,
+                            has_custom_resolver,
+                        });
 
-        for ((item_idx, slot_idx, f_idx, _, end), res) in
-            pending_resolve_meta.into_iter().zip(resolved_vals)
-        {
-            debug_assert!(
-                end.is_none(),
-                "every field end ran when its field completed"
-            );
-            let tpl = &templates[f_idx];
-            let field_def = tpl.field_def.expect("checked above");
-            match res {
-                Ok(rv)
-                    if !matches!(tpl.leaf_kind, LeafKind::NotLeaf)
-                        && is_valid_leaf_fast(tpl.leaf_kind, &rv.value) =>
-                {
-                    if slot_idx != DISCARDED_SLOT
-                        && let Value::Object(map) = &mut out[item_idx]
-                    {
-                        map.set_value_at(slot_idx, rv.value);
-                    }
-                }
-                res => {
-                    let list_node = PathNode::Saved(saved_list_path.as_slice());
-                    let item_node = PathNode::Index(&list_node, item_idx);
-                    let mut field_path =
-                        ExecPath::Lazy(PathNode::Field(&item_node, tpl.response_name));
-                    let item_local = resolved_item_locals
-                        .as_ref()
-                        .and_then(|v| v.get(item_idx))
-                        .and_then(Option::as_ref)
-                        .unwrap_or(&owned_local);
-                    let step = complete_wrapped_field_result(
-                        ctx,
-                        item_obj,
-                        field_def,
-                        tpl.field_name,
-                        &tpl.nodes,
-                        tpl.named_return_type,
-                        tpl.leaf_kind,
-                        tpl.child_selection.as_deref(),
-                        tpl.location,
-                        &mut field_path,
-                        item_local,
-                        res,
-                    );
-                    match step {
-                        StepResult::Ready(FieldOutcome::Value(val)) => {
-                            if slot_idx != DISCARDED_SLOT
-                                && let Value::Object(map) = &mut out[item_idx]
+                        let active_per_item =
+                            templates.iter().filter(|t| t.needs_wrapped_entry()).count();
+                        let rem_non_null = parent_items[item_idx + 1..]
+                            .iter()
+                            .filter(|v| !v.is_null())
+                            .count();
+                        let rem_this_item = templates[first_f_idx + 1..]
+                            .iter()
+                            .filter(|t| t.needs_wrapped_entry())
+                            .count();
+                        let rem_total = rem_this_item + rem_non_null * active_per_item;
+
+                        let mut flat_paths = Vec::with_capacity(rem_total * stride);
+                        let mut bases = Vec::with_capacity(rem_total);
+                        let push_entry =
+                            |flat_paths: &mut Vec<PathSegment>,
+                             bases: &mut Vec<WrappedFieldBase<'a>>,
+                             idx: usize,
+                             t: &WrappedFieldTemplate<'a>| {
+                                for &seg in list_borrowed {
+                                    match seg {
+                                        BorrowedPathSeg::Field(name) => {
+                                            flat_paths.push(PathSegment::Field(name.to_owned()));
+                                        }
+                                        BorrowedPathSeg::Index(i) => {
+                                            flat_paths.push(PathSegment::Index(i));
+                                        }
+                                    }
+                                }
+                                flat_paths.push(PathSegment::Index(idx));
+                                flat_paths.push(PathSegment::Field(t.response_name.to_owned()));
+                                bases.push(WrappedFieldBase {
+                                    field_name: t.field_name,
+                                    is_introspection: t.is_introspection,
+                                    resolver: t.resolver,
+                                    root_field_local: ctx.root_field_local,
+                                });
+                            };
+                        for t in &templates[first_f_idx + 1..] {
+                            if t.needs_wrapped_entry() {
+                                push_entry(&mut flat_paths, &mut bases, item_idx, t);
+                            }
+                        }
+                        for (rem_item_idx, item) in
+                            parent_items.iter().enumerate().skip(item_idx + 1)
+                        {
+                            if item.is_null() {
+                                continue;
+                            }
+                            for t in &templates {
+                                if t.needs_wrapped_entry() {
+                                    push_entry(&mut flat_paths, &mut bases, rem_item_idx, t);
+                                }
+                            }
+                        }
+
+                        // Sentinel flat_idx meaning `&sync_paths[first_f_idx]`.
+                        let first_sync_path: usize = usize::MAX;
+                        let mut pending_resolve_meta: Vec<(
+                            usize,
+                            usize,
+                            usize,
+                            usize,
+                            Option<PendingFieldEnd<'a>>,
+                        )> = Vec::with_capacity(rem_total.min(64) + 1);
+                        let resolved_vals = {
+                            let mut pending_resolves: Vec<
+                                BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>,
+                            > = Vec::with_capacity(rem_total.min(64) + 1);
+                            pending_resolve_meta.push((
+                                item_idx,
+                                first_slot_idx,
+                                first_f_idx,
+                                first_sync_path,
+                                first_end,
+                            ));
+                            pending_resolves.push(first_fut);
+
+                            let mut base_cursor = 0usize;
+                            let mut bases_iter = bases.iter_mut();
+                            let mut cur_result_map = Some(result_map);
+                            let mut cur_item_bubbled = item_bubbled;
+
+                            for (cur_item_idx, cur_parent_val) in
+                                parent_items.iter().enumerate().skip(item_idx)
                             {
-                                map.set_value_at(slot_idx, val);
+                                let start_f = if cur_item_idx == item_idx {
+                                    first_f_idx + 1
+                                } else {
+                                    0
+                                };
+                                if cur_item_idx != item_idx && cur_parent_val.is_null() {
+                                    if item_non_null {
+                                        let list_node = PathNode::Saved(list_borrowed);
+                                        let item_path = PathNode::Index(&list_node, cur_item_idx);
+                                        push_non_null_error(
+                                            ctx,
+                                            parent_type_name,
+                                            field_name,
+                                            field_span,
+                                            item_path.to_vec(),
+                                        );
+                                        list_bubbled = true;
+                                    }
+                                    out.push(Value::Null);
+                                    continue;
+                                }
+
+                                let cur_item_local = resolved_item_locals
+                                    .as_ref()
+                                    .and_then(|v| v.get(cur_item_idx))
+                                    .and_then(Option::as_ref)
+                                    .unwrap_or(&owned_local);
+                                let mut rmap = cur_result_map
+                                    .take()
+                                    .unwrap_or_else(|| OrderedMap::with_capacity(n));
+                                let mut ibubbled = if cur_item_idx == item_idx {
+                                    cur_item_bubbled
+                                } else {
+                                    false
+                                };
+                                cur_item_bubbled = false;
+
+                                for (cf_idx, ctpl) in templates.iter().enumerate().skip(start_f) {
+                                    let Some(cfield_def) = ctpl.field_def else {
+                                        continue;
+                                    };
+                                    if ctpl.bypass_default {
+                                        resolve_bypass_default_list_field(
+                                            ctx,
+                                            item_obj,
+                                            list_borrowed,
+                                            cur_item_idx,
+                                            cur_parent_val,
+                                            cur_item_local,
+                                            ctpl,
+                                            cfield_def,
+                                            &mut hints[cf_idx],
+                                            &mut rmap,
+                                            &mut ibubbled,
+                                            &mut pending_comp_meta,
+                                            &mut pending_comps,
+                                        );
+                                        continue;
+                                    }
+
+                                    let flat_idx = base_cursor;
+                                    base_cursor += 1;
+                                    let cbase = bases_iter
+                                        .next()
+                                        .expect("bases length matches remaining active fields");
+                                    let field_path_slice =
+                                        &flat_paths[flat_idx * stride..(flat_idx + 1) * stride];
+                                    let carguments: &OrderedMap<String, Value> =
+                                        if cfield_def.arguments.is_empty() {
+                                            &empty_args
+                                        } else if let Some(Some(res)) =
+                                            coerced_args.as_ref().and_then(|v| v.get(cf_idx))
+                                        {
+                                            match res {
+                                                Ok(args) => args,
+                                                Err(err_template) => {
+                                                    let mut err = err_template.clone();
+                                                    err.path = field_path_slice.to_vec();
+                                                    if err.locations.is_empty()
+                                                        && let Some(loc) = ctpl.location
+                                                    {
+                                                        err.locations.push(loc);
+                                                    }
+                                                    ctx.push_error(err);
+                                                    if cfield_def.ty.is_non_null() {
+                                                        ibubbled = true;
+                                                    } else if !ibubbled {
+                                                        rmap.push_unique(
+                                                            ctpl.response_name.to_owned(),
+                                                            Value::Null,
+                                                        );
+                                                    }
+                                                    continue;
+                                                }
+                                            }
+                                        } else {
+                                            &empty_args
+                                        };
+
+                                    let crctx = ResolveContext {
+                                        schema: ctx.schema,
+                                        parent: cur_parent_val,
+                                        parent_type: item_obj,
+                                        field_def: cfield_def,
+                                        field_node: ctpl.nodes.first(),
+                                        field_nodes: ctpl.nodes.as_slice(),
+                                        arguments: carguments,
+                                        variables: ctx.variables,
+                                        path: field_path_slice,
+                                        data: ctx.data,
+                                        local_context: cur_item_local,
+                                        operation: ctx.operation,
+                                        fragments: ctx.fragments,
+                                        errors: &ctx.errors,
+                                    };
+                                    let chas_custom = cbase.resolver.is_some();
+                                    let cwrap_ctx = FieldWrapContext {
+                                        execution_id: ctx.execution_id,
+                                        response_name: ctpl.response_name,
+                                        has_custom_resolver: chas_custom,
+                                        resolve: crctx,
+                                        extensions: ctx.extensions,
+                                        request_state: None,
+                                    };
+                                    match run_field_layer_root(
+                                        ctx.instrumentations,
+                                        ctx.request_states,
+                                        ctx.field_mask,
+                                        ctx.field_cb_mask,
+                                        ctpl.location,
+                                        cwrap_ctx,
+                                        cbase,
+                                    ) {
+                                        (ResolveFuture::Ready(res), _) => {
+                                            apply_wrapped_list_ready(
+                                                ctx,
+                                                item_obj,
+                                                list_borrowed,
+                                                cur_item_idx,
+                                                cur_item_local,
+                                                ctpl,
+                                                cfield_def,
+                                                res,
+                                                &mut rmap,
+                                                &mut ibubbled,
+                                                &mut pending_comp_meta,
+                                                &mut pending_comps,
+                                            );
+                                        }
+                                        (ResolveFuture::Pending(fut), deferred) => {
+                                            let slot_idx = if ibubbled {
+                                                DISCARDED_SLOT
+                                            } else {
+                                                let s = rmap.len();
+                                                rmap.push_unique(
+                                                    ctpl.response_name.to_owned(),
+                                                    Value::Null,
+                                                );
+                                                s
+                                            };
+                                            let end = deferred.map(|ends| PendingFieldEnd {
+                                                ends,
+                                                location: ctpl.location,
+                                                field_def: cfield_def,
+                                                response_name: ctpl.response_name,
+                                                has_custom_resolver: chas_custom,
+                                            });
+                                            pending_resolve_meta.push((
+                                                cur_item_idx,
+                                                slot_idx,
+                                                cf_idx,
+                                                flat_idx,
+                                                end,
+                                            ));
+                                            pending_resolves.push(fut);
+                                        }
+                                    }
+                                }
+
+                                if ibubbled {
+                                    if item_non_null {
+                                        list_bubbled = true;
+                                    }
+                                    out.push(Value::Null);
+                                } else {
+                                    out.push(Value::Object(rmap));
+                                }
+                            }
+                            debug_assert_eq!(base_cursor, rem_total);
+                            debug_assert!(bases_iter.next().is_none());
+
+                            let mut end_field = |i: usize,
+                                                 res: &Result<
+                                ResolvedValue,
+                                crate::error::FieldError,
+                            >| {
+                                let (e_item_idx, _, _, flat_idx, end) =
+                                    &mut pending_resolve_meta[i];
+                                if let Some(end) = end.take() {
+                                    let field_path_slice: &[PathSegment] = if *flat_idx
+                                        == first_sync_path
+                                    {
+                                        &sync_paths[first_f_idx]
+                                    } else {
+                                        &flat_paths[*flat_idx * stride..(*flat_idx + 1) * stride]
+                                    };
+                                    let e_item_local = resolved_item_locals
+                                        .as_ref()
+                                        .and_then(|v| v.get(*e_item_idx))
+                                        .and_then(Option::as_ref)
+                                        .unwrap_or(&owned_local);
+                                    end.ends.finish(
+                                        ctx.instrumentations,
+                                        ctx.request_states,
+                                        ctx.field_cb_mask,
+                                        end.location,
+                                        ctx.execution_id,
+                                        item_obj,
+                                        end.field_def,
+                                        end.response_name,
+                                        end.has_custom_resolver,
+                                        field_path_slice,
+                                        ctx.data,
+                                        e_item_local,
+                                        ctx.extensions,
+                                        res,
+                                    );
+                                }
+                            };
+                            if pending_comps.is_empty() {
+                                let mut res_join = JoinAll::new(pending_resolves);
+                                std::future::poll_fn(|cx| res_join.poll_with(cx, &mut end_field))
+                                    .await
+                            } else {
+                                let mut res_join = JoinAll::new(pending_resolves);
+                                let mut comp_join =
+                                    JoinAll::new(std::mem::take(&mut pending_comps));
+                                let mut res_out = None;
+                                let mut comp_out = None;
+                                std::future::poll_fn(|cx| {
+                                    if res_out.is_none()
+                                        && let std::task::Poll::Ready(v) =
+                                            res_join.poll_with(cx, &mut end_field)
+                                    {
+                                        res_out = Some(v);
+                                    }
+                                    if comp_out.is_none()
+                                        && let std::task::Poll::Ready(v) =
+                                            std::pin::Pin::new(&mut comp_join).poll(cx)
+                                    {
+                                        comp_out = Some(v);
+                                    }
+                                    if res_out.is_some() && comp_out.is_some() {
+                                        std::task::Poll::Ready(())
+                                    } else {
+                                        std::task::Poll::Pending
+                                    }
+                                })
+                                .await;
+                                apply_list_comp_outcomes(
+                                    &mut out,
+                                    item_non_null,
+                                    &mut list_bubbled,
+                                    std::mem::take(&mut pending_comp_meta),
+                                    comp_out.unwrap(),
+                                );
+                                res_out.unwrap()
+                            }
+                        };
+
+                        for ((r_item_idx, slot_idx, rf_idx, _, end), res) in
+                            pending_resolve_meta.into_iter().zip(resolved_vals)
+                        {
+                            debug_assert!(
+                                end.is_none(),
+                                "every field end ran when its field completed"
+                            );
+                            let rtpl = &templates[rf_idx];
+                            let rfield_def = rtpl.field_def.expect("checked above");
+                            match res {
+                                Ok(rv)
+                                    if !matches!(rtpl.leaf_kind, LeafKind::NotLeaf)
+                                        && is_valid_leaf_fast(rtpl.leaf_kind, &rv.value) =>
+                                {
+                                    if slot_idx != DISCARDED_SLOT
+                                        && let Value::Object(map) = &mut out[r_item_idx]
+                                    {
+                                        map.set_value_at(slot_idx, rv.value);
+                                    }
+                                }
+                                res => {
+                                    let list_node = PathNode::Saved(list_borrowed);
+                                    let item_node = PathNode::Index(&list_node, r_item_idx);
+                                    let mut field_path = ExecPath::Lazy(PathNode::Field(
+                                        &item_node,
+                                        rtpl.response_name,
+                                    ));
+                                    let r_item_local = resolved_item_locals
+                                        .as_ref()
+                                        .and_then(|v| v.get(r_item_idx))
+                                        .and_then(Option::as_ref)
+                                        .unwrap_or(&owned_local);
+                                    let step = complete_wrapped_field_result(
+                                        ctx,
+                                        item_obj,
+                                        rfield_def,
+                                        rtpl.field_name,
+                                        &rtpl.nodes,
+                                        rtpl.named_return_type,
+                                        rtpl.leaf_kind,
+                                        rtpl.child_selection.as_deref(),
+                                        rtpl.location,
+                                        &mut field_path,
+                                        r_item_local,
+                                        res,
+                                    );
+                                    match step {
+                                        StepResult::Ready(FieldOutcome::Value(val)) => {
+                                            if slot_idx != DISCARDED_SLOT
+                                                && let Value::Object(map) = &mut out[r_item_idx]
+                                            {
+                                                map.set_value_at(slot_idx, val);
+                                            }
+                                        }
+                                        StepResult::Ready(FieldOutcome::Omit) => {}
+                                        StepResult::Ready(FieldOutcome::NullBubble) => {
+                                            out[r_item_idx] = Value::Null;
+                                            if item_non_null {
+                                                list_bubbled = true;
+                                            }
+                                        }
+                                        StepResult::Pending(fut) => {
+                                            pending_comp_meta.push((r_item_idx, slot_idx));
+                                            pending_comps.push(fut);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        StepResult::Ready(FieldOutcome::Omit) => {}
-                        StepResult::Ready(FieldOutcome::NullBubble) => {
-                            out[item_idx] = Value::Null;
-                            if item_non_null {
-                                list_bubbled = true;
-                            }
+
+                        if !pending_comps.is_empty() {
+                            let outcomes = JoinAll::new(pending_comps).await;
+                            apply_list_comp_outcomes(
+                                &mut out,
+                                item_non_null,
+                                &mut list_bubbled,
+                                pending_comp_meta,
+                                outcomes,
+                            );
                         }
-                        StepResult::Pending(fut) => {
-                            pending_comp_meta.push((item_idx, slot_idx));
-                            pending_comps.push(fut);
-                        }
+
+                        return if list_bubbled {
+                            Err(NullBubble)
+                        } else {
+                            Ok(Value::List(out))
+                        };
                     }
                 }
+            }
+
+            if item_bubbled {
+                if item_non_null {
+                    list_bubbled = true;
+                }
+                out.push(Value::Null);
+            } else {
+                out.push(Value::Object(result_map));
             }
         }
 
         if !pending_comps.is_empty() {
             let outcomes = JoinAll::new(pending_comps).await;
-            for ((item_idx, slot_idx), outcome) in pending_comp_meta.into_iter().zip(outcomes) {
-                match outcome {
-                    FieldOutcome::Value(val) => {
-                        if slot_idx != DISCARDED_SLOT
-                            && let Value::Object(map) = &mut out[item_idx]
-                        {
-                            map.set_value_at(slot_idx, val);
-                        }
-                    }
-                    FieldOutcome::Omit => {}
-                    FieldOutcome::NullBubble => {
-                        out[item_idx] = Value::Null;
-                        if item_non_null {
-                            list_bubbled = true;
-                        }
-                    }
-                }
-            }
+            apply_list_comp_outcomes(
+                &mut out,
+                item_non_null,
+                &mut list_bubbled,
+                pending_comp_meta,
+                outcomes,
+            );
         }
 
         if list_bubbled {

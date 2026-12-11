@@ -19,8 +19,8 @@ use artemis_core::{
     BoxFuture, ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionRequest, ExecutionResponse,
     FieldError, FieldInstrumentationContext, FieldWrapContext, FieldWrapper, GraphQLError,
     Instrumentation, InstrumentationPhases, MaxDepthInstrumentation, NextExecute, NextField,
-    NextParse, NextSubscribe, NextValidate, OrderedMap, ParseContext, ParseResult, RequestAction,
-    RequestContext, RequestEndContext, ResolveFuture, Schema, SchemaBuilder, Stream,
+    NextParse, NextSubscribe, NextValidate, OrderedMap, ParseContext, ParseResult, PathSegment,
+    RequestAction, RequestContext, RequestEndContext, ResolveFuture, Schema, SchemaBuilder, Stream,
     SubscribeContext, ValidateContext, ValidateResult, ValidationCacheability, Value, execute,
     execute_document, execute_incremental, subscribe, subscription,
 };
@@ -2439,4 +2439,203 @@ async fn incremental_execute_only_and_field_only_phase_isolation() {
     assert_eq!(field_hook_exec_ends.load(Ordering::SeqCst), 0);
     assert_eq!(field_hook_starts.load(Ordering::SeqCst), 2);
     assert_eq!(field_hook_ends.load(Ordering::SeqCst), 2);
+}
+
+type FieldPathRecord = (String, String, Vec<PathSegment>);
+type FieldPathEvent = (&'static str, FieldPathRecord);
+
+struct ListFieldPathObserver {
+    events: Arc<Mutex<Vec<FieldPathEvent>>>,
+}
+impl Instrumentation for ListFieldPathObserver {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+    fn on_field_start(
+        &self,
+        ctx: &FieldInstrumentationContext<'_>,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        self.events.lock().unwrap().push((
+            "start",
+            (
+                ctx.field_def.name.clone(),
+                ctx.response_name.to_owned(),
+                ctx.path.to_vec(),
+            ),
+        ));
+        None
+    }
+    fn on_field_end(
+        &self,
+        ctx: &FieldInstrumentationContext<'_>,
+        _state: Option<Box<dyn std::any::Any + Send>>,
+        _result: Result<&Value, &GraphQLError>,
+    ) {
+        self.events.lock().unwrap().push((
+            "end",
+            (
+                ctx.field_def.name.clone(),
+                ctx.response_name.to_owned(),
+                ctx.path.to_vec(),
+            ),
+        ));
+    }
+}
+
+struct PassThroughPathWrapper {
+    wrapped: Arc<Mutex<Vec<FieldPathRecord>>>,
+}
+impl Instrumentation for PassThroughPathWrapper {
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+impl FieldWrapper for PassThroughPathWrapper {
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        self.wrapped.lock().unwrap().push((
+            ctx.resolve.field_def.name.clone(),
+            ctx.response_name.to_owned(),
+            ctx.resolve.path.to_vec(),
+        ));
+        next.resolve(ctx)
+    }
+}
+
+fn build_wrapped_list_unknown_field_schema() -> Schema {
+    SchemaBuilder::new()
+        .add_sdl("type Query { items: [Item!]! } type Item { a: String b: String }")
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![
+                Value::object([("a", Value::from("A0")), ("b", Value::from("B0"))]),
+                Value::object([("a", Value::from("A1")), ("b", Value::from("B1"))]),
+            ]))
+        })
+        .async_resolver("Item", "a", |ctx| {
+            let raw = match ctx.parent {
+                Value::Object(map) => match map.get("a") {
+                    Some(Value::String(s)) => s.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            async move {
+                tokio::task::yield_now().await;
+                Ok(Value::from(format!("async-{raw}")))
+            }
+        })
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn wrapped_list_pending_unknown_field_keeps_paths_and_bases_aligned() {
+    let item_path = |idx: usize, name: &str| -> FieldPathRecord {
+        (
+            name.to_owned(),
+            name.to_owned(),
+            vec![
+                PathSegment::Field("items".into()),
+                PathSegment::Index(idx),
+                PathSegment::Field(name.into()),
+            ],
+        )
+    };
+    let schema = build_wrapped_list_unknown_field_schema();
+
+    let expected_data = Some(Value::object([(
+        "items",
+        Value::List(vec![
+            Value::object([("a", Value::from("async-A0")), ("b", Value::from("B0"))]),
+            Value::object([("a", Value::from("async-A1")), ("b", Value::from("B1"))]),
+        ]),
+    )]));
+    let expected_item_paths = vec![
+        item_path(0, "a"),
+        item_path(0, "b"),
+        item_path(1, "a"),
+        item_path(1, "b"),
+    ];
+
+    // 1. Field callbacks + FieldWrapper: unknown field `bogus` has `field_def == None`
+    //    and `bypass_default == false`.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let wrapped = Arc::new(Mutex::new(Vec::new()));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ items { a bogus b } }")
+            .validate(false)
+            .instrumentation(Arc::new(ListFieldPathObserver {
+                events: Arc::clone(&events),
+            }))
+            .instrumentation(Arc::new(PassThroughPathWrapper {
+                wrapped: Arc::clone(&wrapped),
+            })),
+    )
+    .await;
+
+    assert!(
+        resp.errors.is_empty(),
+        "unexpected errors: {:?}",
+        resp.errors
+    );
+    assert_eq!(resp.data, expected_data);
+    let wrapped_items: Vec<_> = wrapped
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, path)| path.len() == 3)
+        .cloned()
+        .collect();
+    assert_eq!(wrapped_items, expected_item_paths);
+    {
+        let recorded = events.lock().unwrap();
+        let starts: Vec<_> = recorded
+            .iter()
+            .filter(|(kind, (_, _, path))| *kind == "start" && path.len() == 3)
+            .map(|(_, rec)| rec.clone())
+            .collect();
+        assert_eq!(starts, expected_item_paths);
+
+        let mut ends: Vec<_> = recorded
+            .iter()
+            .filter(|(kind, (_, _, path))| *kind == "end" && path.len() == 3)
+            .map(|(_, rec)| rec.clone())
+            .collect();
+        ends.sort_by(|a, b| format!("{:?}", a.2).cmp(&format!("{:?}", b.2)));
+        let mut expected_ends = expected_item_paths.clone();
+        expected_ends.sort_by(|a, b| format!("{:?}", a.2).cmp(&format!("{:?}", b.2)));
+        assert_eq!(ends, expected_ends);
+    }
+
+    // 2. FieldWrapper without field callbacks: unknown field `bogus` has `field_def == None`
+    //    and `bypass_default == true`.
+    let wrapped_only = Arc::new(Mutex::new(Vec::new()));
+    let resp_only = execute(
+        &schema,
+        ExecutionRequest::new("{ items { a bogus b } }")
+            .validate(false)
+            .instrumentation(Arc::new(PassThroughPathWrapper {
+                wrapped: Arc::clone(&wrapped_only),
+            })),
+    )
+    .await;
+
+    assert!(
+        resp_only.errors.is_empty(),
+        "unexpected errors: {:?}",
+        resp_only.errors
+    );
+    assert_eq!(resp_only.data, expected_data);
+    let wrapped_only_items: Vec<_> = wrapped_only
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, _, path)| path.len() == 3)
+        .cloned()
+        .collect();
+    assert_eq!(wrapped_only_items, expected_item_paths);
 }

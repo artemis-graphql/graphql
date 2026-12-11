@@ -6,14 +6,17 @@
 //! to tracing backends. Matches the OpenTelemetry semantic convention example:
 //! `query findBookById { bookById(id: ?) { name } }`.
 
-use std::fmt::Write;
-
 use artemis_parser as ast;
 
 /// Print an executable GraphQL [`ast::Document`] in compact form with literal
 /// values (`String`, `Int`, `Float`) replaced by `?`.
 pub fn sanitize_document(document: &ast::Document) -> String {
-    let mut out = String::with_capacity(64);
+    let mut out = String::with_capacity(estimate_capacity(document));
+    sanitize_document_into(document, &mut out);
+    out
+}
+
+pub(crate) fn sanitize_document_into(document: &ast::Document, out: &mut String) {
     let mut first = true;
     for def in &document.definitions {
         match def {
@@ -22,19 +25,31 @@ pub fn sanitize_document(document: &ast::Document) -> String {
                     out.push(' ');
                 }
                 first = false;
-                write_operation(&mut out, op);
+                write_operation(out, op);
             }
             ast::Definition::Fragment(frag) => {
                 if !first {
                     out.push(' ');
                 }
                 first = false;
-                write_fragment(&mut out, frag);
+                write_fragment(out, frag);
             }
             _ => {}
         }
     }
-    out
+}
+
+fn estimate_capacity(document: &ast::Document) -> usize {
+    let mut total = 0usize;
+    for def in &document.definitions {
+        let span = match def {
+            ast::Definition::Operation(op) => op.span,
+            ast::Definition::Fragment(frag) => frag.span,
+            _ => continue,
+        };
+        total += span.end.saturating_sub(span.start) as usize;
+    }
+    total.max(64)
 }
 
 fn write_operation(out: &mut String, op: &ast::OperationDefinition) {
@@ -69,12 +84,10 @@ fn write_operation(out: &mut String, op: &ast::OperationDefinition) {
 }
 
 fn write_fragment(out: &mut String, frag: &ast::FragmentDefinition) {
-    let _ = write!(
-        out,
-        "fragment {} on {}",
-        frag.name.as_str(),
-        frag.type_condition.as_str()
-    );
+    out.push_str("fragment ");
+    out.push_str(frag.name.as_str());
+    out.push_str(" on ");
+    out.push_str(frag.type_condition.as_str());
     write_directives(out, &frag.directives);
     out.push(' ');
     write_selection_set(out, &frag.selection_set);

@@ -851,3 +851,164 @@ async fn zero_max_depth_disables_field_phase_like_disabled() {
         );
     }
 }
+
+#[tokio::test]
+async fn mixed_sync_and_async_list_resolvers_emit_exact_field_spans() {
+    for mode in [FieldSpans::Resolvers, FieldSpans::All] {
+        let (provider, exporter) = test_tracer();
+        let server = Server::builder()
+            .sdl(
+                "type Query { items: [Item!]! }
+                 type Item { id: Int! tag: String! computed: String! }",
+            )
+            .query("items", |_| {
+                Ok(vec![
+                    Value::object([("id", Value::Int(0)), ("tag", Value::from("a"))]),
+                    Value::object([("id", Value::Int(1)), ("tag", Value::from("b"))]),
+                    Value::object([("id", Value::Int(2)), ("tag", Value::from("c"))]),
+                ])
+            })
+            .resolver("Item", "computed", |ctx| {
+                let id: i64 = ctx.parent_field("id").unwrap();
+                async move {
+                    if id == 1 {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(format!("c-{id}"))
+                }
+            })
+            .instrumentation(
+                OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                    .field_spans(mode.clone()),
+            )
+            .build()
+            .unwrap();
+
+        let resp = server
+            .execute(Request::new("{ items { id tag computed } }"))
+            .await;
+        assert!(resp.is_ok(), "{mode:?}: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"id":0,"tag":"a","computed":"c-0"},{"id":1,"tag":"b","computed":"c-1"},{"id":2,"tag":"c","computed":"c-2"}]}}"#
+        );
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let mut paths: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| attr_str(s, semconv::GRAPHQL_FIELD_PATH))
+            .collect();
+        paths.sort_unstable();
+        if matches!(mode, FieldSpans::Resolvers) {
+            assert_eq!(
+                paths,
+                vec![
+                    "items",
+                    "items.0.computed",
+                    "items.1.computed",
+                    "items.2.computed",
+                ]
+            );
+        } else {
+            assert_eq!(
+                paths,
+                vec![
+                    "items",
+                    "items.0.computed",
+                    "items.0.id",
+                    "items.0.tag",
+                    "items.1.computed",
+                    "items.1.id",
+                    "items.1.tag",
+                    "items.2.computed",
+                    "items.2.id",
+                    "items.2.tag",
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn field_meta_cache_distinguishes_return_types_across_schemas() {
+    let (provider, exporter) = test_tracer();
+
+    let server_int = Server::builder()
+        .sdl("type Query { item: Item! } type Item { value: Int! }")
+        .query("item", |_| Ok(Value::object([("value", Value::Int(7))])))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test")).field_spans(FieldSpans::All),
+        )
+        .build()
+        .unwrap();
+    let server_str = Server::builder()
+        .sdl("type Query { item: Item! } type Item { value: String! }")
+        .query("item", |_| {
+            Ok(Value::object([("value", Value::from("seven"))]))
+        })
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test")).field_spans(FieldSpans::All),
+        )
+        .build()
+        .unwrap();
+
+    assert!(
+        server_int
+            .execute(Request::new("{ item { value } }"))
+            .await
+            .is_ok()
+    );
+    let spans_int = exporter.get_finished_spans().unwrap();
+    let val_int = find_span(&spans_int, "Item.value");
+    assert_eq!(
+        attr_str(val_int, semconv::GRAPHQL_FIELD_RETURN_TYPE),
+        Some("Int!")
+    );
+    exporter.reset();
+
+    assert!(
+        server_str
+            .execute(Request::new("{ item { value } }"))
+            .await
+            .is_ok()
+    );
+    let spans_str = exporter.get_finished_spans().unwrap();
+    let val_str = find_span(&spans_str, "Item.value");
+    assert_eq!(
+        attr_str(val_str, semconv::GRAPHQL_FIELD_RETURN_TYPE),
+        Some("String!")
+    );
+}
+
+#[tokio::test]
+async fn sanitized_document_cache_handles_multi_operation_requests() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(
+        OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .document_recording(DocumentRecording::Sanitized)
+            .include_operation_name_in_span_name(true),
+    );
+
+    let multi = r#"
+        query First { user(id: "secret-1") { id } }
+        query Second { user(id: "secret-2") { name } }
+    "#;
+
+    // Run twice each (miss + DocumentCache hit) for both operation names.
+    for (op, expected_name) in [
+        ("First", "query First"),
+        ("First", "query First"),
+        ("Second", "query Second"),
+        ("Second", "query Second"),
+    ] {
+        let resp = server.execute(Request::new(multi).operation_name(op)).await;
+        assert!(resp.is_ok(), "{op}: {:?}", resp.errors);
+        let spans = exporter.get_finished_spans().unwrap();
+        let root = find_span(&spans, expected_name);
+        assert_eq!(attr_str(root, semconv::GRAPHQL_OPERATION_NAME), Some(op));
+        let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
+        assert!(!doc.contains("secret-1") && !doc.contains("secret-2"));
+        assert!(doc.contains("user(id: ?)"));
+        exporter.reset();
+    }
+}
