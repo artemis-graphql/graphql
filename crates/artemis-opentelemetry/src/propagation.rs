@@ -45,31 +45,58 @@ impl ParentTraceContext {
     /// [`W3cTraceContextPropagator`] when no global propagator yields a valid
     /// span context.
     ///
-    /// Returns `None` if no valid remote span context is present, so callers
-    /// can avoid inserting anything into request data (and preserve any
-    /// ambient [`Context::current()`]).
+    /// When the carrier yields a valid span context, the returned
+    /// [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
+    /// Returns `None` if no valid span context was extracted from `extractor`
+    /// (including when the ambient [`Context::current()`] already carries a
+    /// valid span), so callers can avoid inserting anything into request data
+    /// and let request execution fall back to the ambient context.
     pub fn extract(extractor: &dyn Extractor) -> Option<Self> {
-        let global_cx = global::get_text_map_propagator(|p| p.extract(extractor));
-        if global_cx.span().span_context().is_valid() {
-            return Some(Self(global_cx));
-        }
-        let w3c_cx = W3cTraceContextPropagator::new().extract(extractor);
-        if w3c_cx.span().span_context().is_valid() {
-            return Some(Self(w3c_cx));
-        }
-        None
+        Context::map_current(|ambient| {
+            let global_result = global::get_text_map_propagator(|p| {
+                Self::extract_from_ambient(ambient, extractor, p)
+            });
+            if global_result.is_some() {
+                return global_result;
+            }
+            W3cTraceContextPropagator::extract_span_context(extractor)
+                .map(|sc| Self(ambient.with_remote_span_context(sc)))
+        })
     }
 
     /// Extract a [`ParentTraceContext`] from any [`Extractor`] using an
     /// explicit [`TextMapPropagator`].
     ///
-    /// Returns `None` if `propagator` does not extract a valid span context.
+    /// When `propagator` extracts a valid span context from `extractor`, the
+    /// returned [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
+    /// Returns `None` if `propagator` does not extract a valid span context
+    /// from `extractor` (including when the ambient [`Context::current()`]
+    /// already carries a valid span).
     pub fn extract_with(
         extractor: &dyn Extractor,
         propagator: &dyn TextMapPropagator,
     ) -> Option<Self> {
-        let cx = propagator.extract(extractor);
-        cx.span().span_context().is_valid().then_some(Self(cx))
+        Context::map_current(|ambient| Self::extract_from_ambient(ambient, extractor, propagator))
+    }
+
+    fn extract_from_ambient(
+        ambient: &Context,
+        extractor: &dyn Extractor,
+        propagator: &dyn TextMapPropagator,
+    ) -> Option<Self> {
+        let extracted = propagator.extract_with_context(ambient, extractor);
+        let extracted_new_span = {
+            let span = extracted.span();
+            let extracted_sc = span.span_context();
+            extracted_sc.is_valid() && extracted_sc != ambient.span().span_context()
+        };
+        extracted_new_span.then_some(Self(extracted))
     }
 
     /// Extract a [`ParentTraceContext`] from HTTP request headers (for example
@@ -77,8 +104,14 @@ impl ParentTraceContext {
     /// global [`TextMapPropagator`], falling back to
     /// [`W3cTraceContextPropagator`].
     ///
+    /// When a valid trace context header is present, the returned
+    /// [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
     /// Returns `None` when no valid trace context header (such as W3C
-    /// `traceparent`) is present.
+    /// `traceparent`) is present, even if the ambient [`Context::current()`]
+    /// already carries a valid span.
     #[cfg(feature = "http")]
     pub fn from_headers(headers: &http::HeaderMap) -> Option<Self> {
         Self::extract(&HeaderMapExtractor(headers))
@@ -86,6 +119,15 @@ impl ParentTraceContext {
 
     /// Extract a [`ParentTraceContext`] from HTTP request headers using an
     /// explicit [`TextMapPropagator`].
+    ///
+    /// When `propagator` extracts a valid span context from `headers`, the
+    /// returned [`ParentTraceContext`] is built on top of the ambient
+    /// [`Context::current()`], preserving any custom context values or baggage
+    /// already attached to it.
+    ///
+    /// Returns `None` when `propagator` does not extract a valid span context
+    /// from `headers`, even if the ambient [`Context::current()`] already
+    /// carries a valid span.
     #[cfg(feature = "http")]
     pub fn from_headers_with(
         headers: &http::HeaderMap,
@@ -151,117 +193,212 @@ impl W3cTraceContextPropagator {
 
     fn extract_span_context(extractor: &dyn Extractor) -> Option<SpanContext> {
         let header = extractor.get(TRACEPARENT_HEADER)?.trim().as_bytes();
-        let extended = match scan_traceparent(header) {
-            TraceparentPhase::Flags(2) => false,
-            TraceparentPhase::Extension => true,
-            _ => return None,
-        };
-        // The scan fixed every field's position and made it lowercase hex.
-        let version = hex_value(&header[0..2]);
-        if version > u128::from(MAX_VERSION)
-            || (version == u128::from(SUPPORTED_VERSION) && extended)
-        {
-            return None;
-        }
-        let trace_id = TraceId::from(hex_value(&header[3..35]));
-        #[allow(clippy::cast_possible_truncation)] // 16 hex digits
-        let span_id = SpanId::from(hex_value(&header[36..52]) as u64);
-        #[allow(clippy::cast_possible_truncation)] // 2 hex digits
-        let flags = hex_value(&header[53..55]) as u8;
-        let trace_flags = TraceFlags::new(flags) & TraceFlags::SAMPLED;
+        let (trace_id, span_id, trace_flags) = parse_traceparent_bytes(header)?;
 
         let trace_state = extractor
             .get(TRACESTATE_HEADER)
             .and_then(|s| TraceState::from_str(s).ok())
             .unwrap_or_default();
 
-        // `is_valid` rejects an all-zero trace-id or parent-id.
-        let span_context = SpanContext::new(trace_id, span_id, trace_flags, true, trace_state);
-        span_context.is_valid().then_some(span_context)
+        Some(SpanContext::new(
+            trace_id,
+            span_id,
+            trace_flags,
+            true,
+            trace_state,
+        ))
     }
 }
 
-/// Where the `traceparent` scanner is: the field being read and how many of
-/// its lowercase hex digits it has read (W3C Trace Context, `version "-"
-/// trace-id "-" parent-id "-" trace-flags`, then for future versions
-/// `"-" anything`). `Flags(2)` at the end of input is a complete header;
-/// `Extension` is one with a trailing extension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TraceparentPhase {
-    Version(u8),
-    TraceId(u8),
-    ParentId(u8),
-    Flags(u8),
-    Extension,
-    Reject,
-}
-
-/// Class of one `traceparent` byte.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TraceparentByte {
-    /// `0-9` or `a-f` (uppercase hex is not allowed).
-    Hex,
-    Dash,
-    Other,
-}
-
-const VERSION_DIGITS: u8 = 2;
-const TRACE_ID_DIGITS: u8 = 32;
-const PARENT_ID_DIGITS: u8 = 16;
-const FLAGS_DIGITS: u8 = 2;
-
-/// Transition function of the `traceparent` scanner, the exact table of
-/// `spec/Traceparent.tla` (pinned by
-/// `tests::traceparent_step_agrees_with_spec_on_every_pair`).
-pub(crate) const fn traceparent_step(
-    phase: TraceparentPhase,
-    byte: TraceparentByte,
-) -> TraceparentPhase {
-    use TraceparentByte as B;
-    use TraceparentPhase as P;
-    match (phase, byte) {
-        (P::Version(n), B::Hex) if n < VERSION_DIGITS => P::Version(n + 1),
-        (P::Version(VERSION_DIGITS), B::Dash) => P::TraceId(0),
-        (P::TraceId(n), B::Hex) if n < TRACE_ID_DIGITS => P::TraceId(n + 1),
-        (P::TraceId(TRACE_ID_DIGITS), B::Dash) => P::ParentId(0),
-        (P::ParentId(n), B::Hex) if n < PARENT_ID_DIGITS => P::ParentId(n + 1),
-        (P::ParentId(PARENT_ID_DIGITS), B::Dash) => P::Flags(0),
-        (P::Flags(n), B::Hex) if n < FLAGS_DIGITS => P::Flags(n + 1),
-        (P::Flags(FLAGS_DIGITS), B::Dash) | (P::Extension, _) => P::Extension,
-        _ => P::Reject,
+/// Lowercase hex nibble lookup (`0..=15` for `0-9` / `a-f`, `0xFF` otherwise).
+const HEX_NIBBLE: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0;
+    while i < 10 {
+        table[(b'0' + i) as usize] = i;
+        i += 1;
     }
-}
-
-const fn classify(byte: u8) -> TraceparentByte {
-    match byte {
-        b'0'..=b'9' | b'a'..=b'f' => TraceparentByte::Hex,
-        b'-' => TraceparentByte::Dash,
-        _ => TraceparentByte::Other,
+    let mut j = 0;
+    while j < 6 {
+        table[(b'a' + j) as usize] = 10 + j;
+        j += 1;
     }
+    table
+};
+
+/// Two-character lowercase hex encodings for every byte `0x00..=0xff`.
+const HEX_BYTE_PAIRS: &str = "000102030405060708090a0b0c0d0e0f\
+    101112131415161718191a1b1c1d1e1f\
+    202122232425262728292a2b2c2d2e2f\
+    303132333435363738393a3b3c3d3e3f\
+    404142434445464748494a4b4c4d4e4f\
+    505152535455565758595a5b5c5d5e5f\
+    606162636465666768696a6b6c6d6e6f\
+    707172737475767778797a7b7c7d7e7f\
+    808182838485868788898a8b8c8d8e8f\
+    909192939495969798999a9b9c9d9e9f\
+    a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\
+    b0b1b2b3b4b5b6b7b8b9babbbcbdbebf\
+    c0c1c2c3c4c5c6c7c8c9cacbcccdcecf\
+    d0d1d2d3d4d5d6d7d8d9dadbdcdddedf\
+    e0e1e2e3e4e5e6e7e8e9eaebecedeeef\
+    f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+
+/// Single-pass W3C `traceparent` parser implementing the exact positional
+/// syntax proved equivalent to `spec/Traceparent.tla` (`AcceptsIffWellFormed`):
+/// `2HEX "-" 32HEX "-" 16HEX "-" 2HEX`, optionally followed by `"-"` and
+/// trailing extension bytes for versions `> 00`.
+#[inline]
+fn parse_traceparent_bytes(header: &[u8]) -> Option<(TraceId, SpanId, TraceFlags)> {
+    if header.len() < 55 || header[2] != b'-' || header[35] != b'-' || header[52] != b'-' {
+        return None;
+    }
+    let extended = if header.len() == 55 {
+        false
+    } else if header[55] == b'-' {
+        true
+    } else {
+        return None;
+    };
+
+    let v0 = HEX_NIBBLE[usize::from(header[0])];
+    let v1 = HEX_NIBBLE[usize::from(header[1])];
+    if ((v0 | v1) & 0xF0) != 0 {
+        return None;
+    }
+    let version = (v0 << 4) | v1;
+    if version > MAX_VERSION || (version == SUPPORTED_VERSION && extended) {
+        return None;
+    }
+
+    let mut err = 0u8;
+    let mut trace_bytes = [0u8; 16];
+    let mut trace_or = 0u8;
+    for (i, dst) in trace_bytes.iter_mut().enumerate() {
+        let hi = HEX_NIBBLE[usize::from(header[3 + i * 2])];
+        let lo = HEX_NIBBLE[usize::from(header[4 + i * 2])];
+        err |= hi | lo;
+        let byte = (hi << 4) | lo;
+        trace_or |= byte;
+        *dst = byte;
+    }
+    let mut span_bytes = [0u8; 8];
+    let mut span_or = 0u8;
+    for (i, dst) in span_bytes.iter_mut().enumerate() {
+        let hi = HEX_NIBBLE[usize::from(header[36 + i * 2])];
+        let lo = HEX_NIBBLE[usize::from(header[37 + i * 2])];
+        err |= hi | lo;
+        let byte = (hi << 4) | lo;
+        span_or |= byte;
+        *dst = byte;
+    }
+    let f0 = HEX_NIBBLE[usize::from(header[53])];
+    let f1 = HEX_NIBBLE[usize::from(header[54])];
+    err |= f0 | f1;
+    if (err & 0xF0) != 0 || trace_or == 0 || span_or == 0 {
+        return None;
+    }
+
+    let trace_id = TraceId::from_bytes(trace_bytes);
+    let span_id = SpanId::from_bytes(span_bytes);
+    let flags = (f0 << 4) | f1;
+    let trace_flags = TraceFlags::new(flags) & TraceFlags::SAMPLED;
+    Some((trace_id, span_id, trace_flags))
 }
 
-/// Run the scanner over a whole header value.
-pub(crate) fn scan_traceparent(header: &[u8]) -> TraceparentPhase {
-    let mut phase = TraceparentPhase::Version(0);
-    for &byte in header {
-        phase = traceparent_step(phase, classify(byte));
-        if phase == TraceparentPhase::Reject || phase == TraceparentPhase::Extension {
-            break;
+#[cfg(test)]
+mod traceparent_spec_tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TraceparentPhase {
+        Version(u8),
+        TraceId(u8),
+        ParentId(u8),
+        Flags(u8),
+        Extension,
+        Reject,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TraceparentByte {
+        Hex,
+        Dash,
+        Other,
+    }
+
+    const fn traceparent_step(phase: TraceparentPhase, byte: TraceparentByte) -> TraceparentPhase {
+        use TraceparentByte as B;
+        use TraceparentPhase as P;
+        match (phase, byte) {
+            (P::Version(n), B::Hex) if n < 2 => P::Version(n + 1),
+            (P::Version(2), B::Dash) => P::TraceId(0),
+            (P::TraceId(n), B::Hex) if n < 32 => P::TraceId(n + 1),
+            (P::TraceId(32), B::Dash) => P::ParentId(0),
+            (P::ParentId(n), B::Hex) if n < 16 => P::ParentId(n + 1),
+            (P::ParentId(16), B::Dash) => P::Flags(0),
+            (P::Flags(n), B::Hex) if n < 2 => P::Flags(n + 1),
+            (P::Flags(2), B::Dash) | (P::Extension, _) => P::Extension,
+            _ => P::Reject,
         }
     }
-    phase
-}
 
-/// Value of a run of lowercase hex digits (at most 32) checked by the scanner.
-fn hex_value(digits: &[u8]) -> u128 {
-    digits.iter().fold(0, |acc, &b| {
-        let nibble = if b.is_ascii_digit() {
-            b - b'0'
-        } else {
-            b - b'a' + 10
-        };
-        (acc << 4) | u128::from(nibble)
-    })
+    const fn classify(byte: u8) -> TraceparentByte {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'f' => TraceparentByte::Hex,
+            b'-' => TraceparentByte::Dash,
+            _ => TraceparentByte::Other,
+        }
+    }
+
+    fn scan_traceparent(header: &[u8]) -> TraceparentPhase {
+        let mut phase = TraceparentPhase::Version(0);
+        for &byte in header {
+            phase = traceparent_step(phase, classify(byte));
+            if phase == TraceparentPhase::Reject || phase == TraceparentPhase::Extension {
+                break;
+            }
+        }
+        phase
+    }
+
+    #[test]
+    fn fast_parser_matches_tla_scanner_syntax_at_every_position() {
+        let base = *b"01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert!(parse_traceparent_bytes(&base).is_some());
+        assert_eq!(scan_traceparent(&base), TraceparentPhase::Flags(2));
+
+        // Perturb every single position with a non-matching byte class.
+        for pos in 0..base.len() {
+            for &ch in b"-0Ag+ " {
+                let mut mutated = base;
+                mutated[pos] = ch;
+                let spec_ok = matches!(
+                    scan_traceparent(&mutated),
+                    TraceparentPhase::Flags(2) | TraceparentPhase::Extension
+                );
+                assert_eq!(
+                    parse_traceparent_bytes(&mutated).is_some(),
+                    spec_ok,
+                    "mismatch at pos {pos} byte {:?}",
+                    ch as char
+                );
+            }
+        }
+        // Truncations and extensions.
+        for len in 0..base.len() {
+            assert!(parse_traceparent_bytes(&base[..len]).is_none());
+        }
+        let mut ext_ok = base.to_vec();
+        ext_ok.extend_from_slice(b"-foo");
+        assert!(parse_traceparent_bytes(&ext_ok).is_some());
+        assert_eq!(scan_traceparent(&ext_ok), TraceparentPhase::Extension);
+
+        let mut ext_bad = base.to_vec();
+        ext_bad.push(b'x');
+        assert!(parse_traceparent_bytes(&ext_bad).is_none());
+        assert_eq!(scan_traceparent(&ext_bad), TraceparentPhase::Reject);
+    }
 }
 
 impl TextMapPropagator for W3cTraceContextPropagator {
@@ -269,15 +406,19 @@ impl TextMapPropagator for W3cTraceContextPropagator {
         let span = cx.span();
         let sc = span.span_context();
         if sc.is_valid() {
-            injector.set(
-                TRACEPARENT_HEADER,
-                format!(
-                    "{SUPPORTED_VERSION:02x}-{}-{}-{:02x}",
-                    sc.trace_id(),
-                    sc.span_id(),
-                    sc.trace_flags() & TraceFlags::SAMPLED,
-                ),
-            );
+            let mut out = String::with_capacity(55);
+            out.push_str("00-");
+            for b in sc.trace_id().to_bytes() {
+                let i = usize::from(b) * 2;
+                out.push_str(&HEX_BYTE_PAIRS[i..i + 2]);
+            }
+            out.push('-');
+            for b in sc.span_id().to_bytes() {
+                let i = usize::from(b) * 2;
+                out.push_str(&HEX_BYTE_PAIRS[i..i + 2]);
+            }
+            out.push_str(if sc.is_sampled() { "-01" } else { "-00" });
+            injector.set(TRACEPARENT_HEADER, out);
             let ts = sc.trace_state().header();
             if !ts.is_empty() {
                 injector.set(TRACESTATE_HEADER, ts);

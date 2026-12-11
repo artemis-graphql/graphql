@@ -7,7 +7,8 @@ use std::sync::Arc;
 #[cfg(feature = "http")]
 use artemis_axum::GraphQL;
 use artemis_opentelemetry::{
-    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext, semconv,
+    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext,
+    W3cTraceContextPropagator, semconv,
 };
 #[cfg(feature = "http")]
 use artemis_opentelemetry::{
@@ -20,9 +21,14 @@ use axum::Router;
 use axum::body::Body;
 #[cfg(feature = "http")]
 use axum::http::{Request as HttpRequest, StatusCode};
+use opentelemetry::Context;
+use opentelemetry::propagation::text_map_propagator::FieldIter;
+use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 #[cfg(feature = "http")]
 use opentelemetry::trace::Span;
-use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId, Tracer, TracerProvider};
+use opentelemetry::trace::{
+    SpanId, SpanKind, Status, TraceContextExt, TraceId, Tracer, TracerProvider,
+};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
 use tokio::sync::Notify;
 #[cfg(feature = "http")]
@@ -569,6 +575,182 @@ async fn parent_trace_context_and_raw_otel_context_link_without_http() {
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct AmbientTag(&'static str);
+
+#[derive(Debug, PartialEq, Eq)]
+struct PropagatorTag(&'static str);
+
+#[derive(Debug)]
+struct TaggingW3cPropagator(W3cTraceContextPropagator);
+
+impl TextMapPropagator for TaggingW3cPropagator {
+    fn inject_context(&self, cx: &Context, injector: &mut dyn Injector) {
+        self.0.inject_context(cx, injector);
+    }
+
+    fn extract_with_context(&self, cx: &Context, extractor: &dyn Extractor) -> Context {
+        let next = self.0.extract_with_context(cx, extractor);
+        let extracted = {
+            let next_span = next.span();
+            let next_sc = next_span.span_context();
+            next_sc.is_valid() && next_sc != cx.span().span_context()
+        };
+        if extracted {
+            next.with_value(PropagatorTag("from-propagator"))
+        } else {
+            cx.clone()
+        }
+    }
+
+    fn fields(&self) -> FieldIter<'_> {
+        self.0.fields()
+    }
+}
+
+#[test]
+fn extract_preserves_ambient_context_values_with_valid_traceparent() {
+    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let incoming_parent_id = "b7ad6b7169203331";
+    let traceparent = format!("00-{incoming_trace_id}-{incoming_parent_id}-01");
+    let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
+    let expected_span = SpanId::from_hex(incoming_parent_id).unwrap();
+
+    let mut carrier = HashMap::new();
+    carrier.insert("traceparent".to_owned(), traceparent.clone());
+
+    let assert_remote_and_ambient = |parent: ParentTraceContext| {
+        let cx = parent.context();
+        assert_eq!(cx.get::<AmbientTag>(), Some(&AmbientTag("from-middleware")));
+        let span = cx.span();
+        let sc = span.span_context();
+        assert!(sc.is_valid());
+        assert!(sc.is_remote());
+        assert_eq!(sc.trace_id(), expected_trace);
+        assert_eq!(sc.span_id(), expected_span);
+    };
+
+    {
+        let _guard = Context::new()
+            .with_value(AmbientTag("from-middleware"))
+            .attach();
+
+        // W3C fallback via `extract`.
+        let extracted = ParentTraceContext::extract(&carrier).expect("valid traceparent");
+        assert_remote_and_ambient(extracted);
+
+        // Explicit propagator via `extract_with`.
+        let extracted_with =
+            ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
+                .expect("valid traceparent");
+        assert_remote_and_ambient(extracted_with);
+
+        // Arbitrary custom propagator adding its own context value alongside ambient ones.
+        let extracted_custom = ParentTraceContext::extract_with(
+            &carrier,
+            &TaggingW3cPropagator(W3cTraceContextPropagator::new()),
+        )
+        .expect("valid traceparent");
+        assert_eq!(
+            extracted_custom.context().get::<PropagatorTag>(),
+            Some(&PropagatorTag("from-propagator"))
+        );
+        assert_remote_and_ambient(extracted_custom);
+
+        #[cfg(feature = "http")]
+        {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("traceparent", traceparent.parse().unwrap());
+            assert_remote_and_ambient(
+                ParentTraceContext::from_headers(&headers).expect("valid traceparent"),
+            );
+            assert_remote_and_ambient(
+                ParentTraceContext::from_headers_with(&headers, &W3cTraceContextPropagator::new())
+                    .expect("valid traceparent"),
+            );
+        }
+    }
+
+    // Also when the ambient context already carries a valid local span plus custom values.
+    {
+        let (provider, _exporter) = test_tracer();
+        let ambient_span = provider.tracer("outer").start("http.request");
+        let _guard = Context::new()
+            .with_span(ambient_span)
+            .with_value(AmbientTag("from-middleware"))
+            .attach();
+
+        let extracted = ParentTraceContext::extract(&carrier).expect("valid traceparent");
+        assert_remote_and_ambient(extracted);
+
+        let extracted_with =
+            ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
+                .expect("valid traceparent");
+        assert_remote_and_ambient(extracted_with);
+    }
+}
+
+#[test]
+fn extract_returns_none_with_valid_ambient_span_and_no_headers() {
+    let (provider, _exporter) = test_tracer();
+    let ambient_span = provider.tracer("outer").start("http.request");
+    let _guard = Context::new()
+        .with_span(ambient_span)
+        .with_value(AmbientTag("outer"))
+        .attach();
+
+    let empty = HashMap::<String, String>::new();
+    assert!(ParentTraceContext::extract(&empty).is_none());
+    assert!(ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none());
+
+    #[cfg(feature = "http")]
+    {
+        let empty_headers = http::HeaderMap::new();
+        assert!(ParentTraceContext::from_headers(&empty_headers).is_none());
+        assert!(
+            ParentTraceContext::from_headers_with(
+                &empty_headers,
+                &W3cTraceContextPropagator::new()
+            )
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn extract_without_ambient_span_handles_empty_and_valid_headers() {
+    let _guard = Context::new().attach();
+
+    let empty = HashMap::<String, String>::new();
+    assert!(ParentTraceContext::extract(&empty).is_none());
+    assert!(ParentTraceContext::extract_with(&empty, &W3cTraceContextPropagator::new()).is_none());
+
+    let incoming_trace_id = "0af7651916cd43dd8448eb211c80319c";
+    let incoming_parent_id = "b7ad6b7169203331";
+    let mut carrier = HashMap::new();
+    carrier.insert(
+        "traceparent".to_owned(),
+        format!("00-{incoming_trace_id}-{incoming_parent_id}-01"),
+    );
+
+    let expected_trace = TraceId::from_hex(incoming_trace_id).unwrap();
+    let expected_span = SpanId::from_hex(incoming_parent_id).unwrap();
+
+    for parent in [
+        ParentTraceContext::extract(&carrier).expect("valid traceparent"),
+        ParentTraceContext::extract_with(&carrier, &W3cTraceContextPropagator::new())
+            .expect("valid traceparent"),
+    ] {
+        let span = parent.context().span();
+        let sc = span.span_context();
+        assert!(sc.is_valid());
+        assert!(sc.is_remote());
+        assert!(sc.is_sampled());
+        assert_eq!(sc.trace_id(), expected_trace);
+        assert_eq!(sc.span_id(), expected_span);
+    }
+}
+
 #[tokio::test]
 async fn field_spans_filter_resolvers_and_max_depth_and_record_document() {
     // 1. Resolvers + Sanitized document recording
@@ -849,5 +1031,166 @@ async fn zero_max_depth_disables_field_phase_like_disabled() {
             inst.field_wrapper().is_some(),
             "{field_spans:?} must return a field wrapper"
         );
+    }
+}
+
+#[tokio::test]
+async fn mixed_sync_and_async_list_resolvers_emit_exact_field_spans() {
+    for mode in [FieldSpans::Resolvers, FieldSpans::All] {
+        let (provider, exporter) = test_tracer();
+        let server = Server::builder()
+            .sdl(
+                "type Query { items: [Item!]! }
+                 type Item { id: Int! tag: String! computed: String! }",
+            )
+            .query("items", |_| {
+                Ok(vec![
+                    Value::object([("id", Value::Int(0)), ("tag", Value::from("a"))]),
+                    Value::object([("id", Value::Int(1)), ("tag", Value::from("b"))]),
+                    Value::object([("id", Value::Int(2)), ("tag", Value::from("c"))]),
+                ])
+            })
+            .resolver("Item", "computed", |ctx| {
+                let id: i64 = ctx.parent_field("id").unwrap();
+                async move {
+                    if id == 1 {
+                        tokio::task::yield_now().await;
+                    }
+                    Ok(format!("c-{id}"))
+                }
+            })
+            .instrumentation(
+                OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                    .field_spans(mode.clone()),
+            )
+            .build()
+            .unwrap();
+
+        let resp = server
+            .execute(Request::new("{ items { id tag computed } }"))
+            .await;
+        assert!(resp.is_ok(), "{mode:?}: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"id":0,"tag":"a","computed":"c-0"},{"id":1,"tag":"b","computed":"c-1"},{"id":2,"tag":"c","computed":"c-2"}]}}"#
+        );
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let mut paths: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| attr_str(s, semconv::GRAPHQL_FIELD_PATH))
+            .collect();
+        paths.sort_unstable();
+        if matches!(mode, FieldSpans::Resolvers) {
+            assert_eq!(
+                paths,
+                vec![
+                    "items",
+                    "items.0.computed",
+                    "items.1.computed",
+                    "items.2.computed",
+                ]
+            );
+        } else {
+            assert_eq!(
+                paths,
+                vec![
+                    "items",
+                    "items.0.computed",
+                    "items.0.id",
+                    "items.0.tag",
+                    "items.1.computed",
+                    "items.1.id",
+                    "items.1.tag",
+                    "items.2.computed",
+                    "items.2.id",
+                    "items.2.tag",
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn field_meta_cache_distinguishes_return_types_across_schemas() {
+    let (provider, exporter) = test_tracer();
+
+    let server_int = Server::builder()
+        .sdl("type Query { item: Item! } type Item { value: Int! }")
+        .query("item", |_| Ok(Value::object([("value", Value::Int(7))])))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test")).field_spans(FieldSpans::All),
+        )
+        .build()
+        .unwrap();
+    let server_str = Server::builder()
+        .sdl("type Query { item: Item! } type Item { value: String! }")
+        .query("item", |_| {
+            Ok(Value::object([("value", Value::from("seven"))]))
+        })
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test")).field_spans(FieldSpans::All),
+        )
+        .build()
+        .unwrap();
+
+    assert!(
+        server_int
+            .execute(Request::new("{ item { value } }"))
+            .await
+            .is_ok()
+    );
+    let spans_int = exporter.get_finished_spans().unwrap();
+    let val_int = find_span(&spans_int, "Item.value");
+    assert_eq!(
+        attr_str(val_int, semconv::GRAPHQL_FIELD_RETURN_TYPE),
+        Some("Int!")
+    );
+    exporter.reset();
+
+    assert!(
+        server_str
+            .execute(Request::new("{ item { value } }"))
+            .await
+            .is_ok()
+    );
+    let spans_str = exporter.get_finished_spans().unwrap();
+    let val_str = find_span(&spans_str, "Item.value");
+    assert_eq!(
+        attr_str(val_str, semconv::GRAPHQL_FIELD_RETURN_TYPE),
+        Some("String!")
+    );
+}
+
+#[tokio::test]
+async fn sanitized_document_cache_handles_multi_operation_requests() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(
+        OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .document_recording(DocumentRecording::Sanitized)
+            .include_operation_name_in_span_name(true),
+    );
+
+    let multi = r#"
+        query First { user(id: "secret-1") { id } }
+        query Second { user(id: "secret-2") { name } }
+    "#;
+
+    // Run twice each (miss + DocumentCache hit) for both operation names.
+    for (op, expected_name) in [
+        ("First", "query First"),
+        ("First", "query First"),
+        ("Second", "query Second"),
+        ("Second", "query Second"),
+    ] {
+        let resp = server.execute(Request::new(multi).operation_name(op)).await;
+        assert!(resp.is_ok(), "{op}: {:?}", resp.errors);
+        let spans = exporter.get_finished_spans().unwrap();
+        let root = find_span(&spans, expected_name);
+        assert_eq!(attr_str(root, semconv::GRAPHQL_OPERATION_NAME), Some(op));
+        let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
+        assert!(!doc.contains("secret-1") && !doc.contains("secret-2"));
+        assert!(doc.contains("user(id: ?)"));
+        exporter.reset();
     }
 }
