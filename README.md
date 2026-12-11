@@ -180,5 +180,6 @@ cargo check --workspace --benches --profile profiling
 ```
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) is the full list of
-checks, including the feature combinations. The concurrency-heavy state
+checks, including the feature combinations and the `graphql-tla` conformance
+suite (`./conformance/graphql-tla/run.sh`). The concurrency-heavy state
 machines are model-checked with TLA+; see [specs](docs/specs.md).

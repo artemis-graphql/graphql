@@ -34,6 +34,7 @@ impl Params {
             operation_name: self.operation_name,
             variables: self.variables,
             extensions: self.extensions,
+            root_value: Value::Null,
             data: RequestData::new(),
             local_context: LocalContext::new(),
             allowed_operations: OperationTypes::ALL,

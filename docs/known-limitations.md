@@ -35,7 +35,11 @@ repository rather than run as published. Read them with this page in mind.
   messages and multipart framing were written from memory, not from
   vendored or fetched sources (#39). #40 corrected the test-file headers
   against graphql-js 17 and the RFC. It is not clear whether every
-  expectation was re-checked.
+  expectation was re-checked. The `graphql-tla` conformance kit now checks
+  `@defer` and `@stream` execution in queries against a TLA+ reference of the
+  proposal (see [specs](specs.md)). It does not cover mutations, item sources
+  that fail or never end, cancellation, the validation rules or the
+  transports.
 - **WebSocket and SSE protocols.** The `graphql-transport-ws` close codes
   and init timeout, and the GraphQL over SSE framing and keep-alive, were
   first written from memory (#36). They were later checked against the
