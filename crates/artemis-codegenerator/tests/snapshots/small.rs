@@ -18,12 +18,13 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
-    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
-    enum_value, input_field, input_object, unknown_enum_value,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, enum_value,
+    input_field, input_object, unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -62,17 +63,25 @@ impl Currency {
             Self::Jpy => "JPY",
         }
     }
-}
 
-impl FromValue for Currency {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Currency")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "USD" => Ok(Self::Usd),
             "EUR" => Ok(Self::Eur),
             "GBP" => Ok(Self::Gbp),
             "JPY" => Ok(Self::Jpy),
             other => Err(unknown_enum_value("Currency", other)),
         }
+    }
+}
+
+impl FromValue for Currency {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Currency")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Currency")?)
     }
 }
 
@@ -119,11 +128,14 @@ impl IntoValue for ProductLookup {
 impl FromValue for ProductLookup {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "ProductLookup")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("id"), None) => input_field(object, "ProductLookup", "id").map(Self::Id),
-            (Some("sku"), None) => input_field(object, "ProductLookup", "sku").map(Self::Sku),
-            _ => Err(one_of_error("ProductLookup")),
+            (Some((k, v)), None) => match k.as_str() {
+                "id" => __rt::convert_input_field(v, "ProductLookup", "id").map(Self::Id),
+                "sku" => __rt::convert_input_field(v, "ProductLookup", "sku").map(Self::Sku),
+                _ => Err(__rt::one_of_error("ProductLookup")),
+            },
+            _ => Err(__rt::one_of_error("ProductLookup")),
         }
     }
 }
@@ -167,11 +179,7 @@ impl TypedObject for Money {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("amount"), AsFieldValue::as_field_value(&self.amount).into_value());
-        map.insert(String::from("currency"), AsFieldValue::as_field_value(&self.currency).into_value());
-        map.insert(String::from("formatted"), AsFieldValue::as_field_value(&self.formatted).into_value());
-        map
+        __rt::typed_to_map(self, &["amount", "currency", "formatted"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -210,6 +218,10 @@ impl FromValue for Money {
             currency: input_field(object, "Money", "currency")?,
             formatted: input_field(object, "Money", "formatted")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -262,14 +274,7 @@ impl TypedObject for Product {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(6);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("description"), AsFieldValue::as_field_value(&self.description).into_value());
-        map.insert(String::from("inStock"), AsFieldValue::as_field_value(&self.in_stock).into_value());
-        map.insert(String::from("createdAt"), AsFieldValue::as_field_value(&self.created_at).into_value());
-        map
+        __rt::typed_to_map(self, &["id", "sku", "title", "description", "inStock", "createdAt"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -312,6 +317,10 @@ impl FromValue for Product {
             created_at: input_field(object, "Product", "createdAt")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -342,11 +351,9 @@ impl From<Product> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Product(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -365,7 +372,7 @@ impl FromValue for Node {
         };
         match typename {
             Some("Product") => Product::from_value(value).map(Self::Product),
-            other => Err(unknown_abstract_type("Node", other)),
+            other => Err(__rt::unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -393,13 +400,25 @@ impl ProductKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Product", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self::Id { id });
         }
-        if let Ok(sku) = key_field(object, "Product", "sku") {
+        if let Some(sku) = __rt::try_key_field(object, "sku") {
             return Ok(Self::Sku { sku });
         }
-        Err(missing_key("Product"))
+        Err(__rt::missing_key("Product"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self::Id { id });
+        }
+        if let Some(sku) = __rt::try_take_key_field(&mut object, "sku") {
+            return Ok(Self::Sku { sku });
+        }
+        Err(__rt::missing_key("Product"))
     }
 }
 
@@ -583,7 +602,8 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Product", move |ctx, representation| {
-            resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
+            let key = ProductKey::from_representation_owned(representation)?;
+            resolvers.resolve_reference(&ctx, key)
         })
     }
 }
@@ -618,47 +638,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_product_entity(Arc::clone(&resolvers)))
             .register(register_query(resolvers))
     }
-}
-
-/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
-fn with_typename(value: Value, typename: &str) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.insert("__typename".to_owned(), Value::from(typename));
-            Value::Object(object)
-        }
-        other => other,
-    }
-}
-
-/// The error for an interface or union value whose `__typename` is not a member.
-#[cold]
-fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
-    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
-}
-
-/// The error for a `@oneOf` input object without exactly one field set.
-fn one_of_error(type_name: &str) -> Error {
-    Error::new(format!("exactly one field of {type_name} must be set"))
-        .with_code(codes::BAD_USER_INPUT)
 }

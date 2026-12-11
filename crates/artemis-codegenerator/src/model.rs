@@ -10,7 +10,7 @@ use artemis_parser::{self as ast, CompactStr, OperationType};
 
 use crate::arena::{IdxRange, StrArena, Sym};
 use crate::error::{Diagnostic, Location};
-use crate::hash::{FxBuildHasher, FxHashMap};
+use crate::hash::fx_hash_bytes;
 use crate::source::Source;
 
 /// A position in one of the sources, resolved to a line and column only
@@ -357,6 +357,98 @@ impl<T: Copy> RootState<T> {
     }
 }
 
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Arena-backed open-addressing hash index from GraphQL type name to index in
+/// [`Model::types`], avoiding `CompactStr` UTF-8 validation and heap clones.
+#[derive(Debug, Default)]
+struct TypeIndex {
+    slots: Vec<(u64, u32)>,
+    len: usize,
+}
+
+impl TypeIndex {
+    fn with_capacity(cap: usize) -> Self {
+        let size = (cap.saturating_mul(2)).max(16).next_power_of_two();
+        Self {
+            slots: vec![(0, EMPTY_SLOT); size],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn get(&self, name: &str, arena: &StrArena, types: &[TypeDef]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let hash = fx_hash_bytes(name.as_bytes());
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let (slot_hash, idx) = self.slots[pos];
+            if idx == EMPTY_SLOT {
+                return None;
+            }
+            if slot_hash == hash && arena.get(types[idx as usize].name) == name {
+                return Some(idx as usize);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn get_field(&self, name: &str, arena: &StrArena, fields: &[Field]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let hash = fx_hash_bytes(name.as_bytes());
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let (slot_hash, idx) = self.slots[pos];
+            if idx == EMPTY_SLOT {
+                return None;
+            }
+            if slot_hash == hash && arena.get(fields[idx as usize].name) == name {
+                return Some(idx as usize);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn insert(&mut self, name: &str, idx: usize) {
+        if (self.len + 1) * 4 >= self.slots.len() * 3 {
+            let new_size = (self.slots.len().max(8)) * 2;
+            let new_mask = new_size - 1;
+            let mut new_slots = vec![(0, EMPTY_SLOT); new_size];
+            for &(h, existing_idx) in &self.slots {
+                if existing_idx != EMPTY_SLOT {
+                    let mut pos = (h as usize) & new_mask;
+                    while new_slots[pos].1 != EMPTY_SLOT {
+                        pos = (pos + 1) & new_mask;
+                    }
+                    new_slots[pos] = (h, existing_idx);
+                }
+            }
+            self.slots = new_slots;
+        }
+        let hash = fx_hash_bytes(name.as_bytes());
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        while self.slots[pos].1 != EMPTY_SLOT {
+            pos = (pos + 1) & mask;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.slots[pos] = (hash, idx as u32);
+        }
+        self.len += 1;
+    }
+}
+
 /// The merged schema.
 #[derive(Debug, Default)]
 pub(crate) struct Model {
@@ -365,7 +457,7 @@ pub(crate) struct Model {
     pub(crate) types: Vec<TypeDef>,
     /// Flat pool of all field arguments, indexed by [`Field::args`].
     pub(crate) all_args: Vec<InputValue>,
-    index: FxHashMap<CompactStr, usize>,
+    index: TypeIndex,
     /// Single source of truth for root operation bindings `[Query, Mutation, Subscription]`.
     roots: [Option<Sym>; 3],
     /// Whether the schema is a federation subgraph, detected before merging.
@@ -549,6 +641,9 @@ struct Builder<'a> {
     diags: Vec<Diagnostic>,
     source: usize,
     root_state: RootState<Sym>,
+    /// Lazy per-type hash index for duplicate field checks once a type has >16 fields
+    /// (persists across `extend type` blocks so repeated extensions stay O(1)).
+    field_indices: Vec<Option<TypeIndex>>,
 }
 
 impl Model {
@@ -586,7 +681,7 @@ impl Model {
                 arena: StrArena::with_capacity((total_bytes / 2).max(1024)),
                 types: Vec::with_capacity(cap),
                 all_args: Vec::with_capacity(cap),
-                index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+                index: TypeIndex::with_capacity(cap),
                 roots: [None, None, None],
                 federation,
             },
@@ -595,6 +690,7 @@ impl Model {
             diags,
             source: 0,
             root_state: RootState::new(),
+            field_indices: Vec::with_capacity(cap),
         };
         for (i, doc) in docs {
             b.source = i;
@@ -616,7 +712,9 @@ impl Model {
 
     #[inline]
     pub(crate) fn get(&self, name: &str) -> Option<&TypeDef> {
-        self.index.get(name).map(|&i| &self.types[i])
+        self.index
+            .get(name, &self.arena, &self.types)
+            .map(|i| &self.types[i])
     }
 
     #[inline]
@@ -694,13 +792,17 @@ impl Builder<'_> {
 
     /// The entry for `name`, checking that a definition or extension of
     /// another kind does not already exist. `None` for federation types.
-    fn entry(&mut self, name: ast::Name, kind: Kind, definition: bool) -> Option<usize> {
+    fn entry(&mut self, name: &ast::Name, kind: Kind, definition: bool) -> Option<usize> {
         let key = name.value.as_str();
         if self.model.federation.is_federated() && is_federation_type(key) {
             return None;
         }
         let pos = self.pos(name.span);
-        if let Some(&i) = self.model.index.get(key) {
+        if let Some(i) = self
+            .model
+            .index
+            .get(key, &self.model.arena, &self.model.types)
+        {
             let existing = &self.model.types[i];
             if existing.kind != kind {
                 let message = format!(
@@ -737,8 +839,9 @@ impl Builder<'_> {
         let sym = self.model.arena.push(key);
         let mut t = TypeDef::new(sym, kind, pos);
         t.defined = definition;
-        self.model.index.insert(name.value, idx);
+        self.model.index.insert(key, idx);
         self.model.types.push(t);
+        self.field_indices.push(None);
         Some(idx)
     }
 
@@ -820,7 +923,7 @@ impl Builder<'_> {
                 },
             ),
         };
-        let Some(i) = self.entry(name, kind, true) else {
+        let Some(i) = self.entry(&name, kind, true) else {
             return;
         };
         self.model.types[i].description = description(desc.as_ref(), &mut self.model.arena);
@@ -873,7 +976,7 @@ impl Builder<'_> {
                 },
             ),
         };
-        let Some(i) = self.entry(name, kind, false) else {
+        let Some(i) = self.entry(&name, kind, false) else {
             return;
         };
         self.add_body(i, body);
@@ -904,7 +1007,16 @@ impl Builder<'_> {
         }
         if !body.fields.is_empty() {
             let is_federated = self.model.federation.is_federated();
+            let existing_len = self.model.types[i].fields.len();
+            let total = existing_len + body.fields.len();
             self.model.types[i].fields.reserve(body.fields.len());
+            if total > 16 && self.field_indices[i].is_none() {
+                let mut fidx = TypeIndex::with_capacity(total);
+                for (fi, existing) in self.model.types[i].fields.iter().enumerate() {
+                    fidx.insert(self.model.arena.get(existing.name), fi);
+                }
+                self.field_indices[i] = Some(fidx);
+            }
             for f in body.fields {
                 let ty_pos = self.pos(f.ty.span());
                 let pos = self.pos(f.name.span);
@@ -938,10 +1050,22 @@ impl Builder<'_> {
                     pos,
                 };
                 let fname_str = self.model.arena.get(field.name);
-                if self.model.types[i]
-                    .field(fname_str, &self.model.arena)
-                    .is_some()
-                {
+                let duplicate = if let Some(fidx) = &mut self.field_indices[i] {
+                    if fidx
+                        .get_field(fname_str, &self.model.arena, &self.model.types[i].fields)
+                        .is_some()
+                    {
+                        true
+                    } else {
+                        fidx.insert(fname_str, self.model.types[i].fields.len());
+                        false
+                    }
+                } else {
+                    self.model.types[i]
+                        .field(fname_str, &self.model.arena)
+                        .is_some()
+                };
+                if duplicate {
                     let message = format!(
                         "field `{}.{}` is declared more than once",
                         self.model.arena.get(self.model.types[i].name),
@@ -1024,7 +1148,12 @@ impl Builder<'_> {
 
     fn finish(&mut self) {
         for name in BUILTIN_SCALARS {
-            if !self.model.index.contains_key(name) {
+            if self
+                .model
+                .index
+                .get(name, &self.model.arena, &self.model.types)
+                .is_none()
+            {
                 let sym = self.model.arena.push(name);
                 let mut t = TypeDef::new(
                     sym,
@@ -1037,16 +1166,16 @@ impl Builder<'_> {
                 t.builtin = true;
                 t.defined = true;
                 let idx = self.model.types.len();
-                self.model.index.insert(CompactStr::new(name), idx);
+                self.model.index.insert(name, idx);
                 self.model.types.push(t);
             }
         }
         let default_root = |name: &str| {
             self.model
                 .index
-                .get(name)
-                .filter(|&&idx| self.model.types[idx].kind == Kind::Object)
-                .map(|&idx| self.model.types[idx].name)
+                .get(name, &self.model.arena, &self.model.types)
+                .filter(|&idx| self.model.types[idx].kind == Kind::Object)
+                .map(|idx| self.model.types[idx].name)
         };
         let defaults = [
             default_root("Query"),
@@ -1057,7 +1186,11 @@ impl Builder<'_> {
         self.model.roots = self.root_state.roots();
         if self.model.federation.is_federated()
             && let Some(query_sym) = self.model.roots[0]
-            && let Some(&i) = self.model.index.get(self.model.arena.get(query_sym))
+            && let Some(i) = self.model.index.get(
+                self.model.arena.get(query_sym),
+                &self.model.arena,
+                &self.model.types,
+            )
         {
             let arena = &self.model.arena;
             self.model.types[i]

@@ -18,12 +18,13 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
-    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
-    input_field, input_object,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, input_field,
+    input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -57,9 +58,7 @@ impl TypedObject for T {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map
+        __rt::typed_to_map(self, &["id"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -97,6 +96,10 @@ impl FromValue for T {
             id: input_field(object, "T", "id")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -114,10 +117,19 @@ impl TKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "T", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("T"))
+        Err(__rt::missing_key("T"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("T"))
     }
 }
 
@@ -167,7 +179,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("T", move |ctx, representation| {
-            resolvers.resolve_reference(&ctx, TKey::from_representation(&representation)?)
+            resolvers.resolve_reference(&ctx, TKey::from_representation_owned(representation)?)
         })
     }
 }
@@ -184,24 +196,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_query(Arc::clone(&resolvers)))
             .register(register_t_entity(resolvers))
     }
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
 }

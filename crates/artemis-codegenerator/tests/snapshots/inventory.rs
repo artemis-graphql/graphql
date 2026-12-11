@@ -18,13 +18,14 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, AsyncEntityResolver, AsyncFieldResolver, Ctx, EntityCtx, Error, FromValue,
     IntoValue, ObjectField, OrderedMap, Registration, Representation, ServerBuilder, StreamItem,
-    TakeFieldValue, TypedObject, Value, codes, input_field, input_object, stream::Stream,
+    TakeFieldValue, TypedObject, Value, input_field, input_object, stream::Stream,
 };
 
 // ----------------------------------------------------------------------
@@ -84,12 +85,7 @@ impl TypedObject for Product {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(4);
-        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map.insert(String::from("stock"), AsFieldValue::as_field_value(&self.stock).into_value());
-        map.insert(String::from("updatedAt"), self.updated_at.clone().into_value());
-        map
+        __rt::typed_to_map(self, &["sku", "name", "stock", "updatedAt"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -131,6 +127,10 @@ impl FromValue for Product {
             warehouse_code: input_field(object, "Product", "warehouseCode")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Viewer`.
@@ -160,9 +160,7 @@ impl TypedObject for Viewer {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map
+        __rt::typed_to_map(self, &["id"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -200,6 +198,10 @@ impl FromValue for Viewer {
             id: input_field(object, "Viewer", "id")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Warehouse`.
@@ -233,10 +235,7 @@ impl TypedObject for Warehouse {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("code"), AsFieldValue::as_field_value(&self.code).into_value());
-        map.insert(String::from("city"), AsFieldValue::as_field_value(&self.city).into_value());
-        map
+        __rt::typed_to_map(self, &["code", "city"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -275,6 +274,10 @@ impl FromValue for Warehouse {
             city: input_field(object, "Warehouse", "city")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -292,10 +295,19 @@ impl ProductKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(sku) = key_field(object, "Product", "sku") {
+        if let Some(sku) = __rt::try_key_field(object, "sku") {
             return Ok(Self { sku });
         }
-        Err(missing_key("Product"))
+        Err(__rt::missing_key("Product"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(sku) = __rt::try_take_key_field(&mut object, "sku") {
+            return Ok(Self { sku });
+        }
+        Err(__rt::missing_key("Product"))
     }
 }
 
@@ -545,9 +557,8 @@ where
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                 type Output = Warehouse;
-                async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Warehouse, Error> {
-                    let parent = ctx.parent::<Product>()?;
-                    self.0.warehouse(ctx, parent).await
+                fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Warehouse, Error>> + Send {
+                    __rt::ready_or_fut(ctx.parent::<Product>().map(|parent| self.0.warehouse(ctx, parent)))
                 }
             }
             __Handler(resolvers)
@@ -565,13 +576,12 @@ where
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
                 type Output = Option<Product>;
-                async fn resolve(
+                fn resolve(
                     &self,
                     ctx: &EntityCtx<'_>,
                     representation: Representation,
-                ) -> Result<Option<Product>, Error> {
-                    let key = ProductKey::from_representation(&representation)?;
-                    self.0.resolve_reference(ctx, key).await
+                ) -> impl Future<Output = Result<Option<Product>, Error>> + Send {
+                    __rt::ready_or_fut(ProductKey::from_representation_owned(representation).map(|key| self.0.resolve_reference(ctx, key)))
                 }
             }
             __Handler(resolvers)
@@ -590,9 +600,8 @@ where
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                     type Output = Option<Product>;
-                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
-                        let args = QueryProductArgs::from_ctx(ctx)?;
-                        self.0.product(ctx, args).await
+                    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Option<Product>, Error>> + Send {
+                        __rt::ready_or_fut(QueryProductArgs::from_ctx(ctx).map(|args| self.0.product(ctx, args)))
                     }
                 }
                 __Handler(Arc::clone(&resolvers))
@@ -632,24 +641,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_query(Arc::clone(&resolvers)))
             .register(register_subscription(resolvers))
     }
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
 }

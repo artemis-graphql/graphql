@@ -6,6 +6,22 @@ type Query {
   listings(filter: ListingFilter): [Listing!]!
   viewer: String
   productStream(first: Int = 10): [Product!]!
+  orders(first: Int = 10): [Order!]!
+  lookup(by: ProductLookup!): Product
+}
+
+type Subscription {
+  productUpdates(first: Int = 10): Product!
+}
+
+type Order {
+  id: ID!
+  product: Product!
+}
+
+input ProductLookup @oneOf {
+  id: ID
+  name: String
 }
 
 type Product @key(fields: "id") {

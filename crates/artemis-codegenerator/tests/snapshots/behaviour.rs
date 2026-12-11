@@ -18,14 +18,15 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, AsyncFieldResolver, AsyncStreamResolver, Ctx, Error, FromValue, IntoEvent,
     IntoValue, ObjectField, OrderedMap, Registration, ServerBuilder, StreamItem, TakeFieldValue,
-    TypedObject, Value, codes, enum_value, input_field, input_field_or_else, input_object,
-    stream::Stream, unknown_enum_value,
+    TypedObject, Value, enum_value, input_field, input_field_or_else, input_object, stream::Stream,
+    unknown_enum_value,
 };
 
 // ----------------------------------------------------------------------
@@ -59,16 +60,24 @@ impl Kind {
             Self::Type => "type",
         }
     }
-}
 
-impl FromValue for Kind {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "Kind")? {
+    fn from_graphql_name(name: &str) -> Result<Self, Error> {
+        match name {
             "ALPHA" => Ok(Self::Alpha),
             "BETA" => Ok(Self::Beta),
             "type" => Ok(Self::Type),
             other => Err(unknown_enum_value("Kind", other)),
         }
+    }
+}
+
+impl FromValue for Kind {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_graphql_name(enum_value(value, "Kind")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Self::from_graphql_name(__rt::enum_field_value(&field, "Kind")?)
     }
 }
 
@@ -118,12 +127,15 @@ impl IntoValue for Choice {
 impl FromValue for Choice {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Choice")?;
-        let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());
+        let mut set = object.iter().filter(|(_, v)| !v.is_null());
         match (set.next(), set.next()) {
-            (Some("text"), None) => input_field(object, "Choice", "text").map(Self::Text),
-            (Some("number"), None) => input_field(object, "Choice", "number").map(Self::Number),
-            (Some("nested"), None) => input_field(object, "Choice", "nested").map(Self::Nested),
-            _ => Err(one_of_error("Choice")),
+            (Some((k, v)), None) => match k.as_str() {
+                "text" => __rt::convert_input_field(v, "Choice", "text").map(Self::Text),
+                "number" => __rt::convert_input_field(v, "Choice", "number").map(Self::Number),
+                "nested" => __rt::convert_input_field(v, "Choice", "nested").map(Self::Nested),
+                _ => Err(__rt::one_of_error("Choice")),
+            },
+            _ => Err(__rt::one_of_error("Choice")),
         }
     }
 }
@@ -245,13 +257,7 @@ impl TypedObject for EchoOutput {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(5);
-        map.insert(String::from("count"), AsFieldValue::as_field_value(&self.count).into_value());
-        map.insert(String::from("ratio"), AsFieldValue::as_field_value(&self.ratio).into_value());
-        map.insert(String::from("tags"), AsFieldValue::as_field_value(&self.tags).into_value());
-        map.insert(String::from("kind"), AsFieldValue::as_field_value(&self.kind).into_value());
-        map.insert(String::from("nested"), AsFieldValue::as_field_value(&self.nested).into_value());
-        map
+        __rt::typed_to_map(self, &["count", "ratio", "tags", "kind", "nested"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -292,6 +298,10 @@ impl FromValue for EchoOutput {
             kind: input_field(object, "Echo", "kind")?,
             nested: input_field(object, "Echo", "nested")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -342,11 +352,7 @@ impl TypedObject for Person {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map.insert(String::from("greeting"), AsFieldValue::as_field_value(&self.greeting).into_value());
-        map
+        __rt::typed_to_map(self, &["id", "name", "greeting"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -386,6 +392,10 @@ impl FromValue for Person {
             greeting: input_field(object, "Person", "greeting")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Robot`.
@@ -419,10 +429,7 @@ impl TypedObject for Robot {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("model"), AsFieldValue::as_field_value(&self.model).into_value());
-        map
+        __rt::typed_to_map(self, &["id", "model"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -461,6 +468,10 @@ impl FromValue for Robot {
             model: input_field(object, "Robot", "model")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Tree`.
@@ -498,11 +509,7 @@ impl TypedObject for Tree {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("depth"), AsFieldValue::as_field_value(&self.depth).into_value());
-        map.insert(String::from("children"), AsFieldValue::as_field_value(&self.children).into_value());
-        map.insert(String::from("parent"), AsFieldValue::as_field_value(&self.parent).into_value());
-        map
+        __rt::typed_to_map(self, &["depth", "children", "parent"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -541,6 +548,10 @@ impl FromValue for Tree {
             children: input_field(object, "Tree", "children")?,
             parent: input_field(object, "Tree", "parent")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -584,11 +595,9 @@ impl From<Person> for Named {
 
 impl IntoValue for Named {
     fn into_value(self) -> Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Person(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -607,7 +616,7 @@ impl FromValue for Named {
         };
         match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
-            other => Err(unknown_abstract_type("Named", other)),
+            other => Err(__rt::unknown_abstract_type("Named", other)),
         }
     }
 }
@@ -645,12 +654,10 @@ impl From<Robot> for Node {
 
 impl IntoValue for Node {
     fn into_value(self) -> Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -670,7 +677,7 @@ impl FromValue for Node {
         match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(unknown_abstract_type("Node", other)),
+            other => Err(__rt::unknown_abstract_type("Node", other)),
         }
     }
 }
@@ -708,12 +715,10 @@ impl From<Robot> for SearchResult {
 
 impl IntoValue for SearchResult {
     fn into_value(self) -> Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Person(v) => v.into_value(),
             Self::Robot(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -733,7 +738,7 @@ impl FromValue for SearchResult {
         match typename {
             Some("Person") => Person::from_value(value).map(Self::Person),
             Some("Robot") => Robot::from_value(value).map(Self::Robot),
-            other => Err(unknown_abstract_type("SearchResult", other)),
+            other => Err(__rt::unknown_abstract_type("SearchResult", other)),
         }
     }
 }
@@ -1235,13 +1240,15 @@ where
             .list_stream_impl("Person", "posts", {
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: PersonResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
-                    async fn resolve(
+                    fn resolve(
                         &self,
                         ctx: &Ctx<'_>,
-                    ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
-                        let parent = ctx.parent::<Person>()?;
-                        let args = PersonPostsArgs::from_ctx(ctx)?;
-                        self.0.posts(ctx, parent, args).await
+                    ) -> impl Future<Output = Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error>> + Send {
+                        __rt::ready_or_fut((|| {
+                            let parent = ctx.parent::<Person>()?;
+                            let args = PersonPostsArgs::from_ctx(ctx)?;
+                            Ok(self.0.posts(ctx, parent, args))
+                        })())
                     }
                 }
                 __Handler(resolvers)
@@ -1264,8 +1271,8 @@ where
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                     type Output = Vec<Node>;
-                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
-                        self.0.nodes(ctx).await
+                    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Vec<Node>, Error>> + Send {
+                        self.0.nodes(ctx)
                     }
                 }
                 __Handler(Arc::clone(&resolvers))
@@ -1309,11 +1316,11 @@ where
             .list_stream_impl("Query", "people", {
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: QueryResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
-                    async fn resolve(
+                    fn resolve(
                         &self,
                         ctx: &Ctx<'_>,
-                    ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
-                        self.0.people(ctx).await
+                    ) -> impl Future<Output = Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error>> + Send {
+                        self.0.people(ctx)
                     }
                 }
                 __Handler(resolvers)
@@ -1352,9 +1359,11 @@ where
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: SubscriptionResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                     type Output = String;
-                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<String, Error> {
-                        let event = <Person as FromValue>::from_value(ctx.parent_value())?;
-                        self.0.names_event(ctx, event).await
+                    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<String, Error>> + Send {
+                        __rt::ready_or_fut((|| {
+                            let event = <Person as FromValue>::from_value(ctx.parent_value())?;
+                            Ok(self.0.names_event(ctx, event))
+                        })())
                     }
                 }
                 __Handler(resolvers)
@@ -1376,27 +1385,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_query(Arc::clone(&resolvers)))
             .register(register_subscription(resolvers))
     }
-}
-
-/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
-fn with_typename(value: Value, typename: &str) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.insert("__typename".to_owned(), Value::from(typename));
-            Value::Object(object)
-        }
-        other => other,
-    }
-}
-
-/// The error for an interface or union value whose `__typename` is not a member.
-#[cold]
-fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
-    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
-}
-
-/// The error for a `@oneOf` input object without exactly one field set.
-fn one_of_error(type_name: &str) -> Error {
-    Error::new(format!("exactly one field of {type_name} must be set"))
-        .with_code(codes::BAD_USER_INPUT)
 }

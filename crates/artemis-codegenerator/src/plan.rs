@@ -50,6 +50,24 @@ pub(crate) enum FieldValueKind {
     CloneOnly,
 }
 
+/// How an object field is moved out of `&mut self` in a generated
+/// `impl TakeFieldValue for Object`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldTake {
+    /// `::core::mem::take(&mut self.f)` (`String`, `Id`, `Vec<_>`, `OrderedMap`).
+    MemTake,
+    /// `self.f.take()` (`Option<_>`).
+    OptionTake,
+    /// `::core::mem::replace(&mut self.f, Value::Null)` (`Value`).
+    ValueReplace,
+    /// `self.f` (`Copy` scalars and generated `Copy` enums).
+    Copy,
+    /// `self.f.clone()` (when `Clone` is derived).
+    Clone,
+    /// Cannot extract without `Clone`.
+    Unsupported,
+}
+
 /// A struct field (or a `oneOf` variant): its GraphQL name, Rust name and
 /// type, docs and default.
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +77,11 @@ pub(crate) struct FieldItem<'a> {
     pub(crate) ty: Sym,
     /// How this field converts in `TypedObject::field` / `take_field`.
     pub(crate) value_kind: FieldValueKind,
+    /// How this field is extracted when moving out of `&mut self` for `TakeFieldValue`.
+    pub(crate) take: FieldTake,
+    /// Target GraphQL object name when `value_kind == FieldValueKind::AsOnly`
+    /// and the field is a non-null, non-list generated object.
+    pub(crate) non_null_object: Option<&'a str>,
     pub(crate) description: Option<&'a str>,
     pub(crate) default_text: Option<&'a str>,
     /// `true` for fields added via `Config::extra_field`.
@@ -125,6 +148,9 @@ pub(crate) struct StructItem<'a> {
     /// `Box<Self>` appears in a recursive type: implement the conversions
     /// for it.
     pub(crate) boxed: bool,
+    /// Emit `impl TakeFieldValue for Self` to move heap fields without cloning
+    /// when this object is embedded as a non-null field of another object.
+    pub(crate) take_field_value: bool,
 }
 
 #[derive(Debug)]
@@ -138,6 +164,9 @@ pub(crate) struct AbstractItem<'a> {
     pub(crate) members: IdxRange,
     /// `Box<Self>` appears in a recursive type (see [`StructItem::boxed`]).
     pub(crate) boxed: bool,
+    /// At least one member is mapped via `Config::map_type` and might produce
+    /// `Value::Object` instead of `Value::Typed` (so `with_typename` is needed).
+    pub(crate) has_mapped_member: bool,
 }
 
 #[derive(Debug)]
@@ -1483,6 +1512,57 @@ impl<'a> Planner<'a> {
         }
     }
 
+    fn field_take(
+        &self,
+        ty: &TypeRef,
+        boxed: bool,
+        override_base: Option<&str>,
+        caps: TakeCaps,
+    ) -> FieldTake {
+        let fallback = if caps.has_clone {
+            FieldTake::Clone
+        } else {
+            FieldTake::Unsupported
+        };
+        if boxed {
+            return fallback;
+        }
+        if !ty.is_non_null() {
+            return FieldTake::OptionTake;
+        }
+        if ty.has_list() {
+            return FieldTake::MemTake;
+        }
+        let base_name = ty.base(&self.model.arena);
+        if let Some(rust_type) = override_base
+            .or_else(|| self.config.mapped_types.get(base_name).map(String::as_str))
+            .or_else(|| {
+                self.config
+                    .scalars
+                    .get(base_name)
+                    .map(|s| s.rust_type.as_str())
+            })
+        {
+            return rust_type_take(rust_type, caps.has_clone);
+        }
+        match base_name {
+            "String" | "ID" => FieldTake::MemTake,
+            "Int" | "Float" | "Boolean" => FieldTake::Copy,
+            _ => match self.model.get(base_name).map(|t| t.kind) {
+                Some(Kind::Enum) => {
+                    if caps.enum_has_copy {
+                        FieldTake::Copy
+                    } else if caps.enum_has_clone {
+                        FieldTake::Clone
+                    } else {
+                        FieldTake::Unsupported
+                    }
+                }
+                _ => fallback,
+            },
+        }
+    }
+
     // ------------------------------------------------------------------
     // Items
     // ------------------------------------------------------------------
@@ -1714,6 +1794,8 @@ impl<'a> Planner<'a> {
                 rust,
                 ty,
                 value_kind: FieldValueKind::CloneOnly,
+                take: FieldTake::Unsupported,
+                non_null_object: None,
                 description: self.ms_opt(v.description),
                 default_text: v.default.as_ref().map(|&(_, text)| self.ms(text)),
                 extra_doc: false,
@@ -1752,6 +1834,12 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+        let caps = TakeCaps {
+            has_clone: self.config.derives.iter().any(|d| d == "Clone"),
+            enum_has_copy: self.config.enum_derives.iter().any(|d| d == "Copy"),
+            enum_has_clone: self.config.enum_derives.iter().any(|d| d == "Clone"),
+        };
+        let mut non_null_object_fields: FxHashSet<&'a str> = FxHashSet::default();
         for (idx, entry) in aux.iter().enumerate() {
             let t = self.sorted[idx];
             let tname = self.ms(t.name);
@@ -1820,6 +1908,7 @@ impl<'a> Planner<'a> {
                             fields,
                             kind,
                             boxed: self.boxed_types.contains(tname),
+                            take_field_value: false,
                         });
                     }
                     Kind::Object => {
@@ -1845,11 +1934,33 @@ impl<'a> Planner<'a> {
                                 let field_ov = self.field_type_override(tname, fname);
                                 let ty = self.ty_with_override(&f.ty, boxed, false, field_ov);
                                 let value_kind = self.field_value_kind(&f.ty, field_ov);
+                                let take = self.field_take(&f.ty, boxed, field_ov, caps);
+                                let non_null_object = if value_kind == FieldValueKind::AsOnly
+                                    && matches!(f.ty, TypeRef::NonNullNamed(_))
+                                    && field_ov.is_none()
+                                {
+                                    let base_name = f.ty.base(&self.model.arena);
+                                    if !self.config.mapped_types.contains_key(base_name)
+                                        && self
+                                            .model
+                                            .get(base_name)
+                                            .is_some_and(|td| td.kind == Kind::Object)
+                                    {
+                                        non_null_object_fields.insert(base_name);
+                                        Some(base_name)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
                                 plan.all_fields.push(FieldItem {
                                     key: fname,
                                     rust: rust_f,
                                     ty,
                                     value_kind,
+                                    take,
+                                    non_null_object,
                                     description: self.ms_opt(f.description),
                                     default_text: None,
                                     extra_doc: false,
@@ -1874,6 +1985,8 @@ impl<'a> Planner<'a> {
                                         rust: rust_f,
                                         ty,
                                         value_kind: FieldValueKind::CloneOnly,
+                                        take: rust_type_take(&extra.rust_type, caps.has_clone),
+                                        non_null_object: None,
                                         description: None,
                                         default_text: None,
                                         extra_doc: true,
@@ -1905,18 +2018,23 @@ impl<'a> Planner<'a> {
                                 fields: fields_range,
                                 kind: StructKind::Object { resolved_by },
                                 boxed: self.boxed_types.contains(tname),
+                                take_field_value: false,
                             });
                         }
                     }
                     Kind::Interface | Kind::Union => {
                         let is_union = t.kind == Kind::Union;
                         let members_start = plan.all_members.len();
+                        let mut has_mapped_member = false;
                         if is_union {
                             let mut seen = FxHashSet::default();
                             for &(name_sym, _) in &t.members {
                                 if let Some(m) = self.model.get(self.ms(name_sym)) {
                                     let mname = self.ms(m.name);
                                     if seen.insert(mname) {
+                                        if self.config.mapped_types.contains_key(mname) {
+                                            has_mapped_member = true;
+                                        }
                                         plan.all_members.push((mname, self.names[mname]));
                                     }
                                 }
@@ -1927,6 +2045,9 @@ impl<'a> Planner<'a> {
                                 let mname = self.ms(m.name);
                                 if prev != Some(mname) {
                                     prev = Some(mname);
+                                    if self.config.mapped_types.contains_key(mname) {
+                                        has_mapped_member = true;
+                                    }
                                     plan.all_members.push((mname, self.names[mname]));
                                 }
                             }
@@ -1939,6 +2060,7 @@ impl<'a> Planner<'a> {
                             attrs: self.attrs(tname),
                             members: IdxRange::new(members_start, plan.all_members.len()),
                             boxed: self.boxed_types.contains(tname),
+                            has_mapped_member,
                         });
                     }
                 }
@@ -1956,6 +2078,37 @@ impl<'a> Planner<'a> {
                     &entry.parsed_keys,
                     &aux_nested_keys[entry.nested_keys.range()],
                 );
+            }
+        }
+        if !non_null_object_fields.is_empty() {
+            let mut takeable_objects: FxHashSet<&'a str> = FxHashSet::default();
+            for obj in &mut plan.objects {
+                if !non_null_object_fields.contains(obj.name) {
+                    continue;
+                }
+                let fields = &plan.all_fields[obj.fields.range()];
+                let all_supported = fields.iter().all(|f| f.take != FieldTake::Unsupported);
+                let any_heap_move = fields.iter().any(|f| {
+                    matches!(
+                        f.take,
+                        FieldTake::MemTake | FieldTake::OptionTake | FieldTake::ValueReplace
+                    )
+                });
+                if all_supported && any_heap_move {
+                    obj.take_field_value = true;
+                    takeable_objects.insert(obj.name);
+                }
+            }
+            if !takeable_objects.is_empty() {
+                for obj in &plan.objects {
+                    for f in &mut plan.all_fields[obj.fields.range()] {
+                        if let Some(target) = f.non_null_object
+                            && takeable_objects.contains(target)
+                        {
+                            f.value_kind = FieldValueKind::AsAndTake;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2274,6 +2427,8 @@ impl<'a> Planner<'a> {
                 rust,
                 ty,
                 value_kind: FieldValueKind::CloneOnly,
+                take: FieldTake::Unsupported,
+                non_null_object: None,
                 description: None,
                 default_text: None,
                 extra_doc: false,
@@ -2281,6 +2436,35 @@ impl<'a> Planner<'a> {
                 default: None,
             });
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TakeCaps {
+    has_clone: bool,
+    enum_has_copy: bool,
+    enum_has_clone: bool,
+}
+
+fn rust_type_take(rust: &str, has_clone: bool) -> FieldTake {
+    let trimmed = rust.trim();
+    match trimmed {
+        "bool" | "i32" | "i64" | "u32" | "u64" | "usize" | "f64" | "()" => FieldTake::Copy,
+        "String"
+        | "::std::string::String"
+        | "std::string::String"
+        | "Id"
+        | "artemis_server::Id"
+        | "::artemis_server::Id" => FieldTake::MemTake,
+        "Value" | "artemis_server::Value" | "::artemis_server::Value" => FieldTake::ValueReplace,
+        _ if trimmed.starts_with("Option<") || trimmed.starts_with("::core::option::Option<") => {
+            FieldTake::OptionTake
+        }
+        _ if trimmed.starts_with("Vec<") || trimmed.starts_with("::std::vec::Vec<") => {
+            FieldTake::MemTake
+        }
+        _ if has_clone => FieldTake::Clone,
+        _ => FieldTake::Unsupported,
     }
 }
 

@@ -18,12 +18,13 @@
     unreachable_pub,
 )]
 
+use artemis_server::__private as __rt;
 use std::any::Any;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField, OrderedMap,
-    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, codes,
-    input_field, input_object,
+    Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value, input_field,
+    input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -61,10 +62,7 @@ impl TypedObject for CaseStudy {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("caseNumber"), AsFieldValue::as_field_value(&self.case_number).into_value());
-        map.insert(String::from("description"), AsFieldValue::as_field_value(&self.description).into_value());
-        map
+        __rt::typed_to_map(self, &["caseNumber", "description"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -92,6 +90,15 @@ impl AsFieldValue for CaseStudy {
     }
 }
 
+impl TakeFieldValue for CaseStudy {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            case_number: ::core::mem::take(&mut self.case_number),
+            description: self.description.take(),
+        }))
+    }
+}
+
 impl FromValue for CaseStudy {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -102,6 +109,10 @@ impl FromValue for CaseStudy {
             case_number: input_field(object, "CaseStudy", "caseNumber")?,
             description: input_field(object, "CaseStudy", "description")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -144,12 +155,7 @@ impl TypedObject for DeprecatedProduct {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(4);
-        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
-        map.insert(String::from("package"), AsFieldValue::as_field_value(&self.package).into_value());
-        map.insert(String::from("reason"), AsFieldValue::as_field_value(&self.reason).into_value());
-        map.insert(String::from("createdBy"), AsFieldValue::as_field_value(&self.created_by).into_value());
-        map
+        __rt::typed_to_map(self, &["sku", "package", "reason", "createdBy"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -190,6 +196,10 @@ impl FromValue for DeprecatedProduct {
             created_by: input_field(object, "DeprecatedProduct", "createdBy")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `Inventory`.
@@ -223,10 +233,7 @@ impl TypedObject for Inventory {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("deprecatedProducts"), AsFieldValue::as_field_value(&self.deprecated_products).into_value());
-        map
+        __rt::typed_to_map(self, &["id", "deprecatedProducts"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -264,6 +271,10 @@ impl FromValue for Inventory {
             id: input_field(object, "Inventory", "id")?,
             deprecated_products: input_field(object, "Inventory", "deprecatedProducts")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -322,16 +333,19 @@ impl TypedObject for Product {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(8);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
-        map.insert(String::from("package"), AsFieldValue::as_field_value(&self.package).into_value());
-        map.insert(String::from("variation"), AsFieldValue::as_field_value(&self.variation).into_value());
-        map.insert(String::from("dimensions"), AsFieldValue::as_field_value(&self.dimensions).into_value());
-        map.insert(String::from("createdBy"), AsFieldValue::as_field_value(&self.created_by).into_value());
-        map.insert(String::from("notes"), AsFieldValue::as_field_value(&self.notes).into_value());
-        map.insert(String::from("research"), AsFieldValue::as_field_value(&self.research).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "id",
+                "sku",
+                "package",
+                "variation",
+                "dimensions",
+                "createdBy",
+                "notes",
+                "research",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -376,6 +390,10 @@ impl FromValue for Product {
             research: input_field(object, "Product", "research")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `ProductDimension`.
@@ -413,11 +431,7 @@ impl TypedObject for ProductDimension {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("size"), AsFieldValue::as_field_value(&self.size).into_value());
-        map.insert(String::from("weight"), AsFieldValue::as_field_value(&self.weight).into_value());
-        map.insert(String::from("unit"), AsFieldValue::as_field_value(&self.unit).into_value());
-        map
+        __rt::typed_to_map(self, &["size", "weight", "unit"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -457,6 +471,10 @@ impl FromValue for ProductDimension {
             unit: input_field(object, "ProductDimension", "unit")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `ProductResearch`.
@@ -483,17 +501,14 @@ impl TypedObject for ProductResearch {
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "study" => Some(AsFieldValue::as_field_value(&self.study).into_value()),
+            "study" => Some(TakeFieldValue::take_field_value(&mut self.study)),
             "outcome" => Some(TakeFieldValue::take_field_value(&mut self.outcome)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("study"), AsFieldValue::as_field_value(&self.study).into_value());
-        map.insert(String::from("outcome"), AsFieldValue::as_field_value(&self.outcome).into_value());
-        map
+        __rt::typed_to_map(self, &["study", "outcome"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -532,6 +547,10 @@ impl FromValue for ProductResearch {
             outcome: input_field(object, "ProductResearch", "outcome")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 /// The GraphQL object type `ProductVariation`.
@@ -561,9 +580,7 @@ impl TypedObject for ProductVariation {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(1);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map
+        __rt::typed_to_map(self, &["id"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -600,6 +617,10 @@ impl FromValue for ProductVariation {
         Ok(Self {
             id: input_field(object, "ProductVariation", "id")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
     }
 }
 
@@ -646,13 +667,16 @@ impl TypedObject for User {
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(5);
-        map.insert(String::from("averageProductsCreatedPerYear"), AsFieldValue::as_field_value(&self.average_products_created_per_year).into_value());
-        map.insert(String::from("email"), AsFieldValue::as_field_value(&self.email).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map.insert(String::from("totalProductsCreated"), AsFieldValue::as_field_value(&self.total_products_created).into_value());
-        map.insert(String::from("yearsOfEmployment"), AsFieldValue::as_field_value(&self.years_of_employment).into_value());
-        map
+        __rt::typed_to_map(
+            self,
+            &[
+                "averageProductsCreatedPerYear",
+                "email",
+                "name",
+                "totalProductsCreated",
+                "yearsOfEmployment",
+            ],
+        )
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -694,6 +718,10 @@ impl FromValue for User {
             years_of_employment: input_field(object, "User", "yearsOfEmployment")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __rt::from_owned_typed(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -713,13 +741,25 @@ impl DeprecatedProductKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let (Ok(sku), Ok(package)) = (
-            key_field(object, "DeprecatedProduct", "sku"),
-            key_field(object, "DeprecatedProduct", "package"),
+        if let (Some(sku), Some(package)) = (
+            __rt::try_key_field(object, "sku"),
+            __rt::try_key_field(object, "package"),
         ) {
             return Ok(Self { sku, package });
         }
-        Err(missing_key("DeprecatedProduct"))
+        Err(__rt::missing_key("DeprecatedProduct"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let (Some(sku), Some(package)) = (
+            __rt::try_take_key_field(&mut object, "sku"),
+            __rt::try_take_key_field(&mut object, "package"),
+        ) {
+            return Ok(Self { sku, package });
+        }
+        Err(__rt::missing_key("DeprecatedProduct"))
     }
 }
 
@@ -734,10 +774,19 @@ impl InventoryKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Inventory", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Inventory"))
+        Err(__rt::missing_key("Inventory"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__rt::missing_key("Inventory"))
     }
 }
 
@@ -752,7 +801,16 @@ impl FromValue for ProductKeyVariation {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "ProductVariation")?;
         Ok(Self {
-            id: key_field(object, "ProductVariation", "id")?,
+            id: __rt::key_field(object, "ProductVariation", "id")?,
+        })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        let Value::Object(mut object) = value else {
+            return Err(input_object(&value, "ProductVariation").unwrap_err());
+        };
+        Ok(Self {
+            id: __rt::try_take_key_field(&mut object, "id").ok_or_else(|| __rt::missing_key("ProductVariation"))?,
         })
     }
 }
@@ -785,22 +843,43 @@ impl ProductKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Product", "id") {
+        if let Some(id) = __rt::try_key_field(object, "id") {
             return Ok(Self::Id { id });
         }
-        if let (Ok(sku), Ok(package)) = (
-            key_field(object, "Product", "sku"),
-            key_field(object, "Product", "package"),
+        if let (Some(sku), Some(package)) = (
+            __rt::try_key_field(object, "sku"),
+            __rt::try_key_field(object, "package"),
         ) {
             return Ok(Self::SkuPackage { sku, package });
         }
-        if let (Ok(sku), Ok(variation)) = (
-            key_field(object, "Product", "sku"),
-            key_field(object, "Product", "variation"),
+        if let (Some(sku), Some(variation)) = (
+            __rt::try_key_field(object, "sku"),
+            __rt::try_key_field(object, "variation"),
         ) {
             return Ok(Self::SkuVariation { sku, variation });
         }
-        Err(missing_key("Product"))
+        Err(__rt::missing_key("Product"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __rt::try_take_key_field(&mut object, "id") {
+            return Ok(Self::Id { id });
+        }
+        if let (Some(sku), Some(package)) = (
+            __rt::try_key_field(&object, "sku"),
+            __rt::try_key_field(&object, "package"),
+        ) {
+            return Ok(Self::SkuPackage { sku, package });
+        }
+        if let (Some(sku), Some(variation)) = (
+            __rt::try_take_key_field(&mut object, "sku"),
+            __rt::try_take_key_field(&mut object, "variation"),
+        ) {
+            return Ok(Self::SkuVariation { sku, variation });
+        }
+        Err(__rt::missing_key("Product"))
     }
 }
 
@@ -815,7 +894,16 @@ impl FromValue for ProductResearchKeyStudy {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "CaseStudy")?;
         Ok(Self {
-            case_number: key_field(object, "CaseStudy", "caseNumber")?,
+            case_number: __rt::key_field(object, "CaseStudy", "caseNumber")?,
+        })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        let Value::Object(mut object) = value else {
+            return Err(input_object(&value, "CaseStudy").unwrap_err());
+        };
+        Ok(Self {
+            case_number: __rt::try_take_key_field(&mut object, "caseNumber").ok_or_else(|| __rt::missing_key("CaseStudy"))?,
         })
     }
 }
@@ -831,10 +919,19 @@ impl ProductResearchKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(study) = key_field(object, "ProductResearch", "study") {
+        if let Some(study) = __rt::try_key_field(object, "study") {
             return Ok(Self { study });
         }
-        Err(missing_key("ProductResearch"))
+        Err(__rt::missing_key("ProductResearch"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(study) = __rt::try_take_key_field(&mut object, "study") {
+            return Ok(Self { study });
+        }
+        Err(__rt::missing_key("ProductResearch"))
     }
 }
 
@@ -849,10 +946,19 @@ impl UserKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(email) = key_field(object, "User", "email") {
+        if let Some(email) = __rt::try_key_field(object, "email") {
             return Ok(Self { email });
         }
-        Err(missing_key("User"))
+        Err(__rt::missing_key("User"))
+    }
+
+    /// Read the key by consuming an `_entities` representation without cloning key strings.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(email) = __rt::try_take_key_field(&mut object, "email") {
+            return Ok(Self { email });
+        }
+        Err(__rt::missing_key("User"))
     }
 }
 
@@ -1066,7 +1172,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("DeprecatedProduct", move |ctx, representation| {
-            let key = DeprecatedProductKey::from_representation(&representation)?;
+            let key = DeprecatedProductKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -1079,7 +1185,8 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Inventory", move |ctx, representation| {
-            resolvers.resolve_reference(&ctx, InventoryKey::from_representation(&representation)?)
+            let key = InventoryKey::from_representation_owned(representation)?;
+            resolvers.resolve_reference(&ctx, key)
         })
     }
 }
@@ -1091,7 +1198,8 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Product", move |ctx, representation| {
-            resolvers.resolve_reference(&ctx, ProductKey::from_representation(&representation)?)
+            let key = ProductKey::from_representation_owned(representation)?;
+            resolvers.resolve_reference(&ctx, key)
         })
     }
 }
@@ -1103,7 +1211,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("ProductResearch", move |ctx, representation| {
-            let key = ProductResearchKey::from_representation(&representation)?;
+            let key = ProductResearchKey::from_representation_owned(representation)?;
             resolvers.resolve_reference(&ctx, key)
         })
     }
@@ -1156,24 +1264,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_query(Arc::clone(&resolvers)))
             .register(register_user_entity(resolvers))
     }
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
 }

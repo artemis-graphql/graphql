@@ -34,8 +34,9 @@ use artemis_server::{
 pub mod generated;
 
 use generated::{
-    Author, Listing, ListingStatus, Product, ProductKey, ProductRelatedArgs, QueryListingsArgs,
-    QueryProductArgs, QueryProductStreamArgs, QueryProductsArgs,
+    Author, Listing, ListingFilter, ListingStatus, Order, Product, ProductFilter, ProductKey,
+    ProductLookup, ProductRelatedArgs, QueryListingsArgs, QueryLookupArgs, QueryOrdersArgs,
+    QueryProductArgs, QueryProductStreamArgs, QueryProductsArgs, SubscriptionProductUpdatesArgs,
 };
 
 pub const SDL: &str = include_str!("../../tests/fixtures/bench_runtime.graphql");
@@ -111,6 +112,10 @@ impl Store {
 
     fn get(&self, id: &str) -> Option<&Record> {
         self.products.iter().find(|p| p.id == id)
+    }
+
+    fn get_by_name(&self, name: &str) -> Option<&Record> {
+        self.products.iter().find(|p| p.name == name)
     }
 
     fn list(&self, first: usize, min_price: Option<i64>, contains: Option<&str>) -> Vec<&Record> {
@@ -204,11 +209,32 @@ fn badge(currency: &str, price: i64) -> String {
     format!("{currency} {price}")
 }
 
+#[derive(Clone)]
+pub struct ProductTypedLoader(pub Arc<Store>);
+
+impl BatchLoader for ProductTypedLoader {
+    type Key = String;
+    type Value = Product;
+    type Error = Infallible;
+
+    fn load_batch(
+        &self,
+        ids: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, Product>, Infallible>> + Send {
+        let found = ids
+            .iter()
+            .filter_map(|id| self.0.get(id).map(|p| (id.clone(), product(p))))
+            .collect();
+        std::future::ready(Ok(found))
+    }
+}
+
 fn base(store: &Arc<Store>) -> ServerBuilder {
     Server::builder()
         .app_data_arc(Arc::clone(store))
         .loader(AuthorLoader)
         .loader(ProductLoader(Arc::clone(store)))
+        .loader(ProductTypedLoader(Arc::clone(store)))
         .incremental_delivery(true)
 }
 
@@ -354,6 +380,46 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
                 .collect();
             Ok(iter(items))
         })
+        .query("orders", |ctx| {
+            let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
+            let store = ctx.data::<Store>()?;
+            let first = usize::try_from(first).unwrap_or(0);
+            let items: Vec<Value> = store
+                .list(first, None, None)
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    Value::object([
+                        ("id", Value::from(format!("o{i}"))),
+                        ("product", record_value(r)),
+                    ])
+                })
+                .collect();
+            Ok(Value::List(items))
+        })
+        .query("lookup", |ctx| {
+            let by = ctx.arg_value("by").and_then(Value::as_object);
+            let store = ctx.data::<Store>()?;
+            let found = if let Some(id) = by.and_then(|o| o.get("id")).and_then(Value::as_str) {
+                store.get(id)
+            } else if let Some(name) = by.and_then(|o| o.get("name")).and_then(Value::as_str) {
+                store.get_by_name(name)
+            } else {
+                None
+            };
+            Ok(found.map(record_value))
+        })
+        .subscription("productUpdates", |ctx| {
+            let first = ctx.arg::<Option<i64>>("first")?.unwrap_or(10);
+            let store = ctx.data::<Store>()?;
+            let first = usize::try_from(first).unwrap_or(0);
+            let items: Vec<Value> = store
+                .list(first, None, None)
+                .into_iter()
+                .map(record_value)
+                .collect();
+            Ok(iter(items))
+        })
         .resolver("Product", "related", |ctx| {
             let first = ctx.arg::<Option<i64>>("first")?;
             let price = ctx.parent_field::<i64>("price")?;
@@ -381,6 +447,154 @@ pub fn dynamic(store: &Arc<Store>) -> Server {
         })
         .build()
         .expect("dynamic server")
+}
+
+// ---------------------------------------------------------------------------
+// Careful hand-written typed registrations (`TypedObject` + `TryAsyncFn` + `entity_loader`)
+// ---------------------------------------------------------------------------
+
+/// Hand-written registrations using `artemis-server`'s fastest runtime paths:
+/// `TypedObject` outputs, detached `TryAsyncFn` async resolvers, zero-copy
+/// `ctx.parent::<T>()`, `ctx.arg_ref`, and `ServerBuilder::entity_loader`.
+#[allow(clippy::too_many_lines)]
+pub fn hand_typed(store: &Arc<Store>) -> Server {
+    base(store)
+        .sdl(SDL)
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let id = ctx.arg::<String>("id")?;
+            Ok(async move { Ok(loader.load(id).await?.as_ref().map(product)) })
+        })
+        .query("products", |ctx| {
+            let first = ctx.arg::<Option<i32>>("first")?.unwrap_or(10);
+            let filter = ctx.arg::<Option<ProductFilter>>("filter")?;
+            let (min_price, contains) =
+                filter.map_or((None, None), |f| (f.min_price, f.name_contains));
+            let store = ctx.data::<Store>()?;
+            let first = usize::try_from(first).unwrap_or(0);
+            Ok(store
+                .list(first, min_price.map(i64::from), contains.as_deref())
+                .into_iter()
+                .map(product)
+                .collect::<Vec<_>>())
+        })
+        .query("listings", |ctx| {
+            let filter = ctx.arg::<Option<ListingFilter>>("filter")?;
+            let (status, min_price, limit, search) = filter
+                .map_or((Some(ListingStatus::Active), Some(0), 50, None), |f| {
+                    (f.status, f.min_price, f.limit.unwrap_or(50), f.search)
+                });
+            let store = ctx.data::<Store>()?;
+            let limit = usize::try_from(limit).unwrap_or(0);
+            Ok(store
+                .list_listings(limit, status, min_price.map(i64::from), search.as_deref())
+                .into_iter()
+                .map(listing)
+                .collect::<Vec<_>>())
+        })
+        .query("viewer", |ctx| {
+            Ok(ctx.data_opt::<Viewer>().map(|v| v.0.clone()))
+        })
+        .query("productStream", |ctx| {
+            let first =
+                usize::try_from(ctx.arg::<Option<i32>>("first")?.unwrap_or(10)).unwrap_or(0);
+            let store = ctx.data::<Store>()?;
+            let items: Vec<Product> = store
+                .list(first, None, None)
+                .into_iter()
+                .map(product)
+                .collect();
+            Ok(iter(items))
+        })
+        .query("orders", |ctx| {
+            let first =
+                usize::try_from(ctx.arg::<Option<i32>>("first")?.unwrap_or(10)).unwrap_or(0);
+            let store = ctx.data::<Store>()?;
+            Ok(store
+                .list(first, None, None)
+                .into_iter()
+                .enumerate()
+                .map(|(i, r)| Order {
+                    id: format!("o{i}"),
+                    product: product(r),
+                })
+                .collect::<Vec<_>>())
+        })
+        .query("lookup", |ctx| {
+            let by = ctx.arg::<ProductLookup>("by")?;
+            let store = ctx.data::<Store>()?;
+            let found = match &by {
+                ProductLookup::Id(id) => store.get(id),
+                ProductLookup::Name(name) => store.get_by_name(name),
+            };
+            Ok(found.map(product))
+        })
+        .subscription("productUpdates", |ctx| {
+            let first =
+                usize::try_from(ctx.arg::<Option<i32>>("first")?.unwrap_or(10)).unwrap_or(0);
+            let store = ctx.data::<Store>()?;
+            let items: Vec<Product> = store
+                .list(first, None, None)
+                .into_iter()
+                .map(product)
+                .collect();
+            Ok(iter(items))
+        })
+        .resolver("Product", "label", |ctx| {
+            let p = ctx.parent::<Product>()?;
+            Ok(label(&p.name, i64::from(p.price)))
+        })
+        .resolver("Product", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent::<Product>()?.author_id.clone();
+            Ok(async move {
+                let author = loader.load(id.clone()).await?;
+                author
+                    .map(|a| Author {
+                        id: a.id,
+                        name: a.name,
+                    })
+                    .ok_or_else(|| Error::internal_message(format!("no author {id}")))
+            })
+        })
+        .resolver("Product", "related", |ctx| {
+            let first = ctx.arg::<Option<i32>>("first")?;
+            let price = i64::from(ctx.parent::<Product>()?.price);
+            let store = ctx.data_arc::<Store>()?;
+            Ok(async move {
+                let first = usize::try_from(first.unwrap_or(3)).unwrap_or(0);
+                let items: Vec<Product> = store
+                    .list(first, Some(price), None)
+                    .into_iter()
+                    .map(product)
+                    .collect();
+                Ok(iter(items))
+            })
+        })
+        .resolver("Listing", "summary", |ctx| {
+            let l = ctx.parent::<Listing>()?;
+            Ok(summary(&l.title, &l.category))
+        })
+        .resolver("Listing", "badge", |ctx| {
+            let l = ctx.parent::<Listing>()?;
+            Ok(badge(&l.currency, i64::from(l.price)))
+        })
+        .resolver("Listing", "author", |ctx| {
+            let loader = ctx.loader::<AuthorLoader>()?;
+            let id = ctx.parent::<Listing>()?.author_id.clone();
+            Ok(async move {
+                let author = loader.load(id.clone()).await?;
+                author
+                    .map(|a| Author {
+                        id: a.id,
+                        name: a.name,
+                    })
+                    .ok_or_else(|| Error::internal_message(format!("no author {id}")))
+            })
+        })
+        .entity_loader::<ProductTypedLoader>("Product", "id")
+        .build()
+        .expect("hand_typed server")
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +683,46 @@ impl generated::QueryResolvers for Generated {
             .collect();
         Ok(iter(items))
     }
+
+    fn orders(&self, ctx: &Ctx<'_>, args: QueryOrdersArgs) -> Result<Vec<Order>, Error> {
+        let first = usize::try_from(args.first.unwrap_or(10)).unwrap_or(0);
+        let store = ctx.data::<Store>()?;
+        Ok(store
+            .list(first, None, None)
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| Order {
+                id: format!("o{i}"),
+                product: product(r),
+            })
+            .collect())
+    }
+
+    fn lookup(&self, ctx: &Ctx<'_>, args: QueryLookupArgs) -> Result<Option<Product>, Error> {
+        let store = ctx.data::<Store>()?;
+        let found = match &args.by {
+            ProductLookup::Id(id) => store.get(id),
+            ProductLookup::Name(name) => store.get_by_name(name),
+        };
+        Ok(found.map(product))
+    }
+}
+
+impl generated::SubscriptionResolvers for Generated {
+    fn product_updates(
+        &self,
+        ctx: &Ctx<'_>,
+        args: SubscriptionProductUpdatesArgs,
+    ) -> Result<impl Stream<Item: StreamItem<Product>> + Send + use<>, Error> {
+        let first = usize::try_from(args.first.unwrap_or(10)).unwrap_or(0);
+        let store = ctx.data::<Store>()?;
+        let items: Vec<Product> = store
+            .list(first, None, None)
+            .into_iter()
+            .map(product)
+            .collect();
+        Ok(iter(items))
+    }
 }
 
 impl generated::ProductResolvers for Generated {
@@ -544,14 +798,20 @@ pub fn generated(store: &Arc<Store>) -> Server {
         .expect("generated server")
 }
 
+/// How a workload is executed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Query,
+    Incremental,
+    Subscribe,
+}
+
 /// A benchmarked request.
 pub struct Workload {
     pub name: &'static str,
     pub query: String,
     pub viewer: bool,
-    /// Executed with `execute_incremental` (`@stream` / `@defer`), every
-    /// payload collected.
-    pub incremental: bool,
+    pub mode: Mode,
 }
 
 /// A workload's result: one response, or every incremental payload.
@@ -591,25 +851,43 @@ impl Workload {
                 query: "{ products(first: 20, filter: { minPrice: 10 }) { id name price } viewer }"
                     .into(),
                 viewer: true,
-                incremental: false,
+                mode: Mode::Query,
+            },
+            Self {
+                name: "all-leaf objects (100)",
+                query: "{ products(first: 100) { id name price } }".into(),
+                viewer: false,
+                mode: Mode::Query,
+            },
+            Self {
+                name: "nested objects (50)",
+                query: "{ orders(first: 50) { id product { id name price } } }".into(),
+                viewer: false,
+                mode: Mode::Query,
+            },
+            Self {
+                name: "@oneOf input lookup",
+                query: r#"{ a: lookup(by: { id: "p10" }) { id name } b: lookup(by: { name: "Product 20" }) { id name } }"#.into(),
+                viewer: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "parent fields (sync)",
                 query: "{ products(first: 100) { label } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "dataloader fields (async)",
                 query: "{ products(first: 100) { author { name } } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "async root + loader",
                 query: r#"{ a: product(id: "p1") { name } b: product(id: "p2") { name } c: product(id: "p404") { name } }"#.into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "_entities (50, loader)",
@@ -618,62 +896,78 @@ impl Workload {
                     reps.join(", ")
                 ),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "parent-heavy list (sync)",
                 query: "{ listings(filter: {}) { summary badge } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "parent-heavy list (async)",
                 query: "{ listings(filter: {}) { author { name } } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "input defaults + enum",
                 query: "{ listings(filter: {}) { id status } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "async list (collected)",
                 query: "{ productStream(first: 100) { id name } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
             },
             Self {
                 name: "async list (@stream)",
                 query: "{ productStream(first: 100) @stream(initialCount: 10) { id name } }"
                     .into(),
                 viewer: false,
-                incremental: true,
+                mode: Mode::Incremental,
             },
             Self {
                 name: "async list per parent (async)",
                 query: "{ products(first: 20) { related(first: 5) { id } } }".into(),
                 viewer: false,
-                incremental: false,
+                mode: Mode::Query,
+            },
+            Self {
+                name: "subscription (20 events)",
+                query: "subscription { productUpdates(first: 20) { id name } }".into(),
+                viewer: false,
+                mode: Mode::Subscribe,
             },
         ]
     }
 
     /// Run this workload on `server`.
     pub async fn run(&self, server: &Server) -> Outcome {
-        if !self.incremental {
-            return Outcome::One(server.execute(self.request()).await);
-        }
-        match server.execute_incremental(self.request()).await {
-            Err(response) => Outcome::One(response),
-            Ok(mut stream) => {
-                let mut payloads = Vec::new();
-                while let Some(payload) = stream.next().await {
-                    payloads.push(payload);
+        match self.mode {
+            Mode::Query => Outcome::One(server.execute(self.request()).await),
+            Mode::Incremental => match server.execute_incremental(self.request()).await {
+                Err(response) => Outcome::One(response),
+                Ok(mut stream) => {
+                    let mut payloads = Vec::new();
+                    while let Some(payload) = stream.next().await {
+                        payloads.push(payload);
+                    }
+                    Outcome::Payloads(payloads)
                 }
-                Outcome::Payloads(payloads)
-            }
+            },
+            Mode::Subscribe => match server.subscribe(self.request()).await {
+                Err(response) => Outcome::One(response),
+                Ok(mut stream) => {
+                    let mut payloads = Vec::new();
+                    while let Some(payload) = stream.next().await {
+                        payloads.push(payload);
+                    }
+                    Outcome::Payloads(payloads)
+                }
+            },
         }
     }
 
@@ -696,7 +990,7 @@ impl Workload {
         let x = rt.block_on(self.run(dynamic));
         let y = rt.block_on(self.run(generated));
         assert_eq!(x.errors(), 0, "{}: {}", self.name, x.to_json_string());
-        if self.incremental {
+        if self.mode != Mode::Query {
             assert!(
                 matches!(x, Outcome::Payloads(ref p) if p.len() > 2),
                 "{}",
