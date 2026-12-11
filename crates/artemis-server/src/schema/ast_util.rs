@@ -53,10 +53,7 @@ impl TypeRef {
                 inner: Box::new(inner.to_ast()),
                 span,
             },
-            Self::NonNull(inner) => ast::Type::NonNull {
-                inner: Box::new(inner.to_ast()),
-                span,
-            },
+            Self::NonNull(inner) => ast::Type::non_null(inner.to_ast(), span),
         }
     }
 }

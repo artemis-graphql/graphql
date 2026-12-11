@@ -7,7 +7,7 @@
 \*   Poisoned(first)     an error met; `first` is what the literal reports
 \* and decides every lexeme with the pure table `string_scan_transition`
 \* (= ScanNext below) over the events
-\*   Error   a bad escape or control character        (keep scanning)
+\*   Error   a bad escape                             (keep scanning)
 \*   Close   the closing `"`                          (finish)
 \*   End     a line terminator, `\` at end of line, or end of input (finish)
 \* An event's error is BUILT only in Clean (`StringScan::builds`); in Poisoned
@@ -20,9 +20,9 @@ EXTENDS Naturals, Sequences
 
 CONSTANTS MaxLen
 
-Lexemes == {"safe", "close", "nl", "escOk", "escBad", "escEol", "ctrl"}
+Lexemes == {"safe", "close", "nl", "escOk", "escBad", "escEol"}
 Bodies == UNION { [1..n -> Lexemes] : n \in 0..MaxLen }
-Errors == {"esc", "ctrl", "unterminated"}
+Errors == {"esc", "unterminated"}
 
 \* string_scan_transition(phase, event) -> "Clean" | "Poisoned" | "Accept" | "Reject"
 ScanNext(p, e) ==
@@ -74,7 +74,6 @@ Step ==
          [] c = "nl"     -> Apply("End", "unterminated")
          [] c = "escEol" -> Apply("End", "unterminated")
          [] c = "escBad" -> Apply("Error", "esc")
-         [] c = "ctrl"   -> Apply("Error", "ctrl")
 
 EndOfInput ==
     /\ Scanning /\ i > Len(src)
@@ -99,7 +98,6 @@ PoisonedSticks == [][phase = "Poisoned" => phase' = "Poisoned"]_vars
 
 ProbeOk == result /= "ok"
 ProbeEscErr == result /= "esc"
-ProbeCtrlErr == result /= "ctrl"
 ProbeUnterminated == result /= "unterminated"
 ProbePoisonedThenMore == ~(Scanning /\ raised >= 2)
 \* A poisoned literal that still closes: reports its first error, not a token.

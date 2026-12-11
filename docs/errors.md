@@ -64,7 +64,7 @@ r.assert_errors(&[
     ExpectedError::message("Internal server error").path("secret").code("INTERNAL_SERVER_ERROR"),
     ExpectedError::message("not allowed").path("denied").code("FORBIDDEN"),
 ]);
-assert!(!r.json().contains("hunter2"));
+assert!(!r.to_json_string().contains("hunter2"));
 assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
 ```
 

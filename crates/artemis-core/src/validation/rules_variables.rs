@@ -24,15 +24,6 @@ pub(crate) struct VarUsage<'a> {
     pub(crate) is_one_of_field: bool,
 }
 
-fn ast_named_type_node(ty: &ast::Type) -> &ast::Name {
-    match ty {
-        ast::Type::Named(n) => n,
-        ast::Type::List { inner, .. } | ast::Type::NonNull { inner, .. } => {
-            ast_named_type_node(inner)
-        }
-    }
-}
-
 /// Validate an operation's variable definitions in one pass:
 /// 5.5.1.2 `KnownTypeNames`, 5.6.1/5.6.3 default value checks,
 /// 5.7.* variable directives, 5.8.1 `UniqueVariableNames`, 5.8.2 `VariablesAreInputTypes`.
@@ -71,7 +62,7 @@ pub(crate) fn check_operation_var_defs(
         }
 
         // 5.5.1.2 KnownTypeNames + 5.8.2 VariablesAreInputTypes (single schema lookup)
-        let named_node = ast_named_type_node(&vd.ty);
+        let named_node = vd.ty.type_name();
         let named_str = named_node.as_str();
         let is_valid_input = match schema.type_def(named_str) {
             None => {

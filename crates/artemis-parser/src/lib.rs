@@ -38,11 +38,11 @@ pub use ast::{
     DirectiveLocationKind, Document, EnumTypeDefinition, EnumTypeExtension, EnumValueDefinition,
     Field, FieldDefinition, FragmentDefinition, FragmentSpread, InlineFragment,
     InputObjectTypeDefinition, InputObjectTypeExtension, InputValueDefinition,
-    InterfaceTypeDefinition, InterfaceTypeExtension, Name, ObjectField, ObjectTypeDefinition,
-    ObjectTypeExtension, OperationDefinition, OperationType, ParseDirectiveLocationKindError,
-    ParseOperationTypeError, RootOperationTypeDefinition, ScalarTypeDefinition,
-    ScalarTypeExtension, SchemaCoordinate, SchemaDefinition, SchemaExtension, Selection,
-    SelectionSet, StringValue, Type, TypeDefinition, TypeExtension, UnionTypeDefinition,
+    InterfaceTypeDefinition, InterfaceTypeExtension, Name, NullableType, ObjectField,
+    ObjectTypeDefinition, ObjectTypeExtension, OperationDefinition, OperationType,
+    ParseDirectiveLocationKindError, ParseOperationTypeError, RootOperationTypeDefinition,
+    ScalarTypeDefinition, ScalarTypeExtension, SchemaCoordinate, SchemaDefinition, SchemaExtension,
+    Selection, SelectionSet, StringValue, Type, TypeDefinition, TypeExtension, UnionTypeDefinition,
     UnionTypeExtension, Value, ValueKind, VariableDefinition,
 };
 pub use compact_str::CompactStr;

@@ -166,7 +166,7 @@ fn subscription_request_errors() {
     let t = tester(&Feed::default());
     let err = block_on(t.query("subscription { count(to: true) }").subscribe()).unwrap_err();
     err.assert_request_error()
-        .assert_error(ExpectedError::containing("Int cannot represent"));
+        .assert_error(ExpectedError::message_containing("Int cannot represent"));
 }
 
 #[test]
@@ -182,7 +182,7 @@ fn incremental_payloads_merge_into_the_executed_result() {
             .await
     });
     assert_eq!(
-        incremental.payloads_json()[0],
+        incremental.payloads_to_json_strings()[0],
         r#"{"data":{"fast":"now","items":[{"id":1,"name":"item 1"}]},"pending":[{"id":"0","path":[],"label":"d"},{"id":"1","path":["items"]}],"hasNext":true}"#
     );
     assert!(incremental.payloads().len() > 1);
@@ -193,8 +193,8 @@ fn incremental_payloads_merge_into_the_executed_result() {
     incremental.merged().assert_ok();
     assert_eq!(incremental.merged().get::<String>("slow"), "later");
     assert_eq!(
-        incremental.merged().value_at("items"),
-        executed.value_at("items")
+        incremental.merged().get_value("items"),
+        executed.get_value("items")
     );
     executed.assert_data(
         r#"{"fast":"now","slow":"later","items":[{"id":1,"name":"item 1"},{"id":2,"name":"item 2"},{"id":3,"name":"item 3"}]}"#,
@@ -310,11 +310,11 @@ fn decoding_round_trips() {
             .await
     });
     for p in &payloads {
-        let decoded = artemis_test::decode::response_from_json(&p.json()).unwrap();
+        let decoded = artemis_test::decode::response_from_json(&p.to_json_string()).unwrap();
         assert_eq!(&decoded, p.response());
     }
     let error = t.execute_blocking(r"{ fast nope }");
-    let decoded = artemis_test::decode::response_from_json(&error.json()).unwrap();
+    let decoded = artemis_test::decode::response_from_json(&error.to_json_string()).unwrap();
     assert_eq!(&decoded, error.response());
     assert_eq!(
         artemis_test::decode::response_from_json(r#"{"data":{},"oops":1}"#).unwrap_err(),

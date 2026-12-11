@@ -25,7 +25,7 @@
 //!     let mut client = WsClient::connect(&GraphQLWs::new(server));
 //!     assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
 //!     client.subscribe("1", "subscription { count(to: 2) }");
-//!     let events = client.operation("1").await.unwrap();
+//!     let events = client.collect_for("1").await.unwrap();
 //!     assert_eq!(events.len(), 2);
 //!     events[1].assert_data(r#"{"count":2}"#);
 //! });
@@ -342,7 +342,7 @@ impl fmt::Display for WsMessage {
     }
 }
 
-/// What ended an operation in [`WsClient::operation`] other than
+/// What ended an operation in [`WsClient::collect_for`] other than
 /// `complete`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OperationError {
@@ -779,14 +779,14 @@ impl WsClient {
     /// for ever); on a message for `id` that is not a well-formed `next`,
     /// `error` or `complete`; as [`recv`](Self::recv).
     #[track_caller]
-    pub fn operation(
+    pub fn collect_for(
         &mut self,
         id: &str,
     ) -> impl Future<Output = Result<Vec<TestResponse>, OperationError>> + '_ {
         let location = std::panic::Location::caller();
         if !lock(&self.socket).subscribed.contains_key(id) {
             panic!(
-                "operation({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
+                "collect_for({id:?}): operation {id:?} has no active subscription (never subscribed, already finished, or cancelled)"
             );
         }
         let id = id.to_owned();

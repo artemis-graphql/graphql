@@ -16,7 +16,7 @@ fields named by `@requires`.
 
 ```rust
 use artemis_server::{Server, Value};
-use artemis_test::{Rep, Tester};
+use artemis_test::{EntityRepresentation, Tester};
 
 const SDL: &str = r#"
     extend schema @link(url: "https://specs.apollo.dev/federation/v2.3",
@@ -47,7 +47,7 @@ let tester = Tester::new(server);
 
 tester
     .entities(
-        [Rep::new("Product").field("upc", "1").field("weight", 10)],
+        [EntityRepresentation::new("Product").field("upc", "1").field("weight", 10)],
         "... on Product { upc shippingEstimate }",
     )
     .execute_blocking()
@@ -85,7 +85,7 @@ use std::future::Future;
 
 use artemis_dataloader::BatchLoader;
 use artemis_server::{Server, Value};
-use artemis_test::{Rep, Tester};
+use artemis_test::{EntityRepresentation, Tester};
 
 #[derive(Clone)]
 struct ProductLoader;
@@ -127,7 +127,7 @@ let server = Server::builder()
 
 Tester::new(server)
     .entities(
-        [Rep::new("Product").field("sku", "apollo-1")],
+        [EntityRepresentation::new("Product").field("sku", "apollo-1")],
         "... on Product { sku name }",
     )
     .execute_blocking()

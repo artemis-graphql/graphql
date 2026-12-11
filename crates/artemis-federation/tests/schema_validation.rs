@@ -139,10 +139,11 @@ fn unknown_directives_are_reported_with_import_hints() {
         ));
         assert!(found.is_empty(), "{found:?}");
     }
-    // Federation v1 does not check unknown directives (no @link, no definitions to check against).
+    // Federation v1 still rejects undeclared non-federation directives via core schema validation,
+    // without federation v2 `@link(import:)` hints.
     {
         let found = codes("type Query { a: Int @whatever }");
-        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(found, [DiagnosticCode::InvalidSchema]);
     }
 }
 

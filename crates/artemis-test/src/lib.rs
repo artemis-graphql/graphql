@@ -9,7 +9,7 @@
 //!   extracts typed values by dotted path ([`TestResponse::get`], using the
 //!   same `FromValue` conversions resolvers use for arguments).
 //! - **Federation** — [`Tester::entities`] sends `_entities` with
-//!   representations built by [`Rep`], [`Tester::service_sdl`] queries
+//!   representations built by [`EntityRepresentation`], [`Tester::service_sdl`] queries
 //!   `_service { sdl }`, and [`Tester::assert_subgraph_sdl`] checks that it
 //!   is the loaded SDL and that the executable schema has the federation
 //!   additions.
@@ -22,7 +22,7 @@
 //!   plain `#[test]`s (core, the dataloader and the server are
 //!   runtime-agnostic); everything also works with `.await` under
 //!   `#[tokio::test]`.
-//! - **HTTP** (feature `axum`) — `http::HttpTester` drives an
+//! - **HTTP** (feature `http`) — `http::HttpTester` drives an
 //!   `artemis-axum` `tower::Service` in process: POST, GET, SSE and
 //!   multipart responses decoded back into [`TestResponse`]s. **WebSocket**
 //!   (feature `ws`) — `ws::WsClient`, a `graphql-transport-ws` client over
@@ -71,8 +71,8 @@
 //!
 //! | Feature | Adds | Needs |
 //! |---|---|---|
-//! | `axum` | `http`: in-process HTTP, SSE and multipart against `artemis-axum` | an async runtime for the service (tokio for SSE keep-alives) |
-//! | `ws` | `ws`: an in-memory `graphql-transport-ws` client (implies `axum`) | tokio |
+//! | `http` | `http`: in-process HTTP, SSE and multipart against `artemis-axum` | an async runtime for the service (tokio for SSE keep-alives) |
+//! | `ws` | `ws`: an in-memory `graphql-transport-ws` client (implies `http`) | tokio |
 
 // Assertion helpers: panicking with a composed message is the API
 // (`if … { panic!(…) }` reads better than `assert!` with long messages), and
@@ -85,7 +85,7 @@
 
 pub mod decode;
 mod federation;
-#[cfg(feature = "axum")]
+#[cfg(feature = "http")]
 pub mod http;
 mod incremental;
 mod path;
@@ -96,7 +96,7 @@ mod tester;
 #[cfg(feature = "ws")]
 pub mod ws;
 
-pub use federation::{Rep, SERVICE_SDL_QUERY};
+pub use federation::{EntityRepresentation, SERVICE_SDL_QUERY};
 pub use incremental::{Incremental, MergeError, merge_incremental};
 pub use path::PathError;
 pub use response::{ExpectedError, TestResponse};
