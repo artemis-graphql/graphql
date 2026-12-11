@@ -31,9 +31,12 @@ impl fmt::Display for FieldSetContext<'_> {
     }
 }
 
-/// Run every schema-level federation check.
-pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
+/// Run every schema-level federation check, appending diagnostics to `out`.
+pub(crate) fn validate_subgraph(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    out: &mut Vec<Diagnostic>,
+) {
     let spec = &metadata.spec;
     let fed2 = spec.is_v2();
     let name_of = |d: FederationDirective| spec.directive_name(d).unwrap_or("");
@@ -53,26 +56,35 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
 
     for entity in metadata.entities.values() {
         let ctx = FieldSetContext::Type(&entity.name);
+        let Some(parent) = schema.type_def(&entity.name) else {
+            for _ in &entity.keys {
+                out.push(Diagnostic::new(
+                    DiagnosticCode::KeyInvalidFields,
+                    format!("{ctx}: unknown type \"{}\"", entity.name),
+                ));
+            }
+            continue;
+        };
         for key in &entity.keys {
-            key.fields.validate_into(
+            key.fields.validate_on_type_into(
                 schema,
-                &entity.name,
+                parent,
                 FieldSetUsage::Key,
                 false,
                 &is_external,
                 &ctx,
-                &mut out,
+                out,
             );
         }
     }
 
     for (type_name, ty) in schema.types() {
-        if is_introspection_type(type_name) {
-            continue;
-        }
         let Some(fields) = ty.fields() else {
             continue;
         };
+        if is_introspection_type(type_name) {
+            continue;
+        }
         for (field_name, field) in fields {
             for dir in &field.directives {
                 let usage = if dir.name == requires {
@@ -85,28 +97,29 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                 validate_field_set_directive(
                     schema,
                     type_name,
+                    ty,
                     field_name,
                     field,
                     dir,
                     usage,
                     fed2,
                     &is_external,
-                    &mut out,
+                    out,
                 );
             }
         }
     }
 
     if fed2 {
-        check_compose_directives(schema, metadata, &mut out);
+        check_compose_directives(schema, metadata, out);
     }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_field_set_directive(
     schema: &Schema,
     type_name: &str,
+    parent_ty: &TypeDef,
     field_name: &str,
     field: &FieldDef,
     dir: &AppliedDirective,
@@ -128,30 +141,32 @@ fn validate_field_set_directive(
     };
     let target = if usage == FieldSetUsage::Provides {
         let ret = field.ty.type_name();
-        if !schema.type_def(ret).is_some_and(TypeDef::is_composite_type) {
-            // Preserve exact diagnostic order: parse errors on `fields:`
-            // are reported before `ProvidesOnNonObjectField`.
-            if let Err(msg) = FieldSet::parse(src) {
+        match schema.type_def(ret) {
+            Some(ty) if ty.is_composite_type() => ty,
+            _ => {
+                // Preserve exact diagnostic order: parse errors on `fields:`
+                // are reported before `ProvidesOnNonObjectField`.
+                if let Err(msg) = FieldSet::parse(src) {
+                    out.push(Diagnostic::new(
+                        invalid_code(usage),
+                        format!("{ctx}, for @{}: {msg}", dir.name),
+                    ));
+                    return;
+                }
                 out.push(Diagnostic::new(
-                    invalid_code(usage),
-                    format!("{ctx}, for @{}: {msg}", dir.name),
+                    DiagnosticCode::ProvidesOnNonObjectField,
+                    format!(
+                        "{ctx}: @{} cannot be used on a field of non-composite type \"{}\"",
+                        dir.name, field.ty
+                    ),
                 ));
                 return;
             }
-            out.push(Diagnostic::new(
-                DiagnosticCode::ProvidesOnNonObjectField,
-                format!(
-                    "{ctx}: @{} cannot be used on a field of non-composite type \"{}\"",
-                    dir.name, field.ty
-                ),
-            ));
-            return;
         }
-        ret
     } else {
-        type_name
+        parent_ty
     };
-    if FieldSet::try_validate_flat_str_into(
+    if FieldSet::try_validate_flat_str_on_type_into(
         src,
         schema,
         target,
@@ -173,7 +188,7 @@ fn validate_field_set_directive(
             return;
         }
     };
-    fs.validate_into(schema, target, usage, fed2, is_external, &ctx, out);
+    fs.validate_on_type_into(schema, target, usage, fed2, is_external, &ctx, out);
 }
 
 const fn invalid_code(usage: FieldSetUsage) -> DiagnosticCode {
@@ -219,11 +234,27 @@ fn push_unknown_directive(
     ));
 }
 
-/// Check applied directives in a transformed Federation v2 AST before `artemis-core`
-/// builds the schema, so unimported federation directives get `DiagnosticCode::UnknownDirective`
-/// with `@link(import:)` hints instead of a generic `InvalidSchema`.
+/// Check applied directives in a Federation v2 SDL string on the
+/// `SchemaBuilder::build` error path, so unimported federation directives get
+/// `DiagnosticCode::UnknownDirective` with `@link(import:)` hints instead of a
+/// generic `InvalidSchema`.
+///
+/// On the happy path `SchemaBuilder::build` already rejects any applied
+/// directive that is neither declared nor built-in, so deferring this walk
+/// until `build` fails avoids a redundant AST pass and `HashSet` allocation
+/// for every valid subgraph.
+#[cold]
+pub(crate) fn check_unknown_directives_sdl(
+    sdl: &str,
+    metadata: &SubgraphMetadata,
+    out: &mut Vec<Diagnostic>,
+) {
+    let doc = ast::parse(sdl).document;
+    check_unknown_directives_ast(&doc, metadata, out);
+}
+
 #[allow(clippy::too_many_lines)]
-pub(crate) fn check_unknown_directives_ast(
+fn check_unknown_directives_ast(
     doc: &ast::Document,
     metadata: &SubgraphMetadata,
     out: &mut Vec<Diagnostic>,
@@ -234,7 +265,14 @@ pub(crate) fn check_unknown_directives_ast(
             declared.insert(dd.name.as_str());
         }
     }
-    let is_known = |name: &str| declared.contains(name) || BUILTIN_DIRECTIVES.contains(&name);
+    let spec = &metadata.spec;
+    let link_dir = spec.link_directive_name();
+    let is_known = |name: &str| {
+        name == link_dir
+            || BUILTIN_DIRECTIVES.contains(&name)
+            || spec.directive_for_local_name(name).is_some()
+            || declared.contains(name)
+    };
 
     let mut check_list = |dirs: &[ast::Directive], loc: fmt::Arguments<'_>| {
         for d in dirs {

@@ -17,7 +17,7 @@ use crate::entity::{
 use crate::error::{Diagnostic, DiagnosticCode, FederationError};
 use crate::metadata::SubgraphMetadata;
 use crate::transform::{TransformedSubgraph, parse_sdl};
-use crate::validate::{check_unknown_directives_ast, validate_subgraph};
+use crate::validate::{check_unknown_directives_sdl, validate_subgraph};
 
 /// Builds a [`Subgraph`].
 ///
@@ -289,29 +289,21 @@ impl SubgraphBuilder {
             }
         }
 
-        if metadata.spec.is_v2() {
-            let before = diagnostics.len();
-            check_unknown_directives_ast(&transformed.document, &metadata, &mut diagnostics);
-            if diagnostics.len() > before {
-                return Err(FederationError::new(diagnostics));
-            }
-        }
-
-        let query = metadata.query_type.clone();
+        let has_entity_union = metadata.has_entity_union();
         let service_sdl = Arc::clone(&sdl);
         let mut builder = self
             .schema_builder
             .add_ast(transformed.document)
             .scalar_coercer("_Any", AnyCoercer)
-            .sync_resolver(query.clone(), "_service", move |_| {
+            .sync_resolver(metadata.query_type.clone(), "_service", move |_| {
                 Ok(Value::object([(
                     "sdl",
                     Value::String(service_sdl.to_string()),
                 )]))
             });
-        if metadata.has_entity_union() {
+        if has_entity_union {
             builder = builder.resolver_impl(
-                query,
+                metadata.query_type.clone(),
                 "_entities",
                 EntitiesResolver {
                     registry: Arc::new(self.entity_resolvers),
@@ -322,12 +314,19 @@ impl SubgraphBuilder {
         let schema = match builder.build() {
             Ok(schema) => schema,
             Err(err) => {
+                if metadata.spec.is_v2() {
+                    let before = diagnostics.len();
+                    check_unknown_directives_sdl(&sdl, &metadata, &mut diagnostics);
+                    if diagnostics.len() > before {
+                        return Err(FederationError::new(diagnostics));
+                    }
+                }
                 diagnostics.extend(FederationError::from(err).diagnostics);
                 return Err(FederationError::new(diagnostics));
             }
         };
 
-        diagnostics.extend(validate_subgraph(&schema, &metadata));
+        validate_subgraph(&schema, &metadata, &mut diagnostics);
         if !diagnostics.is_empty() {
             return Err(FederationError::new(diagnostics));
         }

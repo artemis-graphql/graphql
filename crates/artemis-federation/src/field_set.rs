@@ -145,14 +145,15 @@ impl FieldSet {
     }
 
     /// Validate a flat whitespace-separated field set directly from `source`
-    /// without allocating a [`FieldSet`] AST. Returns `true` if `source` was a
-    /// flat field set and has been validated; returns `false` if the caller
-    /// should fall back to [`FieldSet::parse`] + [`FieldSet::validate_into`].
+    /// against an already-resolved `parent` type without allocating a
+    /// [`FieldSet`] AST. Returns `true` if `source` was a flat field set and
+    /// has been validated; returns `false` if the caller should fall back to
+    /// [`FieldSet::parse`] + [`FieldSet::validate_on_type_into`].
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_validate_flat_str_into(
+    pub(crate) fn try_validate_flat_str_on_type_into(
         source: &str,
         schema: &Schema,
-        parent_type: &str,
+        parent: &TypeDef,
         usage: FieldSetUsage,
         require_external: bool,
         is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
@@ -162,13 +163,6 @@ impl FieldSet {
         if count_flat_field_names(source) == 0 {
             return false;
         }
-        let Some(parent) = schema.type_def(parent_type) else {
-            out.push(Diagnostic::new(
-                usage.invalid_code(),
-                format!("{context}: unknown type \"{parent_type}\""),
-            ));
-            return true;
-        };
         let v = Validator {
             schema,
             usage,
@@ -197,6 +191,28 @@ impl FieldSet {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn validate_on_type_into(
+        &self,
+        schema: &Schema,
+        parent: &TypeDef,
+        usage: FieldSetUsage,
+        require_external: bool,
+        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        context: &dyn fmt::Display,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        let v = Validator {
+            schema,
+            usage,
+            require_external,
+            is_external,
+            context,
+            source: &self.source,
+        };
+        v.selections(parent, &self.selections, 0, out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_into(
         &self,
         schema: &Schema,
@@ -214,15 +230,15 @@ impl FieldSet {
             ));
             return;
         };
-        let v = Validator {
+        self.validate_on_type_into(
             schema,
+            parent,
             usage,
             require_external,
             is_external,
             context,
-            source: &self.source,
-        };
-        v.selections(parent, &self.selections, 0, out);
+            out,
+        );
     }
 
     /// Project `value` (typically an entity representation) onto this field
@@ -552,7 +568,22 @@ impl Validator<'_> {
                 ),
             );
         }
-        let Some(target) = self.schema.type_def(field.ty.type_name()) else {
+        let target_name = field.ty.type_name();
+        if matches!(target_name, "ID" | "String" | "Int" | "Float" | "Boolean") {
+            if !selections.is_empty() {
+                self.err(
+                    out,
+                    invalid,
+                    format_args!(
+                        "Leaf field \"{}.{name}\" of type \"{}\" cannot have a selection",
+                        parent.name(),
+                        field.ty
+                    ),
+                );
+            }
+            return;
+        }
+        let Some(target) = self.schema.type_def(target_name) else {
             return;
         };
         if self.usage == FieldSetUsage::Key && target.is_abstract_type() {

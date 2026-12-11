@@ -6,6 +6,7 @@ mod common;
 use artemis_core::Value;
 use artemis_federation::{
     DiagnosticCode, FederationError, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+    TransformedSubgraph,
 };
 use common::{reps, run_ok};
 
@@ -48,6 +49,36 @@ fn key_field_sets_are_validated() {
             "{FED} type Query {{ a: Int }} type T {{ id: ID! v: V }} type V {{ id: ID! }} extend type T @key(fields: \"v {{ id }}\")"
         ));
         assert!(found.is_empty(), "{found:?}");
+    }
+    // Selecting subfields on a built-in scalar leaf still reports an invalid field set.
+    {
+        let err = build(&format!(
+            "{FED} type Query {{ a: Int }} type T @key(fields: \"id {{ sub }}\") {{ id: ID! }}"
+        ))
+        .unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::KeyInvalidFields);
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("Leaf field \"T.id\" of type \"ID!\" cannot have a selection"),
+            "{}",
+            err.diagnostics[0].message
+        );
+    }
+    // Multiple keys on the same entity are all validated in declaration order.
+    {
+        let err = build(&format!(
+            "{FED} type Query {{ a: Int }} type T @key(fields: \"id\") @key(fields: \"missing\") {{ id: ID! }}"
+        ))
+        .unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::KeyInvalidFields);
+        assert!(
+            err.diagnostics[0].message.contains("missing"),
+            "{}",
+            err.diagnostics[0].message
+        );
     }
 }
 
@@ -144,6 +175,118 @@ fn unknown_directives_are_reported_with_import_hints() {
     {
         let found = codes("type Query { a: Int @whatever }");
         assert_eq!(found, [DiagnosticCode::InvalidSchema]);
+    }
+}
+
+#[test]
+fn unknown_directives_deferred_error_path_preserves_diagnostics_and_order() {
+    // Unknown directive alongside known federation, user-defined, and built-in directives
+    // across schema, types, fields, arguments, enums, inputs, and orphan extensions.
+    let sdl = r#"
+        extend schema
+          @l(url: "https://specs.apollo.dev/link/v1.0", as: "l")
+          @l(url: "https://specs.apollo.dev/federation/v2.3", as: "fed",
+             import: [{ name: "@key", as: "@id" }])
+          @schemaBad
+        directive @custom on OBJECT
+        directive @dirDef(a: Int @dirArgBad) @dirBad on OBJECT
+        extend directive @dirDef @dirExtBad
+        scalar CustomScalar @specifiedBy(url: "https://example.com") @scalarBad
+        enum Status @enumBad { ACTIVE @deprecated @valBad }
+        input Filter @oneOf @inputBad { q: String @inputFieldBad }
+        interface Node @ifaceBad { id: ID! }
+        union Search @unionBad = Item
+        type Item implements Node @id(fields: "id") @custom @fed__shareable {
+          id: ID!
+          name(fmt: String @argBad): String @tag(name: "x")
+        }
+        extend type Orphan @orphanBad { x: Int }
+        type Query { item: Item }
+    "#;
+    let err = build(sdl).unwrap_err();
+    let msgs: Vec<&str> = err.diagnostics.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        err.diagnostics
+            .iter()
+            .all(|d| d.code == DiagnosticCode::UnknownDirective),
+        "{err}"
+    );
+    assert_eq!(
+        msgs,
+        [
+            "Unknown directive \"@schemaBad\" on the schema.",
+            "Unknown directive \"@dirBad\" on directive \"@dirDef\".",
+            "Unknown directive \"@dirArgBad\" on argument \"@dirDef(a:)\".",
+            "Unknown directive \"@dirExtBad\" on directive \"@dirDef\".",
+            "Unknown directive \"@scalarBad\" on scalar \"CustomScalar\".",
+            "Unknown directive \"@enumBad\" on enum \"Status\".",
+            "Unknown directive \"@valBad\" on enum value \"Status.ACTIVE\".",
+            "Unknown directive \"@inputBad\" on input \"Filter\".",
+            "Unknown directive \"@inputFieldBad\" on input field \"Filter.q\".",
+            "Unknown directive \"@ifaceBad\" on interface \"Node\".",
+            "Unknown directive \"@unionBad\" on union \"Search\".",
+            "Unknown directive \"@tag\" on field \"Item.name\". If you meant the federation directive, add \"@tag\" to the federation @link(import:) or use \"@fed__tag\".",
+            "Unknown directive \"@argBad\" on argument \"Item.name(fmt:)\".",
+            "Unknown directive \"@orphanBad\" on type \"Orphan\".",
+        ]
+    );
+
+    // Unknown directive on a duplicate type or field with unknown return type still
+    // produces `UnknownDirective` (not `InvalidSchema`).
+    {
+        let err = build(&format!(
+            "{FED} type Query {{ a: Missing @tag(name: \"x\") }}"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            [DiagnosticCode::UnknownDirective]
+        );
+        assert!(err.diagnostics[0].message.contains("@federation__tag"));
+    }
+    {
+        let err = build(&format!(
+            "{FED} type Query {{ a: Int }} type Dup {{ id: ID }} type Dup {{ b: Int @bogus }}"
+        ))
+        .unwrap_err();
+        assert_eq!(
+            err.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            [DiagnosticCode::UnknownDirective]
+        );
+        assert!(err.diagnostics[0].message.contains("@bogus"));
+    }
+
+    // Entity resolver errors are preserved before unknown-directive diagnostics.
+    {
+        let err = SubgraphBuilder::new()
+            .add_sdl(&format!(
+                "{FED} type Query {{ a: Int @bogus }} type T @key(fields: \"id\") {{ id: ID! }}"
+            ))
+            .require_entity_resolvers(true)
+            .build()
+            .unwrap_err();
+        assert_eq!(
+            err.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            [
+                DiagnosticCode::MissingEntityResolver,
+                DiagnosticCode::UnknownDirective,
+            ]
+        );
+    }
+
+    // `add_transformed` takes the same error path and reports identical diagnostics.
+    {
+        let transformed = TransformedSubgraph::from_sdl(&format!(
+            "{FED} type Query {{ a: Int @tag(name: \"x\") }}"
+        ))
+        .expect("transforms");
+        let err = SubgraphBuilder::new()
+            .add_transformed(transformed)
+            .build()
+            .unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1);
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownDirective);
+        assert!(err.diagnostics[0].message.contains("@federation__tag"));
     }
 }
 
