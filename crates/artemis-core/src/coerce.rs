@@ -828,6 +828,19 @@ pub fn coerce_scalar_input(scalar: &ScalarType, value: &Value) -> Result<Value, 
                         "Int cannot represent non 32-bit signed integer value: {i}"
                     ))
                 }),
+            // GraphQL §3.5: JSON does not distinguish integer and floating-point
+            // numbers, so external numeric values with an empty fractional part
+            // (e.g. `1.0`) are interpreted as integer input values.
+            Value::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+                if *f >= f64::from(i32::MIN) && *f <= f64::from(i32::MAX) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    Ok(Value::Int(*f as i64))
+                } else {
+                    Err(FieldError::new(format!(
+                        "Int cannot represent non 32-bit signed integer value: {f}"
+                    )))
+                }
+            }
             _ => Err(FieldError::new("Int cannot represent non-integer value")),
         },
         "Float" => match value {
@@ -851,6 +864,16 @@ pub fn coerce_scalar_input(scalar: &ScalarType, value: &Value) -> Result<Value, 
         "ID" => match value {
             Value::String(s) => Ok(Value::String(s.clone())),
             Value::Int(i) => Ok(Value::String(i.to_string())),
+            // GraphQL §3.5: external numeric values with an empty fractional
+            // part (e.g. JSON `1.0`, `1e21`) are integer input values, which
+            // §3.5.5 coerces to `ID`.
+            Value::Float(f) if f.is_finite() && f.fract() == 0.0 => {
+                if *f == 0.0 {
+                    Ok(Value::String("0".to_owned()))
+                } else {
+                    Ok(Value::String(f.to_string()))
+                }
+            }
             _ => Err(FieldError::new(
                 "ID cannot represent a non-string and non-integer value",
             )),

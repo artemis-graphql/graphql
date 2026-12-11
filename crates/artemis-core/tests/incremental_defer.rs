@@ -210,6 +210,37 @@ fragment TopFragment on Hero { name }"#,
     assert_eq!(result, [r#"{"data":{"hero":{"name":"Luke"}}}"#]);
 }
 
+/// A fragment collected only under a `@defer` is collected again by a plain
+/// spread, so its fields are not deferred; once it was collected outside
+/// every `@defer`, a later deferred spread of it defers nothing (the
+/// proposal's visited fragment state; graphql-tla's `deferRevisit`).
+#[tokio::test]
+async fn a_fragment_spread_plainly_after_a_deferred_visit_is_not_deferred() {
+    let result = run(
+        r#"{ hero { ... @defer(label: "D") { ...Name } ...Name ...Name @defer(label: "E") } }
+fragment Name on Hero { name }"#,
+    )
+    .await;
+    assert_eq!(result, [r#"{"data":{"hero":{"name":"Luke"}}}"#]);
+}
+
+/// One `@defer` directive collects its fragment once, however many times
+/// the fragment that holds the directive is collected.
+#[tokio::test]
+async fn a_defer_directive_reached_twice_collects_its_fragment_once() {
+    let result = run(r#"{ hero { ...Card @defer(label: "Outer") ...Card } }
+fragment Card on Hero { id ...Name @defer(label: "Inner") }
+fragment Name on Hero { name }"#)
+    .await;
+    assert_eq!(
+        result,
+        [
+            r#"{"data":{"hero":{"id":"1"}},"pending":[{"id":"0","path":["hero"],"label":"Inner"}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"0","data":{"name":"Luke"}}],"completed":[{"id":"0"}],"hasNext":false}"#,
+        ]
+    );
+}
+
 #[tokio::test]
 async fn can_defer_an_inline_fragment() {
     let result = run(

@@ -380,7 +380,7 @@ pub async fn helper_ws_single(ws: &GraphQLWs, n: usize) -> usize {
     let mut client = WsClient::connect(ws);
     assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
     client.subscribe("1", &format!("subscription {{ count(to: {n}) }}"));
-    let events = client.operation("1").await.expect("operation");
+    let events = client.collect_for("1").await.expect("operation");
     let len = events.len();
     client.close().await;
     len
@@ -435,7 +435,7 @@ pub async fn helper_ws_many_ops(ws: &GraphQLWs, ops: usize, per_op: usize) -> us
     // Drain in reverse order so earlier operations' frames accumulate in the
     // client's stash while later operations are awaited.
     for i in (0..ops).rev() {
-        let events = client.operation(&format!("op-{i}")).await.expect("op");
+        let events = client.collect_for(&format!("op-{i}")).await.expect("op");
         total += events.len();
     }
     client.close().await;

@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
 //! Criterion latency benchmarks for `artemis-test`'s transport helpers
-//! (features `axum`, `ws`): SSE reader, multipart reader, and in-memory
+//! (features `http`, `ws`): SSE reader, multipart reader, and in-memory
 //! WebSocket client.
 //!
 //! Run with:

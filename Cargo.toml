@@ -5,6 +5,7 @@ members = [
     "bench",
     "docs",
     "examples/*",
+    "conformance/*",
 ]
 
 [workspace.package]

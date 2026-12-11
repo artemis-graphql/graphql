@@ -72,7 +72,7 @@ tester
 tester
     .execute_blocking("{ node { items { items { name } } } }")
     .assert_request_error()
-    .assert_error(ExpectedError::containing("exceeds maximum allowed complexity of 50"));
+    .assert_error(ExpectedError::message_containing("exceeds maximum allowed complexity of 50"));
 ```
 
 Both instrumentations run in `on_validate_end`, before any resolver. They
