@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
 use artemis_core::{TypeDef, TypeRef, json};
-use artemis_parser::Definition;
+use artemis_parser::{Definition, Directive, Selection, SelectionSet};
 use artemis_server::stream::Stream;
 use artemis_server::{Ctx, Error, PathSegment, Request, Requirements, Response, Server, Value};
 use futures_channel::{mpsc, oneshot};
@@ -71,8 +71,13 @@ fn send_error(id: &Value, message: impl Into<String>) {
 /// A `response` message carrying the response exactly as Artemis serializes
 /// it: the kit also reads the line as text.
 fn send_response(id: &Value, response: &Response) {
+    send_result("response", id, response);
+}
+
+/// A `response`, or an `update`: a later result of an incremental stream.
+fn send_result(kind: &str, id: &Value, response: &Response) {
     send_line(&format!(
-        "{{\"type\":\"response\",\"id\":{},\"response\":{}}}",
+        "{{\"type\":\"{kind}\",\"id\":{},\"response\":{}}}",
         id.to_json_string(),
         response.to_json_string()
     ));
@@ -357,12 +362,53 @@ fn source(exec: Arc<Execution>) -> impl Stream<Item = Result<Value, Error>> + Se
 // Servers
 // ---------------------------------------------------------------------------
 
-/// A server for `sdl` with the kit's resolver on every field.
-fn build_server(sdl: &str) -> Result<Server, String> {
+/// Whether a selection set has a `@defer` or a `@stream`.
+fn selections_use_incremental(set: &SelectionSet) -> bool {
+    let incremental = |directives: &[Directive]| {
+        directives
+            .iter()
+            .any(|d| matches!(&*d.name.value, "defer" | "stream"))
+    };
+    set.selections.iter().any(|selection| match selection {
+        Selection::Field(field) => {
+            incremental(&field.directives)
+                || field
+                    .selection_set
+                    .as_ref()
+                    .is_some_and(selections_use_incremental)
+        }
+        Selection::FragmentSpread(spread) => incremental(&spread.directives),
+        Selection::InlineFragment(fragment) => {
+            incremental(&fragment.directives) || selections_use_incremental(&fragment.selection_set)
+        }
+    })
+}
+
+/// Whether a document has a `@defer` or a `@stream`. Only a fixture that
+/// requires `incremental-defer` or `incremental-stream` does.
+fn uses_incremental(document: &str) -> bool {
+    artemis_parser::parse_executable(document)
+        .document
+        .definitions
+        .iter()
+        .any(|definition| match definition {
+            Definition::Operation(operation) => {
+                selections_use_incremental(&operation.selection_set)
+            }
+            Definition::Fragment(fragment) => selections_use_incremental(&fragment.selection_set),
+            _ => false,
+        })
+}
+
+/// A server for `sdl` with the kit's resolver on every field. With
+/// `incremental`, its schema also provides `@defer` and `@stream`, which the
+/// kit's SDL doesn't declare.
+fn build_server(sdl: &str, incremental: bool) -> Result<Server, String> {
     let schema = artemis_core::Schema::from_sdl(sdl).map_err(|e| e.to_string())?;
     let subscription = schema.subscription_type_name().map(str::to_owned);
     let mut builder = Server::builder()
         .sdl(sdl)
+        .incremental_delivery(incremental)
         .requirements(Requirements::none());
     for (name, def) in schema.types() {
         if name.starts_with("__") {
@@ -870,15 +916,73 @@ enum Step {
     Cancelled,
 }
 
+/// How an `execute` is run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A query or mutation without `@defer` or `@stream`: one response.
+    Single,
+    /// A query or mutation with `@defer` or `@stream`: one response, or an
+    /// incremental stream.
+    Incremental,
+    Subscription,
+}
+
+/// Run a document with `@defer` or `@stream`. An incremental stream is
+/// reported as its initial result (`response`), an `update` for each later
+/// result, then `done`. When Artemis acted on no directive the stream holds
+/// one complete result, which is the `response` and nothing follows it.
+async fn run_incremental(server: Server, request: Request, exec: Arc<Execution>) {
+    let ended = || exec.ended.load(Ordering::SeqCst);
+    let mut stream = match server.execute_incremental(request).await {
+        Ok(stream) => stream,
+        // A request error.
+        Err(response) => {
+            send_response(&exec.id, &response);
+            return;
+        }
+    };
+    let Some(initial) = stream.next().await else {
+        send([
+            ("type", "stream-error".into()),
+            ("id", exec.id.clone()),
+            (
+                "message",
+                "the incremental stream ended without a result".into(),
+            ),
+        ]);
+        return;
+    };
+    if ended() {
+        return;
+    }
+    send_response(&exec.id, &initial);
+    if initial.is_last() {
+        return;
+    }
+    while let Some(update) = stream.next().await {
+        if ended() {
+            return;
+        }
+        send_result("update", &exec.id, &update);
+    }
+    if !ended() {
+        send([("type", "done".into()), ("id", exec.id.clone())]);
+    }
+}
+
 /// Run one `execute` to its response, or its response stream to its end,
 /// reporting what a client would see.
-async fn run(server: Server, request: Request, exec: Arc<Execution>, subscription: bool) {
-    if !subscription {
-        let response = server.execute(request).await;
-        if !exec.ended.load(Ordering::SeqCst) {
-            send_response(&exec.id, &response);
+async fn run(server: Server, request: Request, exec: Arc<Execution>, mode: Mode) {
+    match mode {
+        Mode::Single => {
+            let response = server.execute(request).await;
+            if !exec.ended.load(Ordering::SeqCst) {
+                send_response(&exec.id, &response);
+            }
+            return;
         }
-        return;
+        Mode::Incremental => return run_incremental(server, request, exec).await,
+        Mode::Subscription => {}
     }
     let mut stream = match server.subscribe(request).await {
         Ok(stream) => stream,
@@ -938,7 +1042,7 @@ async fn run(server: Server, request: Request, exec: Arc<Execution>, subscriptio
     }
 }
 
-const CAPABILITIES: [&str; 22] = [
+const CAPABILITIES: [&str; 24] = [
     "idle",
     "invalid-results",
     "uncoercible-results",
@@ -948,6 +1052,8 @@ const CAPABILITIES: [&str; 22] = [
     "subscription",
     "subscription-stream",
     "parent-values",
+    "incremental-defer",
+    "incremental-stream",
     "parse",
     "parse-sdl",
     "validate",
@@ -965,18 +1071,28 @@ const CAPABILITIES: [&str; 22] = [
 
 type Tasks = BTreeMap<String, Task>;
 
+/// The execution servers, by SDL and whether they provide `@defer` and
+/// `@stream`.
+type Servers = HashMap<(String, bool), Server>;
+
 /// Start an `execute`: the task that runs it, not yet polled.
-fn start(
-    servers: &mut HashMap<String, Server>,
-    id: &Value,
-    message: &Value,
-) -> Result<Task, String> {
+fn start(servers: &mut Servers, id: &Value, message: &Value) -> Result<Task, String> {
     let sdl = text(message, "schema");
-    if !servers.contains_key(sdl) {
-        servers.insert(sdl.to_owned(), build_server(sdl)?);
-    }
-    let server = servers[sdl].clone();
     let subscription = text(message, "operationType") == "subscription";
+    let mode = if subscription {
+        Mode::Subscription
+    } else if uses_incremental(text(message, "document")) {
+        Mode::Incremental
+    } else {
+        Mode::Single
+    };
+    // Only a document that uses the directives gets a schema that provides
+    // them: every other fixture runs on the schema as the SDL has it.
+    let key = (sdl.to_owned(), mode == Mode::Incremental);
+    if !servers.contains_key(&key) {
+        servers.insert(key.clone(), build_server(sdl, key.1)?);
+    }
+    let server = servers[&key].clone();
     let streamed = subscription && member(message, "stream") == Some(&Value::Boolean(true));
     let initial_value = member(message, "initialValue").cloned();
     let parent_values = initial_value.is_some();
@@ -1006,7 +1122,7 @@ fn start(
     }
     Ok(Task {
         exec: Arc::clone(&exec),
-        future: Some(Box::pin(run(server, request, exec, subscription))),
+        future: Some(Box::pin(run(server, request, exec, mode))),
         woken: Arc::new(Flag(AtomicBool::new(true))),
     })
 }
@@ -1055,12 +1171,7 @@ fn drive_source(tasks: &Tasks, key: &str, id: &Value, message: &Value) {
 
 /// Handle one message of the execution area. Returns whether the adapter
 /// says `idle` once the engine has stalled.
-fn handle(
-    servers: &mut HashMap<String, Server>,
-    tasks: &mut Tasks,
-    id: &Value,
-    message: &Value,
-) -> bool {
+fn handle(servers: &mut Servers, tasks: &mut Tasks, id: &Value, message: &Value) -> bool {
     let key = id.to_json_string();
     match text(message, "type") {
         "execute" => match start(servers, id, message) {
@@ -1108,7 +1219,7 @@ fn main() {
         ),
     ]);
 
-    let mut servers: HashMap<String, Server> = HashMap::new();
+    let mut servers = Servers::new();
     let mut plain = Plain::default();
     let mut coerce = CoerceServers::default();
     let mut tasks = Tasks::new();

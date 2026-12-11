@@ -103,19 +103,40 @@ if [[ ! -x "$ADAPTER" ]]; then
     exit 1
 fi
 
-if [[ -n "$REPORT_DIR" ]]; then
-    mkdir -p "$REPORT_DIR"
+# The execution report is always written: the incremental delivery checks
+# are read from it below.
+if [[ -z "$REPORT_DIR" ]]; then
+    REPORT_DIR="$(mktemp -d)"
+    trap 'rm -rf "$REPORT_DIR"' EXIT
 fi
+mkdir -p "$REPORT_DIR"
+
+# The kit's checks for `@defer` and `@stream` (the incremental delivery
+# proposal, graphql-spec#1110) are informational: the kit prints their
+# failures and still exits 0, even with --strict. Artemis implements the
+# proposal, so a failure of either fails this script.
+incremental_checks_pass() {
+    node -e '
+        const report = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+        const failed = report.checks.filter(
+            (check) => ["incrementalDefer", "incrementalStream"].includes(check.id) && check.status === "fail",
+        );
+        for (const check of failed) {
+            console.error(`${check.id}: ${check.failing} of ${check.cases} cases fail`);
+        }
+        process.exit(failed.length > 0 ? 1 : 0);
+    ' "$1"
+}
 
 FAILED_AREAS=()
 for area in "${AREAS[@]}"; do
     echo "=== graphql-tla: $area ==="
-    cmd=("$KIT_BIN" run "$area" --strict --adapter "$ADAPTER")
-    if [[ -n "$REPORT_DIR" ]]; then
-        cmd+=(--report "$REPORT_DIR/$area.json")
-    fi
+    cmd=("$KIT_BIN" run "$area" --strict --adapter "$ADAPTER" --report "$REPORT_DIR/$area.json")
     if ! "${cmd[@]}"; then
         echo "FAILED: $area" >&2
+        FAILED_AREAS+=("$area")
+    elif [[ "$area" == "execution" ]] && ! incremental_checks_pass "$REPORT_DIR/$area.json"; then
+        echo "FAILED: $area (incremental delivery)" >&2
         FAILED_AREAS+=("$area")
     fi
 done

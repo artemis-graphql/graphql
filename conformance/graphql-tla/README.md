@@ -3,7 +3,10 @@
 An adapter that lets the [graphql-tla](https://github.com/JoviDeCroock/graphql-tla)
 conformance kit drive `artemis-server`. The kit holds TLA+ references for
 §2–§7 of the GraphQL specification (September 2026) and checks an
-implementation's answers against them. Its protocol is newline-delimited
+implementation's answers against them. It also holds a reference for the
+incremental delivery proposal, `@defer` and `@stream`
+([graphql-spec#1110](https://github.com/graphql/graphql-spec/pull/1110)),
+described in the kit's `docs/incremental-delivery.md`. Its protocol is newline-delimited
 JSON on stdin and stdout, described in the kit's `docs/conformance.md` and
 `docs/kit-areas.md`.
 
@@ -11,9 +14,15 @@ The crate is not published and nothing depends on it.
 
 ## Running the kit
 
-The kit needs Node 22 or later. `@0no-co/graphql-tla` `0.1.0` is pinned in
+The kit needs Node 22 or later. `@0no-co/graphql-tla` is pinned in
 `package.json` and `package-lock.json` (with integrity hashes) and installed
 with `npm ci`.
+
+The pin is not a published release. It is the source tarball of commit
+`28655ed`, the head of
+[graphql-tla#10](https://github.com/JoviDeCroock/graphql-tla/pull/10), which
+adds incremental delivery and was not merged when the pin was made. Move the
+pin to a published version once one has it.
 
 Run all six areas in strict mode with one command:
 
@@ -31,7 +40,8 @@ Or pass specific areas, and optionally write `--report` JSON files:
 `run.sh` installs the pinned kit via `npm ci` when needed, builds
 `artemis-graphql-tla-adapter` in release mode (pass `--no-build` to skip), and
 runs each requested area with `--strict`. Each area exits non-zero when a MUST
-or SHOULD fails; `run.sh` runs every requested area so all failures appear in
+or SHOULD fails, and `run.sh` also fails the execution area when an
+incremental delivery check fails (below); `run.sh` runs every requested area so all failures appear in
 the output and exits non-zero if any failed.
 
 The `conformance` job in `.github/workflows/ci.yml` runs the same script on
@@ -40,17 +50,37 @@ build artifact on failure.
 
 ## Current results
 
-All six areas pass with `--strict` against `@0no-co/graphql-tla@0.1.0`
-(September 2026 profile):
+All six areas pass with `--strict` against the pinned kit (September 2026
+profile):
 
 | Area | Result | Notes |
 |---|---|---|
-| `execution` | 6016 / 6016 | 36 subscription streams; `parentValue` tested (42,038 cases); 87 negative controls |
+| `execution` | 7723 / 7723 | 36 subscription streams; `parentValue` tested (42,038 cases); incremental delivery (below); 142 negative controls |
 | `validate` | 3357 / 3357 | 31 rules; 13 unspecified not graded; 15 negative controls |
-| `parse` | 2832 / 2832 | 15 lone-surrogate vectors not graded; 10 negative controls |
+| `parse` | 2832 / 2832 | 15 lone-surrogate vectors not graded; 32 negative controls |
 | `schema` | 501 / 501 | 62 / 62 checks; 4 unspecified not graded; 1015 negative controls |
 | `introspect` | 71 / 71 | September 2026 profile; 353 negative controls |
-| `coerce` | 2225 / 2225 | `absent-vs-null`, `nested-fields`, `subscription-source`, `request-extensions`; 19 lone-surrogate vectors not graded; 37,919 negative controls |
+| `coerce` | 2225 / 2225 | `absent-vs-null`, `nested-fields`, `subscription-source`, `request-extensions`; 19 lone-surrogate vectors not graded; 37,988 negative controls |
+
+### Incremental delivery
+
+The adapter claims `incremental-defer` and `incremental-stream`, so the
+execution area also runs the kit's 17 `defer*` and `stream*` fixtures that
+need nothing else (`deferFragmentArguments` also needs `fragment-arguments`
+and is skipped). The kit checks every incremental stream Artemis answers with
+against `Incremental.tla`. All of them pass: 15,676 cases under
+`incrementalDefer` and 11,554 under `incrementalStream`.
+
+Both checks are informational in the kit, because the proposal is in no
+release of the specification: the kit prints a failure there and writes it to
+the report, but exits 0, even with `--strict`. Artemis implements the
+proposal, so `run.sh` reads the execution report and fails when either check
+has a failing case.
+
+What the kit's fixtures do not reach is listed in its
+`docs/incremental-delivery.md`: `@defer` and `@stream` in mutations, a source
+of items that fails or never ends, a client that cancels, and the proposal's
+validation rules.
 
 ## How the adapter maps the protocol
 
@@ -63,6 +93,12 @@ All six areas pass with `--strict` against `@0no-co/graphql-tla@0.1.0`
   the event's token, and resolved objects are `Value::object` with
   `__typename` (so abstract types resolve through Artemis's default type
   resolution) and the object's token.
+- **Incremental delivery.** A query or mutation whose document has a
+  `@defer` or a `@stream` runs through `Server::execute_incremental`, on a
+  server built with `incremental_delivery(true)`: the kit's SDL does not
+  declare the directives. The first result is the `response`. If it says
+  `hasNext: true`, each later result is an `update` and the end of the stream
+  is `done`. Every other document runs on a server without the directives.
 - **Scheduling.** Everything runs on one thread, on a small executor in
   `src/main.rs`. Only a message from the kit can wake a task, so once no
   task is woken the engine is blocked on the kit and the adapter says
